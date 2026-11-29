@@ -12,7 +12,7 @@ from typing import Any, ContextManager, Iterator, Protocol, get_args
 
 from editing.model import FileEdit, GitCommitPlan, PendingEdit
 from llm.responses_transcript import RESULT_OVERRIDES_KEY, SEQUENCE_KEY
-from runtime.state import ANTHROPIC_REASONING_EFFORTS, ApiType
+from runtime.state import ANTHROPIC_REASONING_EFFORTS, GEMINI_THINKING_LEVELS, ApiType
 
 
 class PersistenceError(RuntimeError):
@@ -205,6 +205,8 @@ def validate_checkpoint(saved: dict[str, Any]) -> None:
         require(settings["openai_reasoning_effort"] in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max"))
         # Version 1 checkpoints written before Claude support lack this field.
         require(settings.get("anthropic_reasoning_effort") in (None, *ANTHROPIC_REASONING_EFFORTS))
+        # Checkpoints written before Gemini thinking support lack this field.
+        require(settings.get("gemini_thinking_level") in (None, *GEMINI_THINKING_LEVELS))
         require(isinstance(context["messages"], list))
         require(all(isinstance(message, dict) and message.get("role") in ("user", "assistant", "tool")
                     for message in context["messages"]))

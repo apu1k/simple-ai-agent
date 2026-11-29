@@ -27,7 +27,9 @@ from runtime.events import EventHistoryExpired
 if TYPE_CHECKING:
     from runtime.remote import RemoteRuntimeClient
     from runtime.service import AgentRuntime
-from runtime.state import ANTHROPIC_REASONING_EFFORTS, ModelSettingValue, OPENAI_REASONING_EFFORTS
+from runtime.state import (
+    ANTHROPIC_REASONING_EFFORTS, GEMINI_THINKING_LEVELS, ModelSettingValue, OPENAI_REASONING_EFFORTS,
+)
 
 
 class ClipboardInput(Input):
@@ -674,6 +676,15 @@ class AgentTextualApp(App):
              "Claude Messages API only; available levels vary by model.")
             for effort in ANTHROPIC_REASONING_EFFORTS
         )
+        options.append(
+            ("gemini_thinking_level", None, "Gemini thinking level: Default",
+             "Leave thinking at the Gemini model's API default.")
+        )
+        options.extend(
+            ("gemini_thinking_level", level, f"Gemini thinking level: {level}",
+             "Google AI Studio and Vertex Gemini only; available levels vary by model.")
+            for level in GEMINI_THINKING_LEVELS
+        )
         can_approve = getattr(self.runtime, "supports_privileged_approval", True)
         desktop_review = getattr(self.state, 'desktop_approval_enabled', False)
         can_arm = can_approve or desktop_review
@@ -729,7 +740,8 @@ class AgentTextualApp(App):
             self.query_one("#model_settings_header", Static).update(
                 "Select an item, or narrow to one and press Enter. "
                 "OpenAI Flex and effort apply to direct OpenAI requests. "
-                "Anthropic effort applies to Claude Messages. Supported levels vary by model."
+                "Anthropic effort applies to Claude Messages. Gemini thinking applies to "
+                "Google AI Studio and Vertex Gemini. Supported levels vary by model."
             )
         else:
             root.add_leaf("No settings match your search.")
@@ -793,6 +805,14 @@ class AgentTextualApp(App):
             self._exit_model_settings_mode()
             label = "API default" if value is None else value
             self._append_chat("System", f"Anthropic reasoning effort set to {label}. Applies only to Claude Messages requests.")
+        elif key == "gemini_thinking_level":
+            self._exit_model_settings_mode()
+            label = "API default" if value is None else value
+            self._append_chat(
+                "System",
+                f"Gemini thinking level set to {label}. Applies only to Google AI Studio and "
+                "Vertex Gemini requests; unsupported levels return an API error.",
+            )
         self._refresh_state()
 
     def _set_include_diff_setting(self, value: bool | Literal["model"]) -> None:
@@ -1679,6 +1699,8 @@ class AgentTextualApp(App):
             f"{self.state.model_settings.openai_reasoning_effort or 'default'}\n"
             f"anthropic_reasoning_effort (Anthropic only): "
             f"{self.state.model_settings.anthropic_reasoning_effort or 'default'}\n"
+            f"gemini_thinking_level (Gemini only): "
+            f"{getattr(self.state.model_settings, 'gemini_thinking_level', None) or 'default'}\n"
             f"elevated commands: "
             f"{getattr(getattr(self.state, 'privileged_turn', None), 'status', 'disabled')}\n"
             f"chat_session: {session_text}"

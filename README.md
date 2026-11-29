@@ -126,6 +126,20 @@ Then set `GOOGLE_CLOUD_PROJECT=YOUR_PROJECT_ID` and `GOOGLE_CLOUD_LOCATION=globa
 
 Gemini models are discovered through the Vertex AI catalogue and filtered to generative Gemini models. If catalogue access fails, the configured `default_model` remains available. Gemini currently uses the agent's JSON tool-call protocol rather than Gemini-native function calling.
 
+### Google Gemini through Google AI Studio (API key)
+
+Create a key at <https://aistudio.google.com/apikey> and set it in the backend's `.env`:
+
+```dotenv
+GOOGLE_AI_STUDIO_API_KEY=your-key
+GOOGLE_AI_STUDIO_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+GOOGLE_AI_STUDIO_DEFAULT_MODEL=gemini-flash-latest
+```
+
+When `GOOGLE_AI_STUDIO_API_KEY` is present, **Google Gemini (AI Studio / API key)** is registered automatically unless `providers.toml` already defines a `google_ai_studio` provider (see `providers.example.toml`). It uses Google's OpenAI-compatible endpoint through the Chat Completions client, so Gemini uses native tool calls with the same review and approval rules as OpenAI and Claude. Gemini thought signatures returned with tool calls are preserved and sent back automatically. The `\models` picker lists Gemini/Gemma chat models from Google's catalogue (the `models/` prefix is stripped). OpenAI-only settings (Flex, reasoning effort) are not sent to Google.
+
+In `\settings`, choose **Gemini thinking level**: **Default**, `minimal`, `low`, `medium`, or `high`. Default omits the parameter and keeps the model's own default. For Google AI Studio the level is sent as `reasoning_effort`, which Google maps to Gemini's thinking level (Gemini 3 and later) or to a thinking budget (Gemini 2.5). For Vertex Gemini it is sent as `thinking_config.thinking_level`, which older models such as Gemini 2.5 may reject. Not every model supports every level; the app shows Google's error rather than silently changing your selection. This setting is independent of the OpenAI and Anthropic effort settings and does not change the approved Night Shift worker policy.
+
 Generic OpenAI-compatible example:
 
 ```toml

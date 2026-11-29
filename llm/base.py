@@ -44,10 +44,14 @@ class NativeToolCall:
         id: Unique identifier for the tool call (provider-specific).
         name: Name of the tool/function to call.
         arguments: Arguments to pass to the tool as a dict.
+        extra_content: Opaque provider metadata that must be echoed back with
+            the tool call (e.g. Gemini thought signatures on the Google AI
+            Studio OpenAI-compatible endpoint). None for most providers.
     """
     id: str
     name: str
     arguments: dict
+    extra_content: dict | None = None
 
 
 @dataclass

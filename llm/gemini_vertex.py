@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from llm.gemini_thinking import vertex_thinking_config
 from llm.providers import ProviderConfig
 
 
@@ -30,11 +31,16 @@ class GeminiVertexClient:
             ) from exc
 
         self.model = provider.default_model
+        self._settings = None
         self._client = genai.Client(
             vertexai=True,
             project=provider.project,
             location=provider.location,
         )
+
+    def configure_model_settings(self, settings) -> None:
+        """Bind live runtime preferences without rebuilding the client."""
+        self._settings = settings
 
     @property
     def supports_native_tools(self) -> bool:
@@ -80,13 +86,16 @@ class GeminiVertexClient:
                     "parts": [{"text": text}],
                 })
 
-        config = None
+        config: dict[str, Any] = {}
         if system_parts:
-            config = {"system_instruction": "\n\n".join(system_parts)}
+            config["system_instruction"] = "\n\n".join(system_parts)
+        thinking_config = vertex_thinking_config(getattr(self, "_settings", None))
+        if thinking_config is not None:
+            config["thinking_config"] = thinking_config
 
         response = self._client.models.generate_content(
             model=self.model,
             contents=contents,
-            config=config,
+            config=config or None,
         )
         return getattr(response, "text", None) or ""

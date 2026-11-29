@@ -30,6 +30,21 @@ _ANTHROPIC_PROVIDER = {
     "supports_model_listing": True,
 }
 
+# Google AI Studio (Gemini API with a normal API key) through Google's
+# OpenAI-compatible endpoint, so it reuses the Chat Completions client with
+# native tool calling.
+_GOOGLE_AI_STUDIO_PROVIDER = {
+    "key": "google_ai_studio",
+    "label": "Google Gemini (AI Studio / API key)",
+    "api_type": "chat_completions",
+    "api_key_env": "GOOGLE_AI_STUDIO_API_KEY",
+    "base_url_env": "GOOGLE_AI_STUDIO_BASE_URL",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+    "default_model_env": "GOOGLE_AI_STUDIO_DEFAULT_MODEL",
+    "default_model": "gemini-flash-latest",
+    "supports_model_listing": True,
+}
+
 
 @dataclass(frozen=True)
 class ProviderConfig:
@@ -307,6 +322,15 @@ def load_providers() -> dict[str, ProviderConfig]:
         anthropic = _build_provider(_ANTHROPIC_PROVIDER, len(providers_data) + 1)
         if anthropic.api_key and not any(p.api_type == "anthropic_messages" for p in providers.values()):
             providers[anthropic.key] = anthropic
+
+    # Same for Google AI Studio: register it when its key is in the environment
+    # and no provider in the TOML already uses that key variable.
+    google_key = _GOOGLE_AI_STUDIO_PROVIDER["key"]
+    google_env = _GOOGLE_AI_STUDIO_PROVIDER["api_key_env"]
+    if google_key not in providers and not any(google_env in p.api_key_envs for p in providers.values()):
+        google = _build_provider(_GOOGLE_AI_STUDIO_PROVIDER, len(providers_data) + 2)
+        if google.api_key:
+            providers[google.key] = google
 
     return providers
 

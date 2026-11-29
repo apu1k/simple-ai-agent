@@ -49,7 +49,10 @@ class ModelArgs(Arguments):
 
 
 class SettingArgs(Arguments):
-    key: Literal["include_diff", "openai_flex", "openai_reasoning_effort", "anthropic_reasoning_effort"]
+    key: Literal[
+        "include_diff", "openai_flex", "openai_reasoning_effort", "anthropic_reasoning_effort",
+        "gemini_thinking_level",
+    ]
     value: bool | Literal["model", "none", "minimal", "low", "medium", "high", "xhigh", "max"] | None
 
 

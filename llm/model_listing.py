@@ -50,7 +50,29 @@ def _list_openai_models(
         timeout=timeout,
         max_retries=max_retries,
     )
-    return sorted({model.id for model in client.models.list().data if model.id})
+    ids = {model.id for model in client.models.list().data if model.id}
+    if _is_google_ai_studio(provider.base_url):
+        # Google returns "models/<id>" and includes non-chat models.
+        ids = {
+            model_id.removeprefix("models/")
+            for model_id in ids
+            if _is_google_chat_model(model_id.removeprefix("models/"))
+        }
+    return sorted(ids)
+
+
+def _is_google_ai_studio(base_url: str | None) -> bool:
+    from urllib.parse import urlsplit
+
+    return bool(base_url) and urlsplit(base_url).hostname == "generativelanguage.googleapis.com"
+
+
+def _is_google_chat_model(model_id: str) -> bool:
+    lowered = model_id.lower()
+    if not lowered.startswith(("gemini-", "gemma-")):
+        return False
+    excluded = ("embedding", "image", "tts", "live", "native-audio", "veo", "imagen")
+    return not any(part in lowered for part in excluded)
 
 
 def _create_gemini_vertex_client(provider: "ProviderConfig"):

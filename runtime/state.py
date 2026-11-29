@@ -33,6 +33,10 @@ AnthropicEffort = Literal["low", "medium", "high", "xhigh", "max"]
 ANTHROPIC_REASONING_EFFORTS: tuple[AnthropicEffort, ...] = (
     "low", "medium", "high", "xhigh", "max",
 )
+GeminiThinkingLevel = Literal["minimal", "low", "medium", "high"]
+GEMINI_THINKING_LEVELS: tuple[GeminiThinkingLevel, ...] = (
+    "minimal", "low", "medium", "high",
+)
 ModelSettingValue = IncludeDiffSetting | ReasoningEffort | None
 
 
@@ -54,6 +58,10 @@ class ModelSettings:
 
     # None leaves effort and thinking at the Claude model's defaults.
     anthropic_reasoning_effort: AnthropicEffort | None = None
+
+    # None leaves thinking at the Gemini model's default. Applies to Google AI
+    # Studio (OpenAI-compatible endpoint) and Vertex Gemini requests only.
+    gemini_thinking_level: GeminiThinkingLevel | None = None
 
 
 @dataclass

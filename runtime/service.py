@@ -40,6 +40,8 @@ from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
     AgentState,
     AnthropicEffort,
+    GEMINI_THINKING_LEVELS,
+    GeminiThinkingLevel,
     ModelSettingValue,
     ModelSettings,
     OPENAI_REASONING_EFFORTS,
@@ -442,6 +444,10 @@ class AgentRuntime:
                 from typing import cast
 
                 self.state.model_settings.anthropic_reasoning_effort = cast("AnthropicEffort | None", value)
+            elif key == "gemini_thinking_level" and (value is None or value in GEMINI_THINKING_LEVELS):
+                from typing import cast
+
+                self.state.model_settings.gemini_thinking_level = cast("GeminiThinkingLevel | None", value)
             else:
                 raise ValueError(f"Invalid model setting: {key}={value!r}")
             self._publish("state_changed")

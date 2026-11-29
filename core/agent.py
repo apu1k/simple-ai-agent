@@ -475,14 +475,19 @@ class Agent:
             except TypeError:
                 args = json.dumps(str(tc.arguments), ensure_ascii=False)
 
-            tool_calls.append({
+            call = {
                 "id": tc.id,
                 "type": "function",
                 "function": {
                     "name": tc.name,
                     "arguments": args,
                 },
-            })
+            }
+            # Gemini (Google AI Studio) thought signatures must be echoed back.
+            extra_content = getattr(tc, "extra_content", None)
+            if extra_content:
+                call["extra_content"] = extra_content
+            tool_calls.append(call)
 
         self.messages.append({
             "role": "assistant",

@@ -9,11 +9,13 @@ import json
 import sys
 import time
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from openai import OpenAI
 
 from config.settings import DEBUG_LOGS
 from llm.base import LLMResponse, NativeToolCall
+from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST, google_ai_studio_thinking_options
 from llm.providers import ProviderConfig
 from llm.openai_flex import create_openai_request, flex_request_options
 from llm.openai_reasoning import reasoning_request_options
@@ -28,6 +30,33 @@ REQUEST_TIMEOUT_SECONDS = 180.0
 # transient provider/gateway empty responses.
 MAX_EMPTY_RESPONSE_RETRIES = 1
 EMPTY_RESPONSE_RETRY_DELAY_SECONDS = 0.25
+
+# Google AI Studio's OpenAI-compatible endpoint attaches Gemini thought
+# signatures to tool calls as ``extra_content`` and requires them back on the
+# next request. Other endpoints may reject the unknown field, so it is only
+# forwarded to Google.
+
+
+def _accepts_extra_content(base_url: str) -> bool:
+    return urlsplit(base_url).hostname == GOOGLE_AI_STUDIO_HOST
+
+
+def _strip_tool_call_extra_content(messages: list[dict]) -> list[dict]:
+    """Drop provider-only tool-call metadata without mutating the transcript."""
+    cleaned: list[dict] = []
+    for message in messages:
+        tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        if isinstance(tool_calls, list) and any(
+            isinstance(tc, dict) and "extra_content" in tc for tc in tool_calls
+        ):
+            message = dict(message)
+            message["tool_calls"] = [
+                {k: v for k, v in tc.items() if k != "extra_content"}
+                if isinstance(tc, dict) else tc
+                for tc in tool_calls
+            ]
+        cleaned.append(message)
+    return cleaned
 
 
 class OpenAIChatClient:
@@ -96,6 +125,9 @@ class OpenAIChatClient:
             LLMResponse with tool_calls if tools were called,
             or str for content-only responses.
         """
+        if not _accepts_extra_content(self._base_url):
+            messages = _strip_tool_call_extra_content(messages)
+
         kwargs = {
             "model": self._model,
             "messages": messages,
@@ -106,6 +138,7 @@ class OpenAIChatClient:
         kwargs.update(reasoning_request_options(
             self._base_url, self._model_settings, "chat_completions",
         ))
+        kwargs.update(google_ai_studio_thinking_options(self._base_url, self._model_settings))
 
         if self._worker_limits is not None:
             kwargs["max_completion_tokens"] = self._worker_limits.max_output_tokens
@@ -194,11 +227,15 @@ class OpenAIChatClient:
                     tool_call_id=tool_call_id,
                 )
 
+                extra = getattr(tc, "model_extra", None) or {}
+                extra_content = extra.get("extra_content") if isinstance(extra, dict) else None
+
                 tool_calls.append(
                     NativeToolCall(
                         id=tool_call_id,
                         name=tool_name,
                         arguments=arguments,
+                        extra_content=extra_content if isinstance(extra_content, dict) else None,
                     )
                 )
 
