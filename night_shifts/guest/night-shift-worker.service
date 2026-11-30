@@ -1,0 +1,30 @@
+[Unit]
+Description=Night Shift offline workspace worker daemon (AF_VSOCK)
+After=night-shift-prepare.service
+Requires=night-shift-prepare.service
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/lib/night-shift/worker_daemon.py
+Restart=no
+RuntimeMaxSec=6h
+TimeoutStopSec=15s
+User=night-shift
+Group=night-shift
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/work /tmp
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_VSOCK
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+[Unit]
+Description=Night Shift input DVD mount and workspace staging
+After=local-fs.target systemd-udev-settle.service
+Before=night-shift-worker.service
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/night-shift/prepare_workspace.py
+TimeoutStartSec=120s
+
+[Install]
+WantedBy=multi-user.target
