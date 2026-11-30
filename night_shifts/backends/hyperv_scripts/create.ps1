@@ -9,7 +9,8 @@ param(
     [Parameter(Mandatory = $true)][long]$CpuCount,
     [Parameter(Mandatory = $true)][long]$MemoryBytes,
     [Parameter(Mandatory = $true)][long]$DiskSizeBytes,
-    [string]$SwitchName = ''
+    [string]$SwitchName = '',
+    [string]$InputIsoPath = ''
 )
 $ErrorActionPreference = 'Stop'
 if (@(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $VmName }).Count -ne 0) {
@@ -69,7 +70,17 @@ if ($null -eq $memory -or $memory.Startup -ne $MemoryBytes -or
 }
 Set-VMProcessor -VM $vm -Count $CpuCount
 Set-VMComPort -VM $vm -Number 1 -Path $ComPortPipe
-Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority
+if ($InputIsoPath -ne '') {
+    if (-not (Test-Path -LiteralPath $InputIsoPath -PathType Leaf)) {
+        throw 'Input workspace ISO does not exist'
+    }
+    if ([IO.Path]::GetExtension($InputIsoPath) -ine '.iso') {
+        throw 'Input workspace path must be an .iso image'
+    }
+    Add-VMDvdDrive -VM $vm -Path $InputIsoPath -ErrorAction Stop | Out-Null
+}
+$bootDrive = Get-VMHardDiskDrive -VM $vm -ErrorAction Stop | Select-Object -First 1
+Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority -FirstBootDevice $bootDrive
 $effective = @(Get-VM -Id $vm.Id -ErrorAction Stop)
 if ($effective.Count -ne 1 -or $effective[0].Id -ne $vm.Id -or $effective[0].Name -cne $VmName -or
     $effective[0].Notes -cne $OwnerMarker -or $effective[0].State -ne 'Off' -or

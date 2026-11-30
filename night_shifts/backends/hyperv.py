@@ -225,12 +225,24 @@ class HyperVSandboxController:
             errors=tuple(errors),
         )
 
-    def create(self, *, job_id: str, spec: SandboxSpec) -> SandboxRecord:
+    def create(
+        self,
+        *,
+        job_id: str,
+        spec: SandboxSpec,
+        input_iso: Path | None = None,
+    ) -> SandboxRecord:
         switch_args: tuple[str, ...] = ()
         if spec.network_enabled:
             if self.config.switch_name is None:
                 raise HyperVError("Network-enabled sandboxes require an approved Hyper-V switch")
             switch_args = ("-SwitchName", self.config.switch_name)
+        iso_args: tuple[str, ...] = ()
+        if input_iso is not None:
+            resolved_iso = input_iso.resolve()
+            if not resolved_iso.is_file() or resolved_iso.suffix.lower() != ".iso":
+                raise HyperVError(f"Input workspace ISO is missing or invalid: {resolved_iso}")
+            iso_args = ("-InputIsoPath", str(resolved_iso))
         self.check_prerequisites()
 
         sandbox = SandboxRecord(job_id=job_id, backend=self.backend_name, spec=spec)
@@ -254,6 +266,7 @@ class HyperVSandboxController:
                     "-MemoryBytes", str(spec.memory_mb * 1024 * 1024),
                     "-DiskSizeBytes", str(spec.disk_gb * 1024 * 1024 * 1024),
                     *switch_args,
+                    *iso_args,
                 ),
             )
         except Exception as exc:
@@ -269,6 +282,20 @@ class HyperVSandboxController:
     def start(self, sandbox: SandboxRecord) -> None:
         self._operate(sandbox, "start.ps1")
         self._set_state(sandbox, SandboxStatus.STARTING)
+
+    def vm_id(self, sandbox: SandboxRecord) -> str:
+        """Return the Hyper-V VM GUID for an owned sandbox (needed for AF_HYPERV)."""
+        self._validate_record(sandbox)
+        guid = self._run(
+            "vm_id.ps1",
+            (
+                "-VmName", self._vm_name(sandbox),
+                "-OwnerMarker", self._owner_marker(sandbox),
+            ),
+        ).strip()
+        if not guid:
+            raise HyperVError("Hyper-V returned an empty VM ID")
+        return guid
 
     def status(self, sandbox: SandboxRecord) -> SandboxStatus:
         self._validate_record(sandbox)
