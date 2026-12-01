@@ -1,0 +1,85 @@
+# Gate C: one bounded coding job on the Gate B worker
+
+Gate C uses the Gate B preview, read-only workspace DVD, offline VM, and review
+bundle. The host owns one provider client and forwards only the six workspace
+RPCs. Build/test shell commands execute inside the guest, never on Windows.
+Guest output is untrusted, and review patches must not be applied automatically.
+`completed` is a model submission, not a claim that tests passed.
+
+## Worker image and dependencies
+
+Keep the Gate A base and passing Gate B image unchanged. Build a **new worker
+clone** and run the existing `build_worker_rootfs.sh` on it so the guest shell
+does not reset the venv `PATH`. The daemon defaults `--venv-bin` to
+`/opt/night-shift/venv/bin`; no new systemd flag is required. The worker project
+checkout does not include a virtual environment or provider credentials.
+
+1. On a **trusted** Ubuntu x86-64 / CPython 3.12 environment, resolve
+   `night_shifts/guest/requirements-worker.in` into a reviewed, fully pinned
+   requirements lock with hashes for every dependency. For example, use
+   `pip-compile --generate-hashes --no-emit-index-url requirements-worker.in -o requirements.lock`
+   and `python -m pip download --only-binary=:all: --require-hashes -r requirements.lock -d wheelhouse`.
+   Download is an image-building step only. Review the index and the resulting
+   lock; do not resolve project/model-provided URLs in the image installer.
+2. With only the **new clone** attached and mounted at a separate ext4
+   mountpoint inside WSL, run as root:
+   `bash install_worker_venv.sh /mnt/night-shift-clone /path/to/wheelhouse /path/to/requirements.lock`.
+   Use LF copies of the shell scripts if the Windows checkout converted line
+   endings. The installer starts a network namespace with no network, copies
+   trusted wheels to a temporary guest directory, installs wheel-only with hashes,
+   and checks `pip check`, `pytest`, `ruff`, and `mypy` as `night-shift`. It does not
+   mount host directories or alter guest DNS. It refuses to overwrite an existing
+   environment; preserve a failed clone for inspection or discard it separately.
+3. Unmount and detach the clone. Record the VHDX SHA-256 and use it as the pinned
+   worker hash in live runs. The default dependency set omits PyTorch and
+   `sentence-transformers`; embedding-dependent tests need a separate approved
+   build. Start with targeted tests: Windows-specific Hyper-V/UI functionality
+   does not become available inside the Linux guest.
+
+## Running a job
+
+Use the **normal, non-elevated** Windows process. The default controller needs
+Hyper-V lifecycle rights; if those are not already available unelevated, stop
+and use an approved narrow lifecycle broker before running live Gate C. Do **not**
+work around this by elevating the entire CLI, running the model as SYSTEM, or
+adding a Windows account to a privileged group without separate authorization.
+The model loop and guest-result parser do not belong in the lifecycle helper.
+
+**Synthetic smoke** (only generated data is sent):
+
+```powershell
+python -m night_shifts.gate_c_live --fixture --provider <key> --model <id> `
+  --worker-vhdx <new-worker.vhdx> --worker-sha256 <sha256> --print-patch
+```
+
+Fixture success requires a completed model turn, guest pytest success with the
+original test file, a nonempty patch, and untouched host fixture files. Review
+`summary.json` and the patch, and verify the exact VM and its disposable disk
+are gone. This is a smoke test against a trusted image, not attestation against
+a compromised guest.
+
+**Real repo**: choose a trusted provider explicitly. Even though the VM is
+network-off, the **host** sends task text and guest tool observations (which may
+contain private source snippets) to that provider. Use a deliberate preview and
+inspect the entire manifest; a file-name warning is not a secret scanner. For
+example, repeat the same revision, provenance and exclusions in both commands:
+
+```powershell
+python -m night_shifts.gate_c_live --repo C:\data\git\private\ai_agent `
+  --allow-unpublished --exclude '**/.env*' --exclude '**/providers.toml' `
+  --preview-only --provider <key>
+python -m night_shifts.gate_c_live --repo C:\data\git\private\ai_agent `
+  --allow-unpublished --exclude '**/.env*' --exclude '**/providers.toml' `
+  --approve-preview <reviewed-preview-sha256> --provider <key> --model <id> `
+  --worker-vhdx <new-worker.vhdx> --worker-sha256 <sha256> --task-file <trusted-task.txt> --print-patch
+```
+
+Use `--upstream refs/remotes/...` instead of `--allow-unpublished` to require
+local evidence that the selected commit was published. Only committed Git blobs
+are staged, not working-tree edits or untracked files. Review and work paths must
+be outside the target checkout. The model transcript in `summary.json` records
+step/tool/result status and elapsed time without arguments or tool output. Its
+final model text can still contain work-derived material. A partial run may
+export usable edits with a non-success status. Deadline enforcement is
+cooperative around synchronous provider calls, with SDK timeouts narrowed for
+clients supporting worker request limits; it is not a hard cancellation SLA.
