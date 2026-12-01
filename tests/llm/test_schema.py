@@ -69,3 +69,29 @@ def test_parameter_with_default_is_typed_and_optional():
         "default": False,
     }
     assert parameters["required"] == ["path"]
+
+
+def test_parameter_with_none_default_is_optional_without_null_default():
+    spec = ToolSpec(
+        name="read_range",
+        function=lambda: None,
+        description="Read lines.",
+        parameters={
+            "path": "File path.",
+            "start_line": {
+                "type": "integer",
+                "description": "First line.",
+                "minimum": 1,
+                "default": None,
+            },
+        },
+    )
+
+    parameters = tool_spec_to_openai_function(spec)["function"]["parameters"]
+
+    assert parameters["properties"]["start_line"] == {
+        "type": "integer",
+        "description": "First line.",
+        "minimum": 1,
+    }
+    assert parameters["required"] == ["path"]

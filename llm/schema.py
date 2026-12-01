@@ -26,9 +26,13 @@ def _to_json_schema_parameters(spec: ToolSpec) -> dict:
             # mutate the registry's ToolSpec. A JSON Schema default marks the
             # function parameter as optional in the containing object.
             property_schema = dict(definition)
-            properties[name] = property_schema
             if "default" not in property_schema:
                 required.append(name)
+            elif property_schema["default"] is None:
+                # Omit null defaults on typed schemas (e.g. optional integer)
+                # so strict provider validators do not reject `"default": null`.
+                property_schema.pop("default")
+            properties[name] = property_schema
         else:
             properties[name] = {
                 "type": "string",

@@ -1,0 +1,23 @@
+# Input to a hash-locked Linux x86_64 / CPython 3.12 wheelhouse; not itself a lock.
+# Tracks the light subset of requirements.txt and core verification tooling.
+openai
+anthropic>=2.10,<3
+google-genai
+python-dotenv
+rich
+textual==8.2.7
+textual-dev==1.8.0
+textual-serve==1.1.3
+fastapi>=0.115,<1
+pydantic>=2.9,<3
+uvicorn>=0.30,<1
+httpx>=0.27,<1
+websockets>=15,<16
+pymupdf4llm
+PyYAML
+qdrant-client
+pytest
+ruff
+mypy
+pycdlib==1.21.0
+cryptography==49.0.0

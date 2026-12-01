@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -31,7 +32,7 @@ from night_shifts.backends.hyperv_socket import (
     connect_hyperv_socket,
 )
 from night_shifts.gate_b_iso import build_input_iso
-from night_shifts.gate_b_profile import Profile
+from night_shifts.gate_b_profile import PreviewError, Profile, collisions_key, portable
 from night_shifts.models import SandboxRecord, SandboxSpec
 
 
@@ -57,6 +58,8 @@ class WorkspaceControllerProtocol(Protocol):
 
 TransportFactory = Callable[[str], FramedSocketTransport]
 SessionCallback = Callable[[FramedSocketTransport, dict[str, Any]], dict[str, Any] | None]
+_EXPORT_SHA = re.compile(r"[0-9a-f]{64}")
+_EXPORT_BYTES = 12 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -81,9 +84,24 @@ def _safe_rel_path(rel_path: str) -> tuple[str, ...]:
     if not isinstance(rel_path, str) or not rel_path or rel_path.startswith("/") or "\\" in rel_path:
         raise GateBRunError(f"unsafe exported path: {rel_path!r}")
     parts = tuple(rel_path.split("/"))
-    if any(p in ("", ".", "..", ".git") or "\x00" in p or ":" in p for p in parts):
-        raise GateBRunError(f"disallowed component in exported path: {rel_path!r}")
+    if any(p.casefold() == ".git" for p in parts):
+        raise GateBRunError("disallowed component in exported path")
+    try:
+        portable(parts)
+    except PreviewError:
+        raise GateBRunError("disallowed component in exported path") from None
     return parts
+
+
+def _export_digest(expected: object, data: bytes) -> bool:
+    return (isinstance(expected, str) and _EXPORT_SHA.fullmatch(expected) is not None
+            and hashlib.sha256(data).hexdigest() == expected)
+
+
+def _export_list(raw: object) -> list[Any]:
+    if not isinstance(raw, list) or len(raw) > 200_000:
+        raise GateBRunError("invalid guest export list")
+    return raw
 
 
 def write_review_bundle(
@@ -95,42 +113,53 @@ def write_review_bundle(
     guest_hello: dict[str, Any],
     exported: dict[str, Any],
     session_output: dict[str, Any] | None = None,
+    expected_sources: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Validate and materialize guest-exported patches and changed files on Windows."""
     review_dir.mkdir(parents=True, exist_ok=False)
-    sources = exported.get("sources")
-    if not isinstance(sources, list):
-        raise GateBRunError("guest export_results missing 'sources' list")
+    sources = _export_list(exported.get("sources"))
+    if len(sources) > 32:
+        raise GateBRunError("too many exported sources")
 
     exported_names: list[str] = []
     source_summaries: list[dict[str, Any]] = []
+    total = 0
 
     for item in sources:
         if not isinstance(item, dict):
             raise GateBRunError("exported source entry must be an object")
         name = item.get("source")
         kind = item.get("kind")
-        if not isinstance(name, str) or not name or "/" in name or "\\" in name or name in (".", ".."):
-            raise GateBRunError(f"invalid exported source name: {name!r}")
+        if (not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name)
+                or name in exported_names):
+            raise GateBRunError("invalid or duplicate exported source name")
+        _safe_rel_path(name)
+        if expected_sources is not None and (name not in expected_sources or expected_sources[name] != kind):
+            raise GateBRunError("guest exported a source that was not approved for writing")
         exported_names.append(name)
 
         src_dir = review_dir / "sources" / name
-        src_dir.mkdir(parents=True, exist_ok=True)
+        src_dir.mkdir(parents=True, exist_ok=False)
+        seen_paths: dict[str, str] = {}
 
         if kind == "git":
             patch_text = item.get("patch", "")
             if not isinstance(patch_text, str):
                 raise GateBRunError(f"invalid patch payload for {name!r}")
             patch_bytes = patch_text.encode("utf-8")
-            expected_patch_sha = item.get("patch_sha256")
-            if expected_patch_sha and hashlib.sha256(patch_bytes).hexdigest() != expected_patch_sha:
+            if not _export_digest(item.get("patch_sha256"), patch_bytes):
                 raise GateBRunError(f"patch SHA-256 mismatch for {name!r}")
+            total += len(patch_bytes)
+            if total > _EXPORT_BYTES:
+                raise GateBRunError("guest export exceeds byte budget")
             patch_file = src_dir / "changes.patch"
-            patch_file.write_bytes(patch_bytes)
+            with patch_file.open("xb") as stream:
+                stream.write(patch_bytes)
 
             untracked_written: list[str] = []
-            for entry in item.get("untracked_files", []):
-                rel = _write_exported_file(src_dir / "untracked", entry)
+            for entry in _export_list(item.get("untracked_files", [])):
+                rel, size = _write_exported_file(src_dir / "untracked", entry, seen_paths, _EXPORT_BYTES - total)
+                total += size
                 untracked_written.append(rel)
 
             source_summaries.append(
@@ -144,13 +173,11 @@ def write_review_bundle(
             )
         elif kind == "folder":
             changed_written: list[str] = []
-            for entry in item.get("changed_files", []):
-                rel = _write_exported_file(src_dir / "changed", entry)
+            for entry in _export_list(item.get("changed_files", [])):
+                rel, size = _write_exported_file(src_dir / "changed", entry, seen_paths, _EXPORT_BYTES - total)
+                total += size
                 changed_written.append(rel)
-            deleted = [
-                "/".join(_safe_rel_path(p))
-                for p in item.get("deleted_files", [])
-            ]
+            deleted = ["/".join(_safe_rel_path(p)) for p in _export_list(item.get("deleted_files", []))]
             source_summaries.append(
                 {
                     "source": name,
@@ -162,6 +189,11 @@ def write_review_bundle(
         else:
             raise GateBRunError(f"unsupported exported source kind: {kind!r}")
 
+    if expected_sources is not None and set(exported_names) != set(expected_sources):
+        raise GateBRunError("guest export is missing approved writable sources")
+    if type(exported.get("total_exported_bytes")) is not int or exported["total_exported_bytes"] != total:
+        raise GateBRunError("guest export byte count does not match decoded content")
+
     summary = {
         "job_id": job_id,
         "preview_sha256": preview_sha256,
@@ -169,25 +201,122 @@ def write_review_bundle(
         "guest_hello": guest_hello,
         "session_output": session_output,
         "sources": source_summaries,
-        "total_exported_bytes": exported.get("total_exported_bytes", 0),
+        "total_exported_bytes": total,
     }
     (review_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return tuple(exported_names)
 
 
-def _write_exported_file(root: Path, entry: dict[str, Any]) -> str:
+def _write_exported_file(
+    root: Path, entry: object, seen: dict[str, str], remaining: int,
+) -> tuple[str, int]:
+    if not isinstance(entry, dict):
+        raise GateBRunError("invalid exported file entry")
     parts = _safe_rel_path(entry.get("path", ""))
-    b64 = entry.get("content_b64")
-    if not isinstance(b64, str):
-        raise GateBRunError("exported file entry missing content_b64")
-    data = base64.b64decode(b64.encode("ascii"), validate=True)
-    expected_sha = entry.get("sha256")
-    if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
-        raise GateBRunError(f"exported file SHA-256 mismatch for {'/'.join(parts)!r}")
+    rel = "/".join(parts)
+    for n in range(1, len(parts) + 1):
+        prefix = "/".join(parts[:n])
+        previous = seen.setdefault(collisions_key(prefix), prefix)
+        if previous != prefix:
+            raise GateBRunError("colliding paths in guest export")
+    b64, size = entry.get("content_b64"), entry.get("size")
+    if (type(size) is not int or not 0 <= size <= remaining
+            or not isinstance(b64, str) or len(b64) != 4 * ((size + 2) // 3)):
+        raise GateBRunError("invalid exported file size or base64 payload")
+    try:
+        data = base64.b64decode(b64, validate=True)
+    except ValueError as exc:
+        raise GateBRunError("invalid exported base64 payload") from exc
+    if len(data) != size or not _export_digest(entry.get("sha256"), data):
+        raise GateBRunError("exported file size or SHA-256 mismatch")
     dest = root.joinpath(*parts)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
-    return "/".join(parts)
+    with dest.open("xb") as stream:
+        stream.write(data)
+    return rel, size
+
+
+def run_attached_workspace_session(
+    *,
+    job_id: str,
+    sandbox_id: str,
+    vm_id: str,
+    profile: Profile,
+    iso_info: dict[str, Any],
+    review_dir: Path,
+    transport_factory: TransportFactory | None = None,
+    session_fn: SessionCallback | None = None,
+    connect_timeout_seconds: float = 90.0,
+    require_read_only_mount: bool = True,
+) -> GateBRunResult:
+    """Connect to an already-booted offline VM, verify hello, run session, export review, and shut down."""
+    transport: FramedSocketTransport | None = None
+    try:
+        if transport_factory is not None:
+            transport = transport_factory(vm_id)
+        else:
+            transport = connect_hyperv_socket(vm_id, timeout_seconds=connect_timeout_seconds)
+
+        hello_resp = transport.request_json({"op": "hello"}, timeout_seconds=30.0)
+        if not hello_resp.get("ok"):
+            raise GateBRunError(f"guest hello failed: {hello_resp.get('error')}")
+        hello_data = hello_resp["data"]
+        ws = hello_data.get("workspace", {})
+        if ws.get("preview_sha256") != iso_info["preview_sha256"]:
+            raise GateBRunError("guest preview_sha256 does not match approved preview")
+        if ws.get("manifest_sha256") != iso_info["manifest_sha256"]:
+            raise GateBRunError("guest manifest_sha256 does not match built ISO manifest")
+        if ws.get("total_files") != iso_info["total_files"] or ws.get("total_bytes") != iso_info["total_bytes"]:
+            raise GateBRunError("guest file/byte totals do not match built ISO")
+        if require_read_only_mount and ws.get("read_only_verified") is not True:
+            raise GateBRunError("guest did not confirm read-only mount of NSWORKSPACE")
+
+        advertised = ws.get("sources")
+        approved_sources = [(src.name, src.kind, src.access) for src in profile.sources]
+        if (not isinstance(advertised, list) or not all(isinstance(item, dict) for item in advertised)
+                or [(item.get("name"), item.get("kind"), item.get("access")) for item in advertised]
+                != approved_sources):
+            raise GateBRunError("guest workspace sources do not match the approved profile")
+
+        session_output = session_fn(transport, hello_data) if session_fn is not None else None
+
+        exp_resp = transport.request_json({"op": "export_results"}, timeout_seconds=120.0)
+        if not exp_resp.get("ok"):
+            raise GateBRunError(f"guest export_results failed: {exp_resp.get('error')}")
+
+        exported_names = write_review_bundle(
+            review_dir,
+            job_id=job_id,
+            preview_sha256=iso_info["preview_sha256"],
+            manifest_sha256=iso_info["manifest_sha256"],
+            guest_hello=hello_data,
+            exported=exp_resp["data"],
+            session_output=session_output,
+            expected_sources={src.name: src.kind for src in profile.sources if src.access == "writable"},
+        )
+
+        try:
+            transport.request_json({"op": "shutdown"}, timeout_seconds=10.0)
+        except HyperVSocketError:
+            pass
+    finally:
+        if transport is not None:
+            transport.close()
+
+    return GateBRunResult(
+        job_id=job_id,
+        sandbox_id=sandbox_id,
+        vm_id=vm_id,
+        preview_sha256=iso_info["preview_sha256"],
+        manifest_sha256=iso_info["manifest_sha256"],
+        total_files=iso_info["total_files"],
+        total_bytes=iso_info["total_bytes"],
+        guest_hello=hello_data,
+        session_output=session_output,
+        review_dir=review_dir,
+        exported_sources=exported_names,
+        destroyed=False,
+    )
 
 
 def run_workspace_session(
@@ -216,7 +345,6 @@ def run_workspace_session(
 
     iso_info = build_input_iso(profile, preview_path, approved_preview_sha256, iso_path)
     sandbox: SandboxRecord | None = None
-    transport: FramedSocketTransport | None = None
     destroyed = False
 
     try:
@@ -224,48 +352,19 @@ def run_workspace_session(
         vm_id = controller.vm_id(sandbox)
         controller.start(sandbox)
 
-        if transport_factory is not None:
-            transport = transport_factory(vm_id)
-        else:
-            transport = connect_hyperv_socket(vm_id, timeout_seconds=connect_timeout_seconds)
-
-        hello_resp = transport.request_json({"op": "hello"}, timeout_seconds=30.0)
-        if not hello_resp.get("ok"):
-            raise GateBRunError(f"guest hello failed: {hello_resp.get('error')}")
-        hello_data = hello_resp["data"]
-        ws = hello_data.get("workspace", {})
-        if ws.get("preview_sha256") != iso_info["preview_sha256"]:
-            raise GateBRunError("guest preview_sha256 does not match approved preview")
-        if ws.get("manifest_sha256") != iso_info["manifest_sha256"]:
-            raise GateBRunError("guest manifest_sha256 does not match built ISO manifest")
-        if ws.get("total_files") != iso_info["total_files"] or ws.get("total_bytes") != iso_info["total_bytes"]:
-            raise GateBRunError("guest file/byte totals do not match built ISO")
-        if require_read_only_mount and ws.get("read_only_verified") is not True:
-            raise GateBRunError("guest did not confirm read-only mount of NSWORKSPACE")
-
-        session_output = session_fn(transport, hello_data) if session_fn is not None else None
-
-        exp_resp = transport.request_json({"op": "export_results"}, timeout_seconds=120.0)
-        if not exp_resp.get("ok"):
-            raise GateBRunError(f"guest export_results failed: {exp_resp.get('error')}")
-
-        exported_names = write_review_bundle(
-            review_dir,
+        attached = run_attached_workspace_session(
             job_id=job_id,
-            preview_sha256=iso_info["preview_sha256"],
-            manifest_sha256=iso_info["manifest_sha256"],
-            guest_hello=hello_data,
-            exported=exp_resp["data"],
-            session_output=session_output,
+            sandbox_id=sandbox.sandbox_id,
+            vm_id=vm_id,
+            profile=profile,
+            iso_info=iso_info,
+            review_dir=review_dir,
+            transport_factory=transport_factory,
+            session_fn=session_fn,
+            connect_timeout_seconds=connect_timeout_seconds,
+            require_read_only_mount=require_read_only_mount,
         )
-
-        try:
-            transport.request_json({"op": "shutdown"}, timeout_seconds=10.0)
-        except HyperVSocketError:
-            pass
     finally:
-        if transport is not None:
-            transport.close()
         if sandbox is not None:
             controller.destroy(sandbox)
             destroyed = True
@@ -280,18 +379,17 @@ def run_workspace_session(
             except OSError:
                 pass
 
-    assert sandbox is not None
     return GateBRunResult(
-        job_id=job_id,
-        sandbox_id=sandbox.sandbox_id,
-        vm_id=vm_id,
-        preview_sha256=iso_info["preview_sha256"],
-        manifest_sha256=iso_info["manifest_sha256"],
-        total_files=iso_info["total_files"],
-        total_bytes=iso_info["total_bytes"],
-        guest_hello=hello_data,
-        session_output=session_output,
-        review_dir=review_dir,
-        exported_sources=exported_names,
+        job_id=attached.job_id,
+        sandbox_id=attached.sandbox_id,
+        vm_id=attached.vm_id,
+        preview_sha256=attached.preview_sha256,
+        manifest_sha256=attached.manifest_sha256,
+        total_files=attached.total_files,
+        total_bytes=attached.total_bytes,
+        guest_hello=attached.guest_hello,
+        session_output=attached.session_output,
+        review_dir=attached.review_dir,
+        exported_sources=attached.exported_sources,
         destroyed=destroyed,
     )

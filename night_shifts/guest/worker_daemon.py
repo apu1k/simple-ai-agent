@@ -299,7 +299,8 @@ class GuestWorkerHandler:
                 raise WorkerRpcError("invalid_command", "argv must be a non-empty list of strings")
             cmd: list[str] = argv
         elif isinstance(shell_cmd, str) and shell_cmd.strip():
-            cmd = ["/bin/bash", "-lc", shell_cmd] if os.name == "posix" else ["cmd", "/c", shell_cmd]
+            # A login shell can reset PATH and silently bypass the worker venv.
+            cmd = ["/bin/bash", "--noprofile", "--norc", "-c", shell_cmd] if os.name == "posix" else ["cmd", "/c", shell_cmd]
         else:
             raise WorkerRpcError("invalid_command", "provide either argv or command")
 
@@ -310,6 +311,7 @@ class GuestWorkerHandler:
 
         timeout = min(max(float(args.get("timeout_seconds", 120.0)), 1.0), 600.0)
         env = dict(os.environ)
+        env.pop("BASH_ENV", None)
         if self.venv_bin and self.venv_bin.is_dir():
             env["VIRTUAL_ENV"] = str(self.venv_bin.parent)
             env["PATH"] = f"{self.venv_bin}{os.pathsep}{env.get('PATH', '')}"

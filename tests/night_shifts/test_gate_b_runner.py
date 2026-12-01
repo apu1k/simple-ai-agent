@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
 import subprocess
@@ -12,10 +13,12 @@ from typing import Any
 import pycdlib  # type: ignore[import-not-found]
 import pytest
 
+from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import load_profile
 from night_shifts.gate_b_runner import GateBRunError, run_workspace_session, write_review_bundle
+from night_shifts.gate_c_agent import make_gate_c_session
 from night_shifts.guest.prepare_workspace import prepare_workspace
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
 from night_shifts.models import SandboxRecord, SandboxSpec
@@ -102,7 +105,8 @@ class FakeWorkspaceController:
             self._thread.join(timeout=5.0)
 
 
-def test_gate_b_runner_full_iso_to_review_bundle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_session", [False, True])
+def test_gate_b_runner_full_iso_to_review_bundle(tmp_path: Path, model_session: bool) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -164,6 +168,22 @@ def test_gate_b_runner_full_iso_to_review_bundle(tmp_path: Path) -> None:
         assert resp["ok"] is True
         return {"patched": True}
 
+    class FixClient:
+        supports_native_tools = True
+        supports_native_tool_outputs = True
+        api_type = "responses"
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None,
+                 tool_choice: str | dict | None = None) -> LLMResponse:
+            return LLMResponse(None, [NativeToolCall("fix", "apply_patch", {
+                "source": "code", "path": "calc.py", "find": "return a - b", "replace": "return a + b",
+            })])
+
+        def submit_tool_outputs(self, tool_outputs: list[NativeToolOutput]) -> str:
+            assert len(tool_outputs) == 1 and tool_outputs[0].call_id == "fix"
+            assert not tool_outputs[0].is_error
+            return "Changed calc."
+
     result = run_workspace_session(
         profile=profile,
         preview_path=preview_path,
@@ -171,7 +191,7 @@ def test_gate_b_runner_full_iso_to_review_bundle(tmp_path: Path) -> None:
         controller=controller,
         review_dir=review_dir,
         transport_factory=controller.connect,
-        session_fn=fix_bug,
+        session_fn=make_gate_c_session(client=FixClient(), task_prompt="Fix calc.") if model_session else fix_bug,
     )
 
     assert result.destroyed is True
@@ -184,11 +204,16 @@ def test_gate_b_runner_full_iso_to_review_bundle(tmp_path: Path) -> None:
     patch_text = (review_dir / "sources" / "code" / "changes.patch").read_text(encoding="utf-8")
     assert "-    return a - b" in patch_text
     assert "+    return a + b" in patch_text
+    if model_session:
+        summary = json.loads((review_dir / "summary.json").read_bytes())
+        assert summary["session_output"]["status"] == "completed"
+        assert summary["session_output"]["tool_calls"] == 1
     # Original host repo was never touched.
     assert "return a - b" in (repo / "calc.py").read_text(encoding="utf-8")
 
 
-def test_write_review_bundle_rejects_path_traversal(tmp_path: Path) -> None:
+@pytest.mark.parametrize("path", ["../escape.txt", ".GIT/config", "NUL.txt", "file.txt ", "file:stream"])
+def test_write_review_bundle_rejects_path_traversal(tmp_path: Path, path: str) -> None:
     with pytest.raises(GateBRunError, match="disallowed component"):
         write_review_bundle(
             tmp_path / "bad_review",
@@ -202,13 +227,36 @@ def test_write_review_bundle_rejects_path_traversal(tmp_path: Path) -> None:
                         "source": "code",
                         "kind": "git",
                         "patch": "",
+                        "patch_sha256": hashlib.sha256(b"").hexdigest(),
                         "untracked_files": [
                             {
-                                "path": "../escape.txt",
+                                "path": path,
                                 "content_b64": "aGVsbG8=",
                             }
                         ],
                     }
                 ]
             },
+        )
+
+
+@pytest.mark.parametrize("name", ["c:outside", "nul", "Code", "unexpected"])
+def test_write_review_bundle_rejects_unapproved_source(tmp_path: Path, name: str) -> None:
+    with pytest.raises(GateBRunError):
+        write_review_bundle(
+            tmp_path / "review", job_id="job", preview_sha256="a" * 64, manifest_sha256="b" * 64,
+            guest_hello={}, exported={"sources": [{"source": name, "kind": "folder"}], "total_exported_bytes": 0},
+            expected_sources={"code": "git"},
+        )
+    assert not (tmp_path / "review" / "summary.json").exists()
+
+
+def test_write_review_bundle_rejects_missing_file_digest(tmp_path: Path) -> None:
+    with pytest.raises(GateBRunError, match="SHA-256 mismatch"):
+        write_review_bundle(
+            tmp_path / "review", job_id="job", preview_sha256="a" * 64, manifest_sha256="b" * 64,
+            guest_hello={}, exported={"sources": [{"source": "code", "kind": "folder", "changed_files": [
+                {"path": "hello.txt", "size": 5, "content_b64": "aGVsbG8="},
+            ]}], "total_exported_bytes": 5},
+            expected_sources={"code": "folder"},
         )
