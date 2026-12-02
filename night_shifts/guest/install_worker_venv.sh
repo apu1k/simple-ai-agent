@@ -27,9 +27,11 @@ fi
 
 # No DNS changes, host bind mounts, build hooks, index access, or host credential
 # environment. The network namespace is mandatory, including for pip's own checks.
+unshare_bin=$(command -v unshare)
+chroot_bin=$(command -v chroot)
 jail() {
     env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/tmp LC_ALL=C.UTF-8 \
-        /usr/bin/unshare --net -- /usr/sbin/chroot "$@"
+        "$unshare_bin" --net -- "$chroot_bin" "$@"
 }
 uid=$(jail "$root" /usr/bin/id -u night-shift)
 gid=$(jail "$root" /usr/bin/id -g night-shift)
@@ -50,8 +52,15 @@ done
 inside_stage=${stage#"$root"}
 inside_venv=/opt/night-shift/venv
 mkdir -m 0755 -- "$venv"
-jail "$root" /usr/bin/python3 -m venv "$inside_venv"
-jail "$root" "$inside_venv/bin/python" -m pip --isolated --disable-pip-version-check install \
+jail "$root" /usr/bin/python3 -m venv --without-pip "$inside_venv"
+pip_wheels=("$stage"/pip-*.whl)
+if (( ${#pip_wheels[@]} != 1 )); then
+    echo 'Expected exactly one pip wheel in wheelhouse for --without-pip bootstrap.' >&2
+    exit 2
+fi
+inside_pip_wheel=${pip_wheels[0]#"$root"}
+jail "$root" /usr/bin/env "PYTHONPATH=$inside_pip_wheel" \
+    "$inside_venv/bin/python" -m pip --isolated --disable-pip-version-check install \
     --no-index --no-cache-dir --only-binary=:all: --require-hashes --find-links "$inside_stage" \
     -r "$inside_stage/requirements.lock"
 

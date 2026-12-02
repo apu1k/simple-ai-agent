@@ -44,6 +44,10 @@ and use an approved narrow lifecycle broker before running live Gate C. Do **not
 work around this by elevating the entire CLI, running the model as SYSTEM, or
 adding a Windows account to a privileged group without separate authorization.
 The model loop and guest-result parser do not belong in the lifecycle helper.
+Use `--stage-iso` (unelevated) to build the verified input ISO, start the VM
+through a narrow elevated/brokered lifecycle step, attach unelevated with
+`--attach-staged <staged.json> --vm-id <guid>` over `AF_HYPERV`, and then
+destroy the VM via the lifecycle step.
 
 **Synthetic smoke** (only generated data is sent):
 
@@ -83,3 +87,25 @@ final model text can still contain work-derived material. A partial run may
 export usable edits with a non-success status. Deadline enforcement is
 cooperative around synchronous provider calls, with SDK timeouts narrowed for
 clients supporting worker request limits; it is not a hard cancellation SLA.
+
+## Live verification log
+
+- **Worker image (`worker-v2.vhdx`):** cloned from `worker-v1.vhdx` (Gate A and
+  Gate B images untouched). Seeded offline (`unshare --net -- chroot`) with 91
+  hash-locked Linux x86_64 / CPython 3.12 wheels (`pip check`, `pytest`, `ruff`,
+  `mypy` verified as `night-shift`, `--without-pip` wheel bootstrap).
+  - Path: `D:\NightShift\worker-v2\worker-v2.vhdx`
+  - SHA-256: `b4c599b19d72aff24e79ecabd2dd9517ed50be0b06467022c62bbd4ee394a00e`
+- **Synthetic fixture live run (`gate-c-9pv7edfo`, 2026-12-02):**
+  - Provider / model: `openai` / `gpt-6.2-sol`
+  - Lifecycle separation verified live: VM `0091186f-3942-4101-aa89-1e0e1536d847`
+    started/destroyed via narrow elevated calls; `gate_c_live.py --attach-staged`
+    connected **unelevated** over `AF_HYPERV` ↔ `AF_VSOCK` with no network adapter.
+  - Guest verified `read_only_verified: true` and `venv_present: true`
+    (Linux `6.8.0-139-generic`, Python `3.12.3`).
+  - Result: `completed` in 4 steps / 3 tool calls (`read_file`, `apply_patch`,
+    `run_command` `python -m pytest -q` → `1 passed`), `fixture_check_passed: true`,
+    174-byte unified diff exported to
+    `D:\NightShift\gate-c-runs\gate-c-9pv7edfo\review\sources\code\changes.patch`,
+    host fixture originals unchanged, VM + differencing VHDX + temp ISO destroyed
+    (`remaining_vms=0`).
