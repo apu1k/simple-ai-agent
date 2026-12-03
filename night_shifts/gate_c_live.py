@@ -1,4 +1,4 @@
-"""Operator CLI for Gate C: preview a repo, then run one offline coding VM job."""
+"""Operator CLI for Gate C: preview a workspace, then run one offline coding VM job."""
 
 from __future__ import annotations
 
@@ -19,8 +19,15 @@ from night_shifts.gate_b_git import _git_exe
 from night_shifts.gate_b_iso import build_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import Profile, load_profile
-from night_shifts.gate_b_runner import run_attached_workspace_session, run_workspace_session
-from night_shifts.gate_c_agent import make_gate_c_session
+from night_shifts.gate_b_runner import GateBRunResult, run_attached_workspace_session, run_workspace_session
+from night_shifts.gate_c_agent import (
+    DEFAULT_COMPACT_TRIGGER_BYTES,
+    DEFAULT_DEADLINE_SECONDS,
+    DEFAULT_KEEP_RECENT_STEPS,
+    DEFAULT_MAX_STEPS,
+    DEFAULT_MAX_TOOL_CALLS,
+    make_gate_c_session,
+)
 from night_shifts.models import SandboxSpec
 from night_shifts.storage import SandboxStore
 
@@ -56,19 +63,46 @@ def _fixture(root: Path) -> Path:
     return root
 
 
+def _source_paths(profile: Profile) -> list[Path]:
+    # Resolve for host output checks only. The snapshotter still uses the original
+    # profile paths so it can reject links/reparse points rather than follow them.
+    return [source.path.resolve(strict=True) for source in profile.sources]
+
+
+def _check_output_paths(sources: list[Path], work: Path, review: Path | None) -> None:
+    for source in sources:
+        if work.is_relative_to(source):
+            raise ValueError("work directory must be outside every workspace source")
+        if review is not None and (review.is_relative_to(source) or source.is_relative_to(review)):
+            raise ValueError("review directory must not overlap any workspace source")
+
+
 def _make_preview(
-    args: argparse.Namespace, repo: Path, run_dir: Path,
+    args: argparse.Namespace, repo: Path | None, run_dir: Path, profile: Profile | None,
 ) -> tuple[Profile, Path, dict[str, Any]]:
     profile_path = run_dir / "profile.json"
-    source: dict[str, Any] = {
-        "name": "code", "kind": "git", "path": str(repo), "access": "writable",
-        "allow_unpublished": args.fixture or args.allow_unpublished,
-        "revision": args.revision, "exclude": args.exclude,
-    }
-    if args.upstream:
-        source["upstream"] = args.upstream
-    profile_path.write_bytes(canonical({"version": 1, "sources": [source]}))
-    profile = load_profile(profile_path)
+    if profile is None:
+        assert repo is not None
+        source: dict[str, Any] = {
+            "name": "code", "kind": "git", "path": str(repo), "access": "writable",
+            "allow_unpublished": args.fixture or args.allow_unpublished,
+            "revision": "HEAD" if args.revision is None else args.revision, "exclude": args.exclude,
+        }
+        if args.upstream:
+            source["upstream"] = args.upstream
+        profile_path.write_bytes(canonical({"version": 1, "sources": [source]}))
+        profile = load_profile(profile_path)
+    else:
+        sources = []
+        for item in profile.sources:
+            source = {
+                "name": item.name, "kind": item.kind, "path": str(item.path), "access": item.access,
+                "include": item.include, "exclude": item.exclude,
+            }
+            if item.kind == "git":
+                source.update(revision=item.revision, upstream=item.upstream, allow_unpublished=item.allow_unpublished)
+            sources.append(source)
+        profile_path.write_bytes(canonical({"version": 1, "max_bytes": profile.max_bytes, "sources": sources}))
     preview = build_preview(profile)
     preview_path = run_dir / "preview.json"
     preview_path.write_bytes(canonical(preview))
@@ -80,14 +114,18 @@ def _sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _task(args: argparse.Namespace) -> str:
+def _task(args: argparse.Namespace, *, is_fixture: bool) -> str:
     if args.task_file is not None:
         with args.task_file.open("rb") as stream:
             raw = stream.read(32 * 1024 + 1)
         if len(raw) > 32 * 1024:
             raise ValueError("task file exceeds 32 KiB")
         return raw.decode("utf-8-sig")
-    return args.task if args.task is not None else _FIXTURE_TASK
+    if args.task is not None:
+        return args.task
+    if is_fixture:
+        return _FIXTURE_TASK
+    raise ValueError("a real workspace run requires --task or --task-file")
 
 
 def _reject_elevated_host() -> None:
@@ -115,7 +153,7 @@ def _fixture_check(transport: FramedSocketTransport, python: str) -> bool:
 def _init_model_session(
     args: argparse.Namespace, *, is_fixture: bool,
 ) -> tuple[str, str, Any]:
-    task = _task(args)
+    task = _task(args, is_fixture=is_fixture)
     # Config loading reads local provider settings. Do not do it in preview/stage-only mode.
     from llm.providers import PROVIDERS, create_llm_client
 
@@ -129,8 +167,11 @@ def _init_model_session(
         client = create_llm_client(provider, model)
     except Exception:
         raise ValueError("could not initialize the chosen host model client; check provider configuration") from None
-    model_session = make_gate_c_session(client=client, task_prompt=task, max_steps=args.max_steps,
-                                        deadline_seconds=args.deadline_seconds)
+    model_session = make_gate_c_session(
+        client=client, task_prompt=task, max_steps=args.max_steps, max_tool_calls=args.max_tool_calls,
+        deadline_seconds=args.deadline_seconds, compact_trigger_bytes=args.compact_trigger_kb * 1024,
+        keep_recent_steps=args.keep_recent_steps,
+    )
 
     def session(transport: FramedSocketTransport, hello: dict[str, Any]) -> dict[str, Any]:
         if is_fixture and hello.get("venv_present") is not True:
@@ -143,20 +184,64 @@ def _init_model_session(
     return provider.key, model, session
 
 
+def _job_report(
+    result: GateBRunResult, profile: Profile, *, provider: str, model: str, print_patch: bool,
+    fixture_repo: Path | None, attached: bool,
+) -> tuple[dict[str, Any], int]:
+    output = result.session_output or {}
+    patches = {}
+    for source in profile.sources:
+        if source.kind == "git" and source.access == "writable":
+            path = result.review_dir / "sources" / source.name / "changes.patch"
+            if path.is_file():
+                patches[source.name] = path
+    fixture_passed = True
+    if fixture_repo is not None:
+        patch = patches.get("code")
+        fixture_passed = (
+            output.get("fixture_check_passed") is True and patch is not None and patch.stat().st_size > 0
+            and (fixture_repo / "calc.py").read_bytes() == _FIXTURE_CALC
+            and (fixture_repo / "test_calc.py").read_bytes() == _FIXTURE_TEST
+        )
+    report = {
+        "status": output.get("status", "failed") if fixture_passed else "fixture_not_verified",
+        "provider": provider, "model": model, "job_id": result.job_id, "vm_id": result.vm_id,
+        "preview_sha256": result.preview_sha256, "review_dir": str(result.review_dir),
+        "summary_path": str(result.review_dir / "summary.json"), "destroyed": result.destroyed,
+    }
+    if attached:
+        report["teardown_required"] = True
+    if print_patch:
+        # Report local paths, not untrusted patch contents on the terminal.
+        primary = patches.get("code") or (next(iter(patches.values())) if len(patches) == 1 else None)
+        report["patch_path"] = str(primary) if primary is not None else None
+        report["patch_paths"] = {name: str(path) for name, path in patches.items()}
+    return report, 0 if report["status"] == "completed" and (attached or result.destroyed) else 1
+
+
 def _run_attach(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     _reject_elevated_host()
     staged_path = args.attach_staged.resolve(strict=True)
     staged = json.loads(staged_path.read_text(encoding="utf-8"))
     profile = load_profile(Path(staged["profile_path"]))
     iso_info = staged["iso_info"]
-    is_fixture = bool(staged.get("is_fixture"))
-    repo = Path(staged["repo_path"])
-    run_dir = Path(staged["run_dir"])
-    review_dir = args.review_dir.resolve() if args.review_dir is not None else run_dir / "review"
+    is_fixture = staged.get("is_fixture") is True
+    sources = _source_paths(profile)
+    repo = Path(staged["repo_path"]).resolve(strict=True) if staged.get("repo_path") is not None else None
+    if "source_paths" in staged:
+        if staged["source_paths"] != [str(source) for source in sources]:
+            raise ValueError("staged source paths do not match the saved workspace profile")
+    elif sources != [repo]:
+        raise ValueError("legacy staged repo path does not match the saved workspace profile")
+    if is_fixture and (repo is None or sources != [repo]):
+        raise ValueError("fixture staging must identify its host fixture repository")
+    if args.approve_preview is not None and iso_info["preview_sha256"] != args.approve_preview:
+        raise ValueError("approval does not match the staged preview")
+    run_dir = Path(staged["run_dir"]).resolve(strict=True)
+    review_dir = (args.review_dir if args.review_dir is not None else run_dir / "review").resolve()
+    _check_output_paths(sources, run_dir, review_dir)
     if review_dir.exists():
         raise ValueError("review directory must not already exist")
-    if not is_fixture and review_dir.is_relative_to(repo):
-        raise ValueError("review directory must be outside the target checkout")
     provider_key, model, session = _init_model_session(args, is_fixture=is_fixture)
     result = run_attached_workspace_session(
         job_id=str(staged["job_id"]),
@@ -167,22 +252,8 @@ def _run_attach(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         review_dir=review_dir,
         session_fn=session,
     )
-    output = result.session_output or {}
-    patch = result.review_dir / "sources" / "code" / "changes.patch"
-    fixture_passed = (not is_fixture or
-                      (output.get("fixture_check_passed") is True and patch.is_file() and patch.stat().st_size > 0
-                       and (repo / "calc.py").read_bytes() == _FIXTURE_CALC
-                       and (repo / "test_calc.py").read_bytes() == _FIXTURE_TEST))
-    report = {
-        "status": output.get("status", "failed") if fixture_passed else "fixture_not_verified",
-        "provider": provider_key, "model": model, "job_id": result.job_id, "vm_id": result.vm_id,
-        "preview_sha256": result.preview_sha256, "review_dir": str(result.review_dir),
-        "summary_path": str(result.review_dir / "summary.json"), "destroyed": False,
-        "teardown_required": True,
-    }
-    if args.print_patch:
-        report["patch_path"] = str(patch) if patch.is_file() else None
-    return report, 0 if report["status"] == "completed" else 1
+    return _job_report(result, profile, provider=provider_key, model=model, print_patch=args.print_patch,
+                       fixture_repo=repo if is_fixture else None, attached=True)
 
 
 def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
@@ -193,14 +264,17 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     root = args.work_root.resolve()
     repo = args.repo.resolve(strict=True) if args.repo is not None else None
     review_override = args.review_dir.resolve() if args.review_dir is not None else None
-    if repo is not None and (root.is_relative_to(repo)
-                             or (review_override is not None and review_override.is_relative_to(repo))):
-        raise ValueError("work and review directories must be outside the target checkout")
+    loaded = load_profile(args.profile.resolve(strict=True)) if args.profile is not None else None
+    source_paths = _source_paths(loaded) if loaded is not None else ([] if repo is None else [repo])
+    _check_output_paths(source_paths, root, review_override)
     root.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix="gate-c-", dir=root))
-    if repo is None:
+    if args.fixture:
         repo = _fixture(run_dir / "fixture")
-    profile, preview_path, preview = _make_preview(args, repo, run_dir)
+        source_paths = [repo.resolve(strict=True)]
+    review_dir = (review_override or run_dir / "review").resolve()
+    _check_output_paths(source_paths, run_dir, review_dir)
+    profile, preview_path, preview = _make_preview(args, repo, run_dir, loaded)
     digest = str(preview["preview_sha256"])
     if args.preview_only:
         return {
@@ -211,7 +285,7 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         }, 0
     if args.approve_preview is not None and args.approve_preview != digest:
         raise ValueError(f"preview has changed or does not match approval; review {preview_path} before retrying")
-    if args.repo is not None and any(item["sensitive_name_warnings"] for item in preview["sources"]):
+    if not args.fixture and any(item["sensitive_name_warnings"] for item in preview["sources"]):
         raise ValueError(f"preview contains credential-like paths; inspect {preview_path} and exclude them")
 
     if args.stage_iso:
@@ -222,10 +296,12 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         iso_info = build_input_iso(profile, preview_path, digest, iso_path)
         staged_path = run_dir / "staged.json"
         staged_payload = {
-            "job_id": job_id, "run_dir": str(run_dir), "repo_path": str(repo),
+            "job_id": job_id, "run_dir": str(run_dir), "source_paths": [str(path) for path in source_paths],
             "is_fixture": bool(args.fixture), "profile_path": str(run_dir / "profile.json"),
             "preview_path": str(preview_path), "iso_path": str(iso_path), "iso_info": iso_info,
         }
+        if repo is not None:
+            staged_payload["repo_path"] = str(repo)
         staged_path.write_text(json.dumps(staged_payload, indent=2), encoding="utf-8")
         return {
             "status": "iso_staged", "staged_path": str(staged_path), "job_id": job_id,
@@ -234,7 +310,6 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             "total_bytes": iso_info["total_bytes"],
         }, 0
 
-    review_dir = review_override or run_dir / "review"
     if review_dir.exists():
         raise ValueError("review directory must not already exist")
     worker_vhdx = args.worker_vhdx.resolve(strict=True)
@@ -248,34 +323,21 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         controller=controller, review_dir=review_dir, iso_dir=run_dir / "iso", session_fn=session,
         spec=SandboxSpec(cpu_count=args.cpus, memory_mb=args.memory_mb, disk_gb=20, network_enabled=False),
     )
-    output = result.session_output or {}
-    patch = result.review_dir / "sources" / "code" / "changes.patch"
-    fixture_passed = (not args.fixture or
-                      (output.get("fixture_check_passed") is True and patch.is_file() and patch.stat().st_size > 0
-                       and (repo / "calc.py").read_bytes() == _FIXTURE_CALC
-                       and (repo / "test_calc.py").read_bytes() == _FIXTURE_TEST))
-    report = {
-        "status": output.get("status", "failed") if fixture_passed else "fixture_not_verified",
-        "provider": provider_key, "model": model, "job_id": result.job_id, "vm_id": result.vm_id,
-        "preview_sha256": result.preview_sha256, "review_dir": str(result.review_dir),
-        "summary_path": str(result.review_dir / "summary.json"), "destroyed": result.destroyed,
-    }
-    if args.print_patch:
-        # Report a local path, not terminal escape sequences from untrusted guest patch bytes.
-        report["patch_path"] = str(patch) if patch.is_file() else None
-    return report, 0 if report["status"] == "completed" and result.destroyed else 1
+    return _job_report(result, profile, provider=provider_key, model=model, print_patch=args.print_patch,
+                       fixture_repo=repo if args.fixture else None, attached=False)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     workspace = parser.add_mutually_exclusive_group(required=True)
     workspace.add_argument("--repo", type=Path, help="local checkout; snapshot uses committed blobs, not working files")
+    workspace.add_argument("--profile", type=Path, help="operator-owned Gate B multi-source profile JSON")
     workspace.add_argument("--fixture", action="store_true")
     workspace.add_argument("--attach-staged", type=Path, help="staged.json from --stage-iso to attach to an already-booted VM")
     provenance = parser.add_mutually_exclusive_group()
     provenance.add_argument("--upstream", help="local refs/remotes/... ref; no fetch is performed")
     provenance.add_argument("--allow-unpublished", action="store_true")
-    parser.add_argument("--revision", default="HEAD", help="HEAD or a full commit ID")
+    parser.add_argument("--revision", help="HEAD (default) or a full commit ID; for --repo only")
     parser.add_argument("--exclude", action="append", default=[], help="repeatable Gate B path glob")
     approval = parser.add_mutually_exclusive_group()
     approval.add_argument("--preview-only", action="store_true", help="write the manifest without booting or calling a model")
@@ -287,16 +349,26 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     task.add_argument("--task-file", type=Path)
     parser.add_argument("--provider", help="host provider key (workspace snippets may be sent to this provider)")
     parser.add_argument("--model")
-    parser.add_argument("--worker-vhdx", type=Path, default=Path(r"D:\NightShift\worker-v1\worker-v1.vhdx"))
-    parser.add_argument("--worker-sha256", help="trusted worker-image digest; required for a real repo run")
+    parser.add_argument("--worker-vhdx", type=Path, default=Path(r"D:\NightShift\worker-v2\worker-v2.vhdx"))
+    parser.add_argument("--worker-sha256", help="trusted worker-image digest; required when starting a real workspace VM")
     parser.add_argument("--work-root", type=Path, default=Path(r"D:\NightShift\gate-c-runs"))
     parser.add_argument("--review-dir", type=Path)
-    parser.add_argument("--max-steps", type=int, default=24)
-    parser.add_argument("--deadline-seconds", type=float, default=600)
+    parser.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
+    parser.add_argument("--max-tool-calls", type=int, default=DEFAULT_MAX_TOOL_CALLS)
+    parser.add_argument("--deadline-seconds", type=float, default=DEFAULT_DEADLINE_SECONDS)
+    parser.add_argument("--compact-trigger-kb", type=int, default=DEFAULT_COMPACT_TRIGGER_BYTES // 1024,
+                        help="trigger in KiB of estimated history; 0 disables compaction")
+    parser.add_argument("--keep-recent-steps", type=int, default=DEFAULT_KEEP_RECENT_STEPS)
     parser.add_argument("--memory-mb", type=int, default=4096)
     parser.add_argument("--cpus", type=int, default=2)
-    parser.add_argument("--print-patch", action="store_true", help="include the patch path in the JSON report")
+    parser.add_argument("--print-patch", action="store_true", help="include patch paths in the JSON report")
     args = parser.parse_args(argv)
+    for option, value in (("--approve-preview", args.approve_preview), ("--worker-sha256", args.worker_sha256)):
+        if value is not None and not _SHA.fullmatch(value):
+            parser.error(f"{option} must be 64 lowercase hexadecimal digits")
+    if args.profile is not None and (args.upstream is not None or args.allow_unpublished
+                                     or args.revision is not None or args.exclude):
+        parser.error("--upstream, --allow-unpublished, --revision and --exclude are for --repo; edit the profile instead")
     if args.attach_staged is not None:
         if not args.vm_id or not _GUID.fullmatch(args.vm_id):
             parser.error("--attach-staged requires a valid --vm-id GUID")
@@ -309,21 +381,19 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--vm-id is only valid with --attach-staged")
     if args.stage_iso and args.preview_only:
         parser.error("--stage-iso cannot be combined with --preview-only")
-    if args.fixture and (args.upstream or args.approve_preview or args.revision != "HEAD" or args.exclude):
-        parser.error("fixture generates its own committed snapshot; provenance, exclusions and approval are for --repo")
+    if args.fixture and (args.upstream or args.approve_preview or args.revision is not None or args.exclude):
+        parser.error("fixture generates its own committed snapshot without provenance, exclusions or approval flags")
     if args.repo and not (args.upstream or args.allow_unpublished):
         parser.error("--repo requires --upstream or explicit --allow-unpublished")
+    real_workspace = args.repo is not None or args.profile is not None
     if args.stage_iso:
-        if args.repo and not args.approve_preview:
-            parser.error("--stage-iso for --repo requires --approve-preview")
+        if real_workspace and not args.approve_preview:
+            parser.error("--stage-iso for --repo or --profile requires --approve-preview")
     elif not args.preview_only:
         if not args.provider:
             parser.error("a live run requires --provider")
-        if args.repo and not (args.approve_preview and args.worker_sha256 and (args.task or args.task_file)):
-            parser.error("a real repo run requires --approve-preview, --worker-sha256, and --task or --task-file")
-    for option, value in (("--approve-preview", args.approve_preview), ("--worker-sha256", args.worker_sha256)):
-        if value is not None and not _SHA.fullmatch(value):
-            parser.error(f"{option} must be 64 lowercase hexadecimal digits")
+        if real_workspace and not (args.approve_preview and args.worker_sha256 and (args.task or args.task_file)):
+            parser.error("a real workspace run requires --approve-preview, --worker-sha256, and --task or --task-file")
     return args
 
 

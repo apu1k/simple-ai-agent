@@ -80,13 +80,51 @@ python -m night_shifts.gate_c_live --repo C:\data\git\private\ai_agent `
 
 Use `--upstream refs/remotes/...` instead of `--allow-unpublished` to require
 local evidence that the selected commit was published. Only committed Git blobs
-are staged, not working-tree edits or untracked files. Review and work paths must
-be outside the target checkout. The model transcript in `summary.json` records
-step/tool/result status and elapsed time without arguments or tool output. Its
-final model text can still contain work-derived material. A partial run may
-export usable edits with a non-success status. Deadline enforcement is
-cooperative around synchronous provider calls, with SDK timeouts narrowed for
-clients supporting worker request limits; it is not a hard cancellation SLA.
+are staged, not working-tree edits or untracked files.
+
+**Multi-source workspace:** use `--profile <profile.json>` instead of `--repo`.
+For example, attach a writable Git snapshot and a read-only reference folder:
+
+```json
+{
+  "version": 1,
+  "sources": [
+    {"name": "code", "kind": "git", "path": "C:/projects/app", "access": "writable", "allow_unpublished": true},
+    {"name": "reference", "kind": "folder", "path": "C:/review/reference", "access": "read-only"}
+  ]
+}
+```
+
+Set provenance, revision and exclusions in the profile, not on the command
+line. Run `--profile <profile.json> --preview-only`, review every source, then
+repeat with `--approve-preview <sha256> --stage-iso` (or the direct-run arguments
+above). Staging saves its own profile copy. `--attach-staged` uses that copy
+and requires an explicit provider and task for real workspaces. All sources
+are subject to credential-like filename checks. Work and review directories
+must be outside every source; a review directory must not contain a source
+either. Read-only-only profiles are valid for review tasks. With
+`--print-patch`, `patch_paths` maps writable Git source names to their exported
+patches; folder changes are listed in `summary.json` instead.
+
+**Limits and compaction:** defaults are `--max-steps 48`, `--max-tool-calls 200`
+and `--deadline-seconds 900`; allowed maxima are 200 turns, 500 total calls and
+7,200 seconds, with at most 16 calls in one model reply. By default, after
+512 KiB of estimated local history, Gate C can mask older large tool results
+and edit arguments while keeping the original instructions and the latest four
+tool turns. Tune with `--compact-trigger-kb` (`0` disables it) and
+`--keep-recent-steps`. This is deterministic, with no extra summarization
+request. For compatible stateful providers, the next request starts a fresh
+chain from replayed history; it does not rerun the summarized tools. This
+reduces context for future requests, not data already sent to the provider.
+The 2 MiB local hard cap still applies if compaction cannot make enough room.
+
+The model transcript in `summary.json` records step/tool/result status and
+elapsed time without arguments or tool output. `session_output.compactions`
+reports the number of times history was shortened. The final model text can
+still contain work-derived material. A partial run may export usable edits
+with a non-success status. Deadline enforcement is cooperative around
+synchronous provider calls, with SDK timeouts narrowed for clients supporting
+worker request limits; it is not a hard cancellation SLA.
 
 ## Live verification log
 
