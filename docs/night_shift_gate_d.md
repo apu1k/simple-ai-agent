@@ -1,0 +1,74 @@
+# Gate D1: sandbox broker and sequential jobs
+
+The user-facing name is **Sandbox**; the Python package remains `night_shifts`.
+Jobs queue in SQLite and start one disposable VM on demand. There is no idle
+VM pool. Dependencies are execution order only: `--depends-on <job-id>` waits
+for a completed predecessor; a failed or cancelled predecessor cancels its
+queued dependents. Output patches are never applied or inherited implicitly.
+
+## What runs where
+
+- The normal Windows user owns preview approval, workspace staging, the queue,
+  model calls, and review export. The VM has no connected network and no keys.
+  The selected provider can still receive task text and exposed source snippets
+  **from the host**. A filename check is not a secret scan.
+- The one-time, reviewed `install_sandbox_broker_task.ps1` installs the fixed
+  `\AiAgentSandboxBroker` SYSTEM task. It pins `worker-v2.vhdx` by SHA-256; its
+  protected code accepts no command strings, arbitrary image paths, or network
+  settings. The user can trigger the task and read receipts, not change it.
+- The task takes a bounded JSON request and a digest-bound, fixed-name ISO from
+  its sibling inbox. It rejects links, copies the held ISO into protected
+  staging, and attaches only that copy. SQLite records the action and job
+  before Hyper-V work. Reopening a pending request cannot repeat a lifecycle
+  side effect. This is not a boundary against a Windows administrator.
+
+Build a bundle unelevated from a reviewed offline x64 CPython 3.14 Windows
+embeddable ZIP:
+
+```powershell
+python -m night_shifts.sandbox_broker_bundle --python-zip <reviewed-zip> --output <new-bundle.zip>
+```
+
+The installer takes `-BundlePath`, the independently reviewed `-BundleSha256`,
+`-WorkerImage`, and `-OperatorSid` in a separate approved Administrator step.
+It never starts a VM or overwrites an existing install; inspect any incomplete
+install rather than rerunning it. Gate D1's offline tests do not verify live
+Task Scheduler ACLs, Hyper-V, or `AF_HYPERV` as the operator.
+
+## Running jobs after installation
+
+For a single smoke run without the queue:
+
+```powershell
+python -m night_shifts.gate_c_live --fixture --use-broker --provider openai --model gpt-6.2-sol --print-patch
+```
+
+For queued runs, first review Gate C's `--profile ... --preview-only` result.
+With the same operator-owned profile and the reviewed digest:
+
+```powershell
+python -m night_shifts.sandbox_runner enqueue --profile <profile.json> `
+  --approve-preview <sha256> --provider <key> --model <model-id> --task-file <task.txt> `
+  --work-root <local-work-dir> --review-dir <new-review-dir>
+python -m night_shifts.sandbox_runner serve
+```
+
+`serve` is a foreground process you can start in a separate terminal or
+supervise independently of chat. `run-once` handles at most one job. All
+commands accept `--db-path` before the subcommand; use the same database for
+`status [--job-id <id>]`, `cancel --job-id <id>`, and the supervisor. Gate D2
+will add chat and F9 integration. No autostart is set up by this installer.
+
+The runner rechecks the exact preview before staging and again through Gate B
+when building the ISO. The lease stays live during blocking provider, staging,
+and VM work. `cancel` stops queued jobs immediately and active sessions before
+the next tool or model request; it cannot interrupt an in-flight synchronous
+request. Partial work may be available in the review bundle. A completed model
+report is not proof tests passed; inspect the bundle.
+
+An expired lease or missing broker receipt is **not proof that the VM stopped**.
+The queue blocks further starts when cleanup is uncertain. After reviewing the
+job status, explicitly run `reconcile --job-id <id>` for that exact job. This
+checks broker ownership, fences a delayed start for the same job, and only
+clears the queue slot after a successful cleanup receipt. This does not delete
+other Gate A/B/C VMs. Keep unknown receipts and runner artifacts for diagnosis.

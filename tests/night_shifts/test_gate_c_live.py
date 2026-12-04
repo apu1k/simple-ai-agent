@@ -84,6 +84,32 @@ def test_cli_uses_operator_provider_and_offline_spec(
     assert report["status"] == "completed" and report["provider"] == "fake" and report["destroyed"]
 
 
+def test_use_broker_wires_fixed_lifecycle_without_opening_local_worker_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = gate_c_live._fixture(tmp_path / "repo")
+    broker = SimpleNamespace(is_installed=lambda: True)
+    monkeypatch.setattr(gate_c_live, "SandboxBrokerClient", lambda: broker)
+    monkeypatch.setattr(gate_c_live, "HyperVSandboxController", lambda *_: pytest.fail("used direct Hyper-V"))
+    monkeypatch.setattr(gate_c_live, "_init_model_session", lambda *_, **__: ("fake", "model", object()))
+    common = ["--repo", str(repo), "--allow-unpublished", "--work-root", str(tmp_path / "runs")]
+    assert gate_c_live.main(common + ["--preview-only"]) == 0
+    digest = json.loads(capsys.readouterr().out)["preview_sha256"]
+
+    def run(**kwargs: Any) -> SimpleNamespace:
+        assert kwargs["controller"].client is broker
+        assert kwargs["spec"].network_enabled is False
+        return SimpleNamespace(job_id="job", vm_id=_VM_GUID, preview_sha256=digest, review_dir=kwargs["review_dir"],
+                               session_output={"status": "completed"}, destroyed=True)
+
+    monkeypatch.setattr(gate_c_live, "run_workspace_session", run)
+    args = common + ["--use-broker", "--approve-preview", digest, "--provider", "fake", "--task", "read"]
+    assert gate_c_live.main(args) == 0
+    assert json.loads(capsys.readouterr().out)["destroyed"] is True
+    with pytest.raises(SystemExit):
+        gate_c_live.main(args + ["--worker-vhdx", str(tmp_path / "untrusted.vhdx")])
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_stage_iso_and_attach_staged_keep_vm_lifecycle_separate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], legacy: bool,

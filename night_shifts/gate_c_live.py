@@ -29,8 +29,11 @@ from night_shifts.gate_c_agent import (
     make_gate_c_session,
 )
 from night_shifts.models import SandboxSpec
+from night_shifts.sandbox_broker_client import BrokerWorkspaceController, SandboxBrokerClient
+from night_shifts.sandbox_broker_protocol import WORKER_IMAGE_SHA256
 from night_shifts.storage import SandboxStore
 
+_DEFAULT_WORKER = Path(r"D:\NightShift\worker-v2\worker-v2.vhdx")
 _FIXTURE_TASK = (
     "Fix the bug in calc.py so add returns the sum of the arguments. "
     "Only modify calc.py. Run python -m pytest -q and report its actual result."
@@ -312,12 +315,18 @@ def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     if review_dir.exists():
         raise ValueError("review directory must not already exist")
-    worker_vhdx = args.worker_vhdx.resolve(strict=True)
-    base_sha = args.worker_sha256 or _sha256_file(worker_vhdx)
+    controller: BrokerWorkspaceController | HyperVSandboxController
+    if args.use_broker:
+        broker = SandboxBrokerClient()
+        if not broker.is_installed():
+            raise ValueError("the fixed sandbox broker is not installed")
+        controller = BrokerWorkspaceController(broker)
+    else:
+        worker_vhdx = args.worker_vhdx.resolve(strict=True)
+        base_sha = args.worker_sha256 or _sha256_file(worker_vhdx)
+        config = HyperVConfig(base_image=worker_vhdx, base_image_sha256=base_sha, workspace_root=run_dir / "vms")
+        controller = HyperVSandboxController(config, SandboxStore(run_dir / "sandboxes.json"))
     provider_key, model, session = _init_model_session(args, is_fixture=bool(args.fixture))
-
-    config = HyperVConfig(base_image=worker_vhdx, base_image_sha256=base_sha, workspace_root=run_dir / "vms")
-    controller = HyperVSandboxController(config, SandboxStore(run_dir / "sandboxes.json"))
     result = run_workspace_session(
         profile=profile, preview_path=preview_path, approved_preview_sha256=digest,
         controller=controller, review_dir=review_dir, iso_dir=run_dir / "iso", session_fn=session,
@@ -349,7 +358,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     task.add_argument("--task-file", type=Path)
     parser.add_argument("--provider", help="host provider key (workspace snippets may be sent to this provider)")
     parser.add_argument("--model")
-    parser.add_argument("--worker-vhdx", type=Path, default=Path(r"D:\NightShift\worker-v2\worker-v2.vhdx"))
+    parser.add_argument("--use-broker", action="store_true", help="start and destroy through the installed SYSTEM broker")
+    parser.add_argument("--worker-vhdx", type=Path, default=_DEFAULT_WORKER)
     parser.add_argument("--worker-sha256", help="trusted worker-image digest; required when starting a real workspace VM")
     parser.add_argument("--work-root", type=Path, default=Path(r"D:\NightShift\gate-c-runs"))
     parser.add_argument("--review-dir", type=Path)
@@ -369,6 +379,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     if args.profile is not None and (args.upstream is not None or args.allow_unpublished
                                      or args.revision is not None or args.exclude):
         parser.error("--upstream, --allow-unpublished, --revision and --exclude are for --repo; edit the profile instead")
+    if args.use_broker:
+        if args.attach_staged or args.stage_iso or args.preview_only:
+            parser.error("--use-broker starts and destroys a VM and cannot be combined with stage/attach/preview")
+        if args.worker_vhdx != _DEFAULT_WORKER or args.worker_sha256 not in (None, WORKER_IMAGE_SHA256):
+            parser.error("--use-broker uses only the installed, pinned worker image")
     if args.attach_staged is not None:
         if not args.vm_id or not _GUID.fullmatch(args.vm_id):
             parser.error("--attach-staged requires a valid --vm-id GUID")
@@ -392,8 +407,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     elif not args.preview_only:
         if not args.provider:
             parser.error("a live run requires --provider")
-        if real_workspace and not (args.approve_preview and args.worker_sha256 and (args.task or args.task_file)):
-            parser.error("a real workspace run requires --approve-preview, --worker-sha256, and --task or --task-file")
+        if real_workspace and not (args.approve_preview and (args.use_broker or args.worker_sha256)
+                                   and (args.task or args.task_file)):
+            parser.error("a real run requires --approve-preview, --task or --task-file, "
+                         "and either --worker-sha256 or --use-broker")
     return args
 
 

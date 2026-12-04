@@ -1,0 +1,356 @@
+"""Unelevated sequential supervisor for previously approved sandbox jobs."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import os
+import sys
+import tempfile
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Protocol
+
+from llm.base import LLMClient
+from night_shifts.gate_b_iso import build_input_iso
+from night_shifts.gate_b_preview import build_preview, canonical
+from night_shifts.gate_b_profile import Profile, parse_profile
+from night_shifts.gate_b_runner import TransportFactory, run_attached_workspace_session
+from night_shifts.gate_c_agent import GateCProgress, make_gate_c_session
+from night_shifts.gate_c_live import _check_output_paths, _reject_elevated_host, _source_paths, _task
+from night_shifts.sandbox_broker_client import BrokerOutcomeUnknown, BrokerRejected, SandboxBrokerClient
+from night_shifts.sandbox_queue import (
+    ApprovedSandboxJob,
+    SandboxJob,
+    SandboxLimits,
+    SandboxQueue,
+    SandboxQueueError,
+    TerminalCleanup,
+    TerminalStatus,
+)
+
+_DEFAULT_QUEUE = Path(r"D:\NightShift\sandbox_queue.sqlite3")
+
+
+class RunnerBroker(Protocol):
+    def start_vm(self, job_id: str, iso_path: Path, *, memory_mb: int, cpus: int,
+                 iso_sha256: str) -> dict[str, Any]: ...
+
+    def destroy_vm(self, sandbox_id: str) -> dict[str, Any]: ...
+
+    def reconcile(self, job_id: str) -> dict[str, Any]: ...
+
+
+ClientFactory = Callable[[str, str], LLMClient]
+
+
+def _provider_client(provider: str, model: str) -> LLMClient:
+    from llm.providers import PROVIDERS, create_llm_client
+
+    config = PROVIDERS.get(provider)
+    if config is None:
+        raise ValueError("requested provider is not configured")
+    return create_llm_client(config, model)
+
+
+@contextmanager
+def _supervisor_lock(path: Path) -> Iterator[None]:
+    # Stable file/byte; never delete it or allow an expired DB lease to break it.
+    # An OS releases the lock if the actual runner process exits.
+    with path.open("a+b") as stream:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SandboxQueueError("this queue already has an active supervisor or is unavailable") from None
+        yield
+
+
+def _verified_preview(profile: Profile, approved: str) -> dict[str, Any]:
+    preview = build_preview(profile)
+    if not hmac.compare_digest(str(preview["preview_sha256"]), approved):
+        raise SandboxQueueError("workspace differs from the approved preview")
+    sources = preview.get("sources")
+    if not isinstance(sources, list) or any(
+        not isinstance(item, dict) or item.get("sensitive_name_warnings") != [] for item in sources
+    ):
+        raise SandboxQueueError("approved preview still contains credential-like names or invalid source metadata")
+    return preview
+
+
+class _Lease:
+    def __init__(self, queue: SandboxQueue, job: SandboxJob, runner_id: str, seconds: int) -> None:
+        self.queue, self.job, self.runner_id, self.seconds = queue, job, runner_id, seconds
+        self.stop = threading.Event()
+        self.lost = threading.Event()
+        self.thread = threading.Thread(target=self._heartbeat, name="sandbox-lease", daemon=True)
+
+    def __enter__(self) -> _Lease:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop.set()
+        self.thread.join()
+
+    def _heartbeat(self) -> None:
+        while not self.stop.wait(min(5.0, self.seconds / 3)):
+            try:
+                self.queue.renew_lease(self.job.job_id, self.runner_id, lease_seconds=self.seconds)
+            except Exception:
+                self.lost.set()
+                return
+
+    def cancellation_requested(self) -> bool:
+        if self.lost.is_set():
+            raise SandboxQueueError("heartbeat lost; stopping before the next tool or model call")
+        return self.queue.is_cancellation_requested(self.job.job_id, self.runner_id)
+
+    def progress(self, progress: GateCProgress) -> None:
+        self.queue.renew_lease(
+            self.job.job_id, self.runner_id, lease_seconds=self.seconds, steps=progress["steps"],
+            tool_calls=progress["tool_calls"], compactions=progress["compactions"],
+        )
+
+
+class SandboxRunner:
+    def __init__(self, queue: SandboxQueue, *, broker: RunnerBroker, client_factory: ClientFactory = _provider_client,
+                 transport_factory: TransportFactory | None = None,
+                 poll_interval: float = 2.0, lease_seconds: int = 120, runner_id: str | None = None) -> None:
+        if not 0 < poll_interval <= 60 or type(lease_seconds) is not int or not 3 <= lease_seconds <= 3600:
+            raise ValueError("invalid poll interval or supervisor lease")
+        self.queue, self.broker = queue, broker
+        self.client_factory, self.transport_factory = client_factory, transport_factory
+        self.poll_interval, self.lease_seconds = poll_interval, lease_seconds
+        self.runner_id = runner_id or f"pid-{os.getpid()}-{uuid.uuid4().hex}"
+        self.lock_file = queue.path.resolve().with_name(queue.path.name + ".runner.lock")
+
+    def _run_job(self, job: SandboxJob, lease: _Lease) -> tuple[TerminalStatus, TerminalCleanup, str | None, str | None]:
+        request = job.request
+        status: TerminalStatus = "failed"
+        cleanup: TerminalCleanup = "cleaned"
+        session_status = None
+        error_code: str | None = "workspace_validation_failed"
+        sandbox_id = None
+        try:
+            if lease.cancellation_requested():
+                return "cancelled", "cleaned", None, None
+            profile = parse_profile(request.profile_json.encode("ascii"))
+            work, review = request.work_root.resolve(), request.review_dir.resolve()
+            _check_output_paths(_source_paths(profile), work, review)
+            if review.exists():
+                raise SandboxQueueError("review directory already exists")
+            preview = _verified_preview(profile, request.preview_sha256)
+            work.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=f"{job.job_id}-", dir=work, ignore_cleanup_errors=True) as name:
+                root = Path(name)
+                preview_path = root / "preview.json"
+                preview_path.write_bytes(canonical(preview))
+                iso_path = root / "workspace.iso"
+                error_code = "workspace_staging_failed"
+                iso_info = build_input_iso(profile, preview_path, request.preview_sha256, iso_path)
+                if lease.cancellation_requested():
+                    return "cancelled", "cleaned", None, None
+                limits = request.limits
+                error_code = "provider_initialization_failed"
+                session = make_gate_c_session(
+                    client=self.client_factory(request.provider, request.model), task_prompt=request.task_prompt,
+                    max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
+                    deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
+                    keep_recent_steps=limits.keep_recent_steps, cancellation_requested=lease.cancellation_requested,
+                    on_progress=lease.progress,
+                )
+                if lease.cancellation_requested():
+                    return "cancelled", "cleaned", None, None
+                error_code = "vm_start_unconfirmed"
+                cleanup = "unknown"
+                try:
+                    started = self.broker.start_vm(job.job_id, iso_path, memory_mb=limits.memory_mb,
+                                                   cpus=limits.cpus, iso_sha256=iso_info["iso_sha256"])
+                except BrokerRejected as exc:
+                    if exc.error_code in {"invalid_media", "broker_busy"}:
+                        cleanup = "cleaned"  # This request did not start a VM.
+                    error_code = exc.error_code
+                    raise
+                sandbox_id = started["sandbox_id"]
+                vm_id = started["vm_id"]
+                self.queue.mark_running(job.job_id, self.runner_id, sandbox_id=sandbox_id, vm_id=vm_id)
+                error_code = "workspace_session_failed"
+                result = run_attached_workspace_session(
+                    job_id=job.job_id, sandbox_id=sandbox_id, vm_id=vm_id, profile=profile, iso_info=iso_info,
+                    review_dir=review, transport_factory=self.transport_factory, session_fn=session,
+                )
+                output = result.session_output or {}
+                session_status = output.get("status")
+                if session_status == "completed":
+                    status, error_code = "completed", None
+                elif session_status == "cancelled":
+                    status, error_code = "cancelled", None
+                else:
+                    error_code = "model_session_incomplete"
+        except Exception:
+            # Neither provider exceptions nor guest-derived error text belong in SQLite.
+            pass
+        finally:
+            if sandbox_id is not None:
+                try:
+                    self.broker.destroy_vm(sandbox_id)
+                    cleanup = "cleaned"
+                except BrokerOutcomeUnknown:
+                    cleanup, error_code = "unknown", "vm_cleanup_unconfirmed"
+                except Exception:
+                    cleanup, error_code = "cleanup_failed", "vm_cleanup_failed"
+        if cleanup != "cleaned" and status == "completed":
+            status = "failed"
+        return status, cleanup, session_status, error_code
+
+    def _run_once(self) -> SandboxJob | None:
+        # Also runs while idle so expired rows become visible even if the process
+        # restarted before the old lease could expire. No automatic VM retries.
+        self.queue.recover_interrupted_jobs()
+        job = self.queue.claim_next_job(self.runner_id, lease_seconds=self.lease_seconds)
+        if job is None:
+            return None
+        with _Lease(self.queue, job, self.runner_id, self.lease_seconds) as lease:
+            status, cleanup, session_status, code = self._run_job(job, lease)
+        return self.queue.complete_job(job.job_id, self.runner_id, status=status, cleanup_status=cleanup,
+                                       session_status=session_status, error_code=code)
+
+    def run_once(self) -> SandboxJob | None:
+        _reject_elevated_host()
+        with _supervisor_lock(self.lock_file):
+            return self._run_once()
+
+    def serve_forever(self, stop_event: threading.Event | None = None) -> None:
+        _reject_elevated_host()
+        stop = stop_event or threading.Event()
+        with _supervisor_lock(self.lock_file):
+            while not stop.is_set():
+                if self._run_once() is None:
+                    stop.wait(self.poll_interval)
+
+    def reconcile(self, job_id: str) -> SandboxJob:
+        """Explicit operator action, only for one interrupted/uncertain queue job."""
+        _reject_elevated_host()
+        with _supervisor_lock(self.lock_file):
+            self.queue.recover_interrupted_jobs()
+            job = self.queue.get(job_id)
+            if job is None or job.status not in ("failed", "cancelled") or job.cleanup_status not in (
+                "unknown", "cleanup_failed",
+            ):
+                raise SandboxQueueError("no uncertain cleanup for this job")
+            self.broker.reconcile(job_id)
+            return self.queue.record_verified_cleanup(job_id)
+
+
+def _status(job: SandboxJob) -> dict[str, Any]:
+    # Public status doesn't serialize the persisted task text or preview inputs.
+    return {"job_id": job.job_id, "status": job.status, "cleanup_status": job.cleanup_status,
+            "depends_on_job_id": job.request.depends_on_job_id, "provider": job.request.provider,
+            "model": job.request.model, "steps": job.steps, "tool_calls": job.tool_calls,
+            "compactions": job.compactions, "started_at": job.started_at, "finished_at": job.finished_at,
+            "last_heartbeat_at": job.last_heartbeat_at, "session_status": job.session_status, "error_code": job.error_code,
+            "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id}
+
+
+def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
+    with args.profile.open("rb") as stream:
+        raw = stream.read(256 * 1024 + 1)
+    profile = parse_profile(raw)
+    work, review = args.work_root.resolve(), args.review_dir.resolve()
+    _check_output_paths(_source_paths(profile), work, review)
+    if review.exists():
+        raise ValueError("review directory already exists")
+    preview = _verified_preview(profile, args.approve_preview)
+    summary = {key: preview[key] for key in ("total_files", "total_bytes", "preview_sha256")}
+    return queue.enqueue(ApprovedSandboxJob(
+        profile_json=canonical(json.loads(raw)).decode("ascii"), preview_sha256=args.approve_preview,
+        provider=args.provider, model=args.model, task_prompt=_task(args, is_fixture=False),
+        work_root=work, review_dir=review, preview_summary_json=canonical(summary).decode("ascii"),
+        depends_on_job_id=args.depends_on, limits=SandboxLimits(
+            max_steps=args.max_steps, max_tool_calls=args.max_tool_calls, deadline_seconds=args.deadline_seconds,
+            memory_mb=args.memory_mb, cpus=args.cpus,
+        ),
+    ))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db-path", type=Path, default=_DEFAULT_QUEUE)
+    commands = parser.add_subparsers(dest="command", required=True)
+    enqueue = commands.add_parser("enqueue", help="queue an already-reviewed preview; no VM or API call")
+    for option in ("profile", "work-root", "review-dir", "task-file"):
+        enqueue.add_argument(f"--{option}", required=True, type=Path)
+    enqueue.set_defaults(task=None)
+    for option in ("approve-preview", "provider", "model"):
+        enqueue.add_argument(f"--{option}", required=True)
+    enqueue.add_argument("--depends-on")
+    defaults = SandboxLimits()
+    enqueue.add_argument("--max-steps", type=int, default=defaults.max_steps)
+    enqueue.add_argument("--max-tool-calls", type=int, default=defaults.max_tool_calls)
+    enqueue.add_argument("--deadline-seconds", type=float, default=defaults.deadline_seconds)
+    enqueue.add_argument("--cpus", type=int, default=defaults.cpus)
+    enqueue.add_argument("--memory-mb", type=int, default=defaults.memory_mb)
+    commands.add_parser("serve", help="run a foreground supervisor independent of chat")
+    commands.add_parser("run-once")
+    commands.add_parser("status").add_argument("--job-id")
+    commands.add_parser("cancel").add_argument("--job-id", required=True)
+    reconcile = commands.add_parser("reconcile", help="explicitly clean up one exact, uncertain job")
+    reconcile.add_argument("--job-id", required=True)
+    reconcile.add_argument("--broker-only", action="store_true", help="one-off Gate C broker job outside this queue")
+    args = parser.parse_args(argv)
+    try:
+        _reject_elevated_host()
+        if args.command == "reconcile" and args.broker_only:
+            print(json.dumps(SandboxBrokerClient().reconcile(args.job_id)))
+            return 0
+        queue = SandboxQueue(args.db_path.resolve())
+        if args.command == "enqueue":
+            result: Any = _status(_enqueue(queue, args))
+        elif args.command == "status":
+            if args.job_id is None:
+                result = [_status(job) for job in queue.list_jobs()]
+            else:
+                job = queue.get(args.job_id)
+                if job is None:
+                    raise SandboxQueueError("unknown sandbox job")
+                result = _status(job)
+        elif args.command == "cancel":
+            result = _status(queue.request_cancel(args.job_id))
+        else:
+            broker = SandboxBrokerClient()
+            if not broker.is_installed():
+                raise SandboxQueueError("sandbox broker not installed; no job was started")
+            runner = SandboxRunner(queue, broker=broker)
+            if args.command == "serve":
+                runner.serve_forever()
+                return 0
+            if args.command == "reconcile":
+                result = _status(runner.reconcile(args.job_id))
+            else:
+                job = runner.run_once()
+                result = _status(job) if job is not None else None
+        print(json.dumps(result, indent=2))
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except (SandboxQueueError, BrokerOutcomeUnknown, BrokerRejected) as exc:
+        print(f"Sandbox supervisor: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"Sandbox supervisor failed ({type(exc).__name__}).", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

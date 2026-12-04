@@ -135,7 +135,11 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def load_profile(path: Path) -> Profile:
     with path.open("rb") as stream:
-        data = stream.read(_MAX_PROFILE_BYTES + 1)
+        return parse_profile(stream.read(_MAX_PROFILE_BYTES + 1))
+
+
+def parse_profile(data: bytes) -> Profile:
+    """Validate an immutable profile snapshot using the same rules as the file loader."""
     if len(data) > _MAX_PROFILE_BYTES:
         raise PreviewError("workspace profile is too large")
     try:

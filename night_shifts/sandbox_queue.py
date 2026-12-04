@@ -1,0 +1,418 @@
+"""Unelevated durable queue for explicitly approved, disposable sandbox jobs.
+
+The queue never calls a provider or Hyper-V. A runner must hold the supervisor
+process lock before recovering expired leases, and independently verify cleanup
+before clearing an unknown outcome. A lease expiring is not proof a VM stopped.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import time
+import uuid
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+JobStatus = Literal["queued", "provisioning", "running", "completed", "failed", "cancelled"]
+CleanupStatus = Literal["pending", "cleaned", "cleanup_failed", "unknown"]
+TerminalStatus = Literal["completed", "failed", "cancelled"]
+TerminalCleanup = Literal["cleaned", "cleanup_failed", "unknown"]
+_SHA = re.compile(r"[0-9a-f]{64}")
+_ID = re.compile(r"[0-9a-f]{32}")
+_GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+_RUNNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
+_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SESSION_STATUSES = frozenset({
+    "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
+})
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sandbox_jobs (
+    job_id TEXT PRIMARY KEY,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    status TEXT NOT NULL CHECK(status IN ('queued','provisioning','running','completed','failed','cancelled')),
+    cleanup_status TEXT NOT NULL CHECK(cleanup_status IN ('pending','cleaned','cleanup_failed','unknown')),
+    depends_on_job_id TEXT REFERENCES sandbox_jobs(job_id),
+    profile_json TEXT NOT NULL,
+    preview_sha256 TEXT NOT NULL,
+    preview_summary_json TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    task_prompt TEXT NOT NULL,
+    limits_json TEXT NOT NULL,
+    work_root TEXT NOT NULL,
+    review_dir TEXT NOT NULL UNIQUE,
+    cancellation_requested INTEGER NOT NULL DEFAULT 0 CHECK(cancellation_requested IN (0,1)),
+    runner_id TEXT,
+    lease_expires_at REAL,
+    sandbox_id TEXT,
+    vm_id TEXT,
+    steps INTEGER NOT NULL DEFAULT 0,
+    tool_calls INTEGER NOT NULL DEFAULT 0,
+    compactions INTEGER NOT NULL DEFAULT 0,
+    last_heartbeat_at REAL,
+    session_status TEXT,
+    error_code TEXT
+);
+CREATE INDEX IF NOT EXISTS sandbox_jobs_fifo ON sandbox_jobs(status, created_at);
+CREATE INDEX IF NOT EXISTS sandbox_jobs_deps ON sandbox_jobs(depends_on_job_id);
+"""
+
+
+class SandboxQueueError(RuntimeError):
+    """A requested queue state transition was not permitted."""
+
+
+def _bounded_int(value: int, minimum: int, maximum: int, name: str) -> None:
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
+
+
+@dataclass(frozen=True)
+class SandboxLimits:
+    max_steps: int = 48
+    max_tool_calls: int = 200
+    deadline_seconds: float = 900.0
+    compact_trigger_bytes: int = 512 * 1024
+    keep_recent_steps: int = 4
+    memory_mb: int = 4096
+    cpus: int = 2
+
+    def __post_init__(self) -> None:
+        for name, value, low, high in (
+            ("max_steps", self.max_steps, 1, 200), ("max_tool_calls", self.max_tool_calls, 1, 500),
+            ("keep_recent_steps", self.keep_recent_steps, 1, 20), ("memory_mb", self.memory_mb, 1024, 16384),
+            ("cpus", self.cpus, 1, 8),
+        ):
+            _bounded_int(value, low, high, name)
+        if type(self.deadline_seconds) not in (int, float) or not 0 < self.deadline_seconds <= 7200:
+            raise ValueError("deadline_seconds must be positive and at most 7200")
+        trigger = self.compact_trigger_bytes
+        if type(trigger) is not int or (trigger != 0 and not 32 * 1024 <= trigger < 2 * 1024 * 1024):
+            raise ValueError("compact_trigger_bytes must be zero or at least 32 KiB and below 2 MiB")
+
+
+@dataclass(frozen=True)
+class ApprovedSandboxJob:
+    """Immutable input captured at approval; the runner revalidates the snapshot.
+
+    Do not place credentials in the task prompt. The final model text and any
+    tool payloads belong only in the review bundle, never in queue telemetry.
+    """
+
+    profile_json: str
+    preview_sha256: str
+    provider: str
+    model: str
+    task_prompt: str = field(repr=False)
+    work_root: Path
+    review_dir: Path
+    limits: SandboxLimits = field(default_factory=SandboxLimits)
+    preview_summary_json: str = field(default="{}", repr=False)
+    depends_on_job_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SandboxJob:
+    job_id: str
+    request: ApprovedSandboxJob = field(repr=False)
+    status: JobStatus
+    cleanup_status: CleanupStatus
+    created_at: float
+    updated_at: float
+    started_at: float | None
+    finished_at: float | None
+    cancellation_requested: bool
+    runner_id: str | None
+    lease_expires_at: float | None
+    sandbox_id: str | None
+    vm_id: str | None
+    steps: int
+    tool_calls: int
+    compactions: int
+    last_heartbeat_at: float | None
+    session_status: str | None
+    error_code: str | None
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _json_object(text: str, limit: int) -> str:
+    if not isinstance(text, str) or len(text.encode("utf-8")) > limit:
+        raise ValueError("invalid or oversized JSON snapshot")
+    try:
+        value = json.loads(text, object_pairs_hook=_unique)
+        if not isinstance(value, dict):
+            raise ValueError("expected a JSON object")
+        canonical = _json(value)
+    except (ValueError, RecursionError):
+        raise ValueError("invalid JSON snapshot") from None
+    if len(canonical) > limit:
+        raise ValueError("canonical JSON snapshot exceeds its limit")
+    return canonical
+
+
+def _job(row: sqlite3.Row) -> SandboxJob:
+    return SandboxJob(
+        job_id=row["job_id"], request=ApprovedSandboxJob(
+            profile_json=row["profile_json"], preview_sha256=row["preview_sha256"], provider=row["provider"],
+            model=row["model"], task_prompt=row["task_prompt"], work_root=Path(row["work_root"]),
+            review_dir=Path(row["review_dir"]), limits=SandboxLimits(**json.loads(row["limits_json"])),
+            preview_summary_json=row["preview_summary_json"], depends_on_job_id=row["depends_on_job_id"],
+        ), status=row["status"], cleanup_status=row["cleanup_status"], created_at=row["created_at"],
+        updated_at=row["updated_at"], started_at=row["started_at"], finished_at=row["finished_at"],
+        cancellation_requested=bool(row["cancellation_requested"]), runner_id=row["runner_id"],
+        lease_expires_at=row["lease_expires_at"], sandbox_id=row["sandbox_id"], vm_id=row["vm_id"],
+        steps=row["steps"], tool_calls=row["tool_calls"], compactions=row["compactions"],
+        last_heartbeat_at=row["last_heartbeat_at"], session_status=row["session_status"], error_code=row["error_code"],
+    )
+
+
+class SandboxQueue:
+    """One active job per queue; all state transitions use an immediate transaction."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self._connect()) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(_SCHEMA)
+
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    @staticmethod
+    def _get(db: sqlite3.Connection, job_id: str) -> SandboxJob | None:
+        row = db.execute("SELECT * FROM sandbox_jobs WHERE job_id=?", (job_id,)).fetchone()
+        return _job(row) if row is not None else None
+
+    @classmethod
+    def _required(cls, db: sqlite3.Connection, job_id: str) -> SandboxJob:
+        job = cls._get(db, job_id)
+        if job is None:
+            raise SandboxQueueError("unknown sandbox job")
+        return job
+
+    @staticmethod
+    def _changed(cursor: sqlite3.Cursor) -> None:
+        if cursor.rowcount != 1:
+            raise SandboxQueueError("sandbox job state or lease no longer permits this operation")
+
+    def enqueue(self, request: ApprovedSandboxJob) -> SandboxJob:
+        """Store one already approved request. Dependencies are immutable and preexist, so cannot cycle."""
+        if not _SHA.fullmatch(request.preview_sha256):
+            raise ValueError("expected the exact approved preview SHA-256")
+        if not _PROVIDER.fullmatch(request.provider) or not _MODEL.fullmatch(request.model):
+            raise ValueError("an explicit provider and model are required")
+        if not request.task_prompt.strip() or len(request.task_prompt.encode("utf-8")) > 32 * 1024:
+            raise ValueError("task prompt must be nonempty UTF-8 and at most 32 KiB")
+        for path in (request.work_root, request.review_dir):
+            if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
+                raise ValueError("work and review paths must be absolute non-root directories")
+        profile = _json_object(request.profile_json, 256 * 1024)
+        summary = _json_object(request.preview_summary_json, 64 * 1024)
+        job_id = f"sbx-{uuid.uuid4().hex}"
+        with self._write() as db:
+            now = time.time()
+            dependency = request.depends_on_job_id
+            if dependency is not None and self._required(db, dependency).status in ("failed", "cancelled"):
+                raise SandboxQueueError("dependency did not complete")
+            db.execute(
+                """INSERT INTO sandbox_jobs (job_id, created_at, updated_at, status, cleanup_status,
+                   depends_on_job_id, profile_json, preview_sha256, preview_summary_json, provider, model,
+                   task_prompt, limits_json, work_root, review_dir)
+                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (job_id, now, now, dependency, profile, request.preview_sha256, summary, request.provider,
+                 request.model, request.task_prompt, _json(asdict(request.limits)), str(request.work_root),
+                 str(request.review_dir)),
+            )
+            return self._required(db, job_id)
+
+    def get(self, job_id: str) -> SandboxJob | None:
+        with closing(self._connect()) as db:
+            return self._get(db, job_id)
+
+    def list_jobs(self, *, status: JobStatus | None = None, limit: int = 50) -> list[SandboxJob]:
+        _bounded_int(limit, 1, 500, "limit")
+        where = "WHERE status=?" if status is not None else ""
+        params = (status, limit) if status is not None else (limit,)
+        with closing(self._connect()) as db:
+            rows = db.execute(f"SELECT * FROM sandbox_jobs {where} ORDER BY created_at DESC, rowid DESC LIMIT ?", params)
+            return [_job(row) for row in rows]
+
+    @staticmethod
+    def _resolve_dependencies(db: sqlite3.Connection, now: float) -> list[str]:
+        # The recursive UNION walks every queued descendant in one atomic transition.
+        rows = db.execute(
+            """WITH RECURSIVE blocked(job_id) AS (
+                   SELECT job_id FROM sandbox_jobs WHERE status IN ('failed','cancelled')
+                   UNION
+                   SELECT j.job_id FROM sandbox_jobs AS j JOIN blocked AS b
+                   ON j.depends_on_job_id=b.job_id WHERE j.status='queued'
+               )
+               UPDATE sandbox_jobs SET status='cancelled', cleanup_status='cleaned', cancellation_requested=1,
+                   error_code='dependency_not_completed', updated_at=?, finished_at=?
+               WHERE status='queued' AND job_id IN (SELECT job_id FROM blocked) RETURNING job_id""",
+            (now, now),
+        )
+        return sorted(row["job_id"] for row in rows)
+
+    def resolve_blocked_dependencies(self) -> list[str]:
+        with self._write() as db:
+            return self._resolve_dependencies(db, time.time())
+
+    def claim_next_job(self, runner_id: str, *, lease_seconds: int = 120) -> SandboxJob | None:
+        if not _RUNNER.fullmatch(runner_id):
+            raise ValueError("invalid runner ID")
+        _bounded_int(lease_seconds, 1, 3600, "lease_seconds")
+        with self._write() as db:
+            now = time.time()
+            self._resolve_dependencies(db, now)
+            # Unknown cleanup consumes the only slot until explicitly verified.
+            if db.execute(
+                """SELECT 1 FROM sandbox_jobs WHERE status IN ('provisioning','running')
+                   OR cleanup_status IN ('cleanup_failed','unknown') LIMIT 1""",
+            ).fetchone() is not None:
+                return None
+            row = db.execute(
+                """SELECT j.job_id FROM sandbox_jobs AS j LEFT JOIN sandbox_jobs AS d
+                   ON j.depends_on_job_id=d.job_id WHERE j.status='queued' AND j.cancellation_requested=0
+                   AND (j.depends_on_job_id IS NULL OR (d.status='completed' AND d.cleanup_status='cleaned'))
+                   ORDER BY j.created_at, j.rowid LIMIT 1""",
+            ).fetchone()
+            if row is None:
+                return None
+            job_id = row["job_id"]
+            db.execute(
+                """UPDATE sandbox_jobs SET status='provisioning', runner_id=?, started_at=?, updated_at=?,
+                   last_heartbeat_at=?, lease_expires_at=? WHERE job_id=?""",
+                (runner_id, now, now, now, now + lease_seconds, job_id),
+            )
+            return self._required(db, job_id)
+
+    def renew_lease(self, job_id: str, runner_id: str, *, lease_seconds: int = 120, steps: int | None = None,
+                    tool_calls: int | None = None, compactions: int | None = None) -> None:
+        _bounded_int(lease_seconds, 1, 3600, "lease_seconds")
+        for name, value, maximum in (("steps", steps, 200), ("tool_calls", tool_calls, 500),
+                                     ("compactions", compactions, 16)):
+            if value is not None:
+                _bounded_int(value, 0, maximum, name)
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET updated_at=?, last_heartbeat_at=?, lease_expires_at=?,
+                   steps=MAX(steps,COALESCE(?,0)), tool_calls=MAX(tool_calls,COALESCE(?,0)),
+                   compactions=MAX(compactions,COALESCE(?,0)) WHERE job_id=? AND runner_id=?
+                   AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                (now, now, now + lease_seconds, steps, tool_calls, compactions, job_id, runner_id, now),
+            ))
+
+    def mark_running(self, job_id: str, runner_id: str, *, sandbox_id: str, vm_id: str) -> SandboxJob:
+        if not _ID.fullmatch(sandbox_id) or not _GUID.fullmatch(vm_id):
+            raise ValueError("invalid sandbox or VM ID")
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET status='running', updated_at=?, sandbox_id=?, vm_id=?
+                   WHERE job_id=? AND runner_id=? AND status='provisioning' AND lease_expires_at>?""",
+                (now, sandbox_id, vm_id.lower(), job_id, runner_id, now),
+            ))
+            return self._required(db, job_id)
+
+    def request_cancel(self, job_id: str) -> SandboxJob:
+        with self._write() as db:
+            now = time.time()
+            db.execute(
+                """UPDATE sandbox_jobs SET cancellation_requested=1, updated_at=?,
+                   status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
+                   cleanup_status=CASE WHEN status='queued' THEN 'cleaned' ELSE cleanup_status END,
+                   finished_at=CASE WHEN status='queued' THEN ? ELSE finished_at END
+                   WHERE job_id=? AND status IN ('queued','provisioning','running')""", (now, now, job_id),
+            )
+            self._resolve_dependencies(db, now)
+            return self._required(db, job_id)
+
+    def is_cancellation_requested(self, job_id: str, runner_id: str) -> bool:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                """SELECT cancellation_requested FROM sandbox_jobs WHERE job_id=? AND runner_id=?
+                   AND status IN ('provisioning','running') AND lease_expires_at>?""", (job_id, runner_id, time.time()),
+            ).fetchone()
+            if row is None:
+                raise SandboxQueueError("sandbox runner no longer owns the job lease")
+            return bool(row["cancellation_requested"])
+
+    def complete_job(self, job_id: str, runner_id: str, *, status: TerminalStatus, cleanup_status: TerminalCleanup,
+                     session_status: str | None = None, error_code: str | None = None) -> SandboxJob:
+        if status not in ("completed", "failed", "cancelled") or cleanup_status not in (
+            "cleaned", "cleanup_failed", "unknown",
+        ):
+            raise ValueError("expected terminal job state")
+        if status == "completed" and (cleanup_status != "cleaned" or session_status != "completed"):
+            raise ValueError("completed jobs require a completed model session and verified cleanup")
+        if session_status is not None and session_status not in _SESSION_STATUSES:
+            raise ValueError("invalid model session status")
+        if error_code is not None and not _CODE.fullmatch(error_code):
+            raise ValueError("expected a short error code, not exception or tool text")
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET status=?, cleanup_status=?, updated_at=?, finished_at=?,
+                   session_status=?, error_code=?, lease_expires_at=NULL WHERE job_id=? AND runner_id=?
+                   AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                (status, cleanup_status, now, now, session_status, error_code, job_id, runner_id, now),
+            ))
+            self._resolve_dependencies(db, now)
+            return self._required(db, job_id)
+
+    def recover_interrupted_jobs(self) -> list[SandboxJob]:
+        """Classify expired jobs as failed/unknown, without changing any Hyper-V state."""
+        with self._write() as db:
+            now = time.time()
+            ids = [row["job_id"] for row in db.execute(
+                """UPDATE sandbox_jobs SET status='failed', cleanup_status='unknown', updated_at=?, finished_at=?,
+                   error_code='interrupted_before_completion', lease_expires_at=NULL
+                   WHERE status IN ('provisioning','running') AND lease_expires_at<=? RETURNING job_id""",
+                (now, now, now),
+            )]
+            self._resolve_dependencies(db, now)
+            return [self._required(db, job_id) for job_id in ids]
+
+    def record_verified_cleanup(self, job_id: str) -> SandboxJob:
+        """Record evidence from a separately authorized and verified lifecycle operation."""
+        with self._write() as db:
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET cleanup_status='cleaned', updated_at=? WHERE job_id=?
+                   AND status IN ('failed','cancelled') AND cleanup_status IN ('unknown','cleanup_failed')""",
+                (time.time(), job_id),
+            ))
+            return self._required(db, job_id)

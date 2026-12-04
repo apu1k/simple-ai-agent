@@ -8,7 +8,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import Any, TypedDict
 
 from core.tool_registry import ToolRegistry, ToolSpec
 from llm.base import LLMClient, LLMResponse, NativeToolCall, NativeToolOutput
@@ -18,6 +18,13 @@ from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_profile import PreviewError, portable
 
 GateCSession = Callable[[FramedSocketTransport, dict[str, Any]], dict[str, Any]]
+
+
+class GateCProgress(TypedDict):
+    steps: int
+    tool_calls: int
+    compactions: int
+    last_tool: str | None
 
 _MAX_ARGS_BYTES = 128 * 1024
 _MAX_REPLY_BYTES = 128 * 1024
@@ -307,12 +314,16 @@ def make_gate_c_session(
     deadline_seconds: float = DEFAULT_DEADLINE_SECONDS, max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_history_bytes: int = _MAX_HISTORY_BYTES, compact_trigger_bytes: int = DEFAULT_COMPACT_TRIGGER_BYTES,
     keep_recent_steps: int = DEFAULT_KEEP_RECENT_STEPS,
+    cancellation_requested: Callable[[], bool] | None = None,
+    on_progress: Callable[[GateCProgress], None] | None = None,
 ) -> GateCSession:
     """Bind a dedicated host client for one session; never use the head agent's client/state.
 
     The deadline is checked between calls and narrows RPC timeouts. Where the
     provider implements worker limits, it also clamps SDK requests; the generic
     synchronous LLMClient API cannot hard-cancel an in-flight SDK call.
+    Cancellation is cooperative between provider calls and guest RPCs. A
+    cancellation check failure aborts the session; telemetry failures do not.
     """
     if not client.supports_native_tools:
         raise ValueError("Gate C requires a provider with native tools")
@@ -367,7 +378,23 @@ def make_gate_c_session(
         ids: set[str] = set()
         steps = 0
 
+        last_progress: tuple[int, int, int] | None = None
+
+        def report_progress() -> None:
+            nonlocal last_progress
+            current = (steps, len(audit), compactions)
+            if on_progress is None or current == last_progress:
+                return
+            last_progress = current
+            try:
+                on_progress({"steps": steps, "tool_calls": len(audit), "compactions": compactions,
+                             "last_tool": audit[-1]["tool"] if audit else None})
+            except Exception:
+                # Telemetry must not cause a second model call or expose DB errors.
+                pass
+
         def finish(status: str, final_response: str = "") -> dict[str, Any]:
+            report_progress()
             return {"status": status, "steps": steps, "tool_calls": len(audit),
                     "final_response": final_response, "transcript": audit, "compactions": compactions}
 
@@ -387,12 +414,16 @@ def make_gate_c_session(
             compactions += 1
             needs_replay = structured
 
+        if cancellation_requested is not None and cancellation_requested():
+            return finish("cancelled")
         if history_bytes > max_history_bytes:
             return finish("context_limit_reached")
-        for steps in range(1, max_steps + 1):
+        for next_step in range(1, max_steps + 1):
+            if cancellation_requested is not None and cancellation_requested():
+                return finish("cancelled")
             if time.monotonic() >= deadline:
-                steps -= 1
                 return finish("timed_out")
+            steps = next_step
             try:
                 if structured and pending and not needs_replay:
                     reply = client.submit_tool_outputs(pending)
@@ -404,12 +435,16 @@ def make_gate_c_session(
                     messages = [*initial, *(message for turn in turns for message in turn.messages(replay=structured))]
                     reply = client.chat(messages, tools=schema, tool_choice="auto")
             except Exception as exc:
+                if cancellation_requested is not None and cancellation_requested():
+                    return finish("cancelled")
                 if time.monotonic() >= deadline:
                     return finish("timed_out")
                 # Log exception type only; SDK errors may contain request bodies or credentials.
                 raise GateCError(
                     f"Host model request failed ({type(exc).__name__}); no provider payload was logged."
                 ) from None
+            if cancellation_requested is not None and cancellation_requested():
+                return finish("cancelled")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             if not isinstance(reply, (str, LLMResponse)):
@@ -446,6 +481,8 @@ def make_gate_c_session(
                     return finish("context_limit_reached")
             pending = []
             for call in calls:
+                if cancellation_requested is not None and cancellation_requested():
+                    return finish("cancelled")
                 if time.monotonic() >= deadline:
                     return finish("timed_out")
                 started = time.monotonic()
@@ -460,9 +497,12 @@ def make_gate_c_session(
             turn = _Turn(assistant, tool_messages, [_receipt(call, output, registry, access) for call, output in pairs])
             turns.append(turn)
             history_bytes += turn.size(structured=structured)
+            if cancellation_requested is not None and cancellation_requested():
+                return finish("cancelled")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             compact()
+            report_progress()
             if history_bytes > max_history_bytes:
                 return finish("context_limit_reached")
         return finish("max_steps_reached")

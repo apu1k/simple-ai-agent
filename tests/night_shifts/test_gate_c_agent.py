@@ -16,7 +16,7 @@ import pytest
 from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
 from night_shifts import gate_c_agent
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
-from night_shifts.gate_c_agent import GateCError, make_gate_c_session
+from night_shifts.gate_c_agent import GateCError, GateCProgress, make_gate_c_session
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
 
 Reply = str | LLMResponse
@@ -157,6 +157,59 @@ def test_expired_after_model_does_not_dispatch(tmp_path: Path, monkeypatch: pyte
         output = make_gate_c_session(client=client, task_prompt="inspect", deadline_seconds=1)(transport, hello)
     assert output and (output["status"], output["steps"], output["tool_calls"]) == ("timed_out", 1, 0)
     assert not (tmp_path / "guest" / "late.txt").exists()
+
+
+def test_cancelled_before_provider_call(tmp_path: Path) -> None:
+    client = ChatClient([])
+    progress: list[GateCProgress] = []
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(
+            client=client, task_prompt="inspect", cancellation_requested=lambda: True, on_progress=progress.append,
+        )(transport, hello)
+    assert (output["status"], output["steps"], output["tool_calls"]) == ("cancelled", 0, 0)
+    assert client.messages == []
+    assert progress == [{"steps": 0, "tool_calls": 0, "compactions": 0, "last_tool": None}]
+
+
+def test_cancelled_after_provider_reply_does_not_dispatch(tmp_path: Path) -> None:
+    client = ChatClient([_call("write_file", "late", source="code", path="late.txt", content="no")])
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(
+            client=client, task_prompt="inspect", cancellation_requested=lambda: bool(client.messages),
+        )(transport, hello)
+    assert (output["status"], output["steps"], output["tool_calls"]) == ("cancelled", 1, 0)
+    assert not (tmp_path / "guest" / "late.txt").exists()
+
+
+def test_cancel_between_tool_calls_reports_partial_progress(tmp_path: Path) -> None:
+    client = ChatClient([LLMResponse(None, [
+        NativeToolCall("first", "write_file", {"source": "code", "path": "first.txt", "content": "yes"}),
+        NativeToolCall("second", "write_file", {"source": "code", "path": "second.txt", "content": "no"}),
+    ])])
+    progress: list[GateCProgress] = []
+    written = tmp_path / "guest" / "first.txt"
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(
+            client=client, task_prompt="inspect", cancellation_requested=written.exists, on_progress=progress.append,
+        )(transport, hello)
+    assert (output["status"], output["steps"], output["tool_calls"]) == ("cancelled", 1, 1)
+    assert written.read_text(encoding="utf-8") == "yes"
+    assert not (tmp_path / "guest" / "second.txt").exists()
+    assert progress == [{"steps": 1, "tool_calls": 1, "compactions": 0, "last_tool": "write_file"}]
+
+
+def test_progress_callback_failure_is_nonfatal(tmp_path: Path) -> None:
+    client = ChatClient([_call("list_files", "first", source="code"), "Done."])
+    progress: list[GateCProgress] = []
+
+    def report(item: GateCProgress) -> None:
+        progress.append(item)
+        raise OSError("telemetry unavailable")
+
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(client=client, task_prompt="inspect", on_progress=report)(transport, hello)
+    assert output["status"] == "completed"
+    assert [(item["steps"], item["tool_calls"]) for item in progress] == [(1, 1), (2, 1)]
 
 
 def test_large_batch_does_not_partially_execute(tmp_path: Path) -> None:
