@@ -185,6 +185,15 @@ def prepare_sandbox_job(
     return display_path, plan, review
 
 
+def _background_python() -> str:
+    executable = Path(sys.executable)
+    if executable.name.casefold() == 'python.exe':
+        windowless = executable.with_name('pythonw.exe')
+        if windowless.is_file():
+            return str(windowless)
+    return sys.executable
+
+
 def ensure_background_runner(db_path: Path) -> str:
     if os.environ.get('AI_AGENT_SANDBOX_AUTO_START_RUNNER', '1') != '1':
         return 'runner auto-start disabled'
@@ -193,11 +202,13 @@ def ensure_background_runner(db_path: Path) -> str:
     try:
         # Never start a model or SYSTEM task here. The existing supervisor lock is
         # authoritative; a candidate started while another is active exits harmlessly.
+        # Prefer pythonw.exe + CREATE_NO_WINDOW so the Windows venv launcher stub and
+        # console child processes never allocate a visible command-prompt window.
         subprocess.Popen(
-            [sys.executable, '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db_path), 'serve',
+            [_background_python(), '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db_path), 'serve',
              '--exit-on-cleanup-hold'], cwd=Path(__file__).resolve().parents[1],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
         )
     except OSError:
         return 'runner launch failed (job remains queued; start the supervisor manually)'

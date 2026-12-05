@@ -294,9 +294,9 @@ def test_runner_launch_is_requested_only_after_queue_commit(tmp_path, workspace,
 
 def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     calls = []
-    detached, group = 8, 512
+    no_window, group = 0x08000000, 512
     process = SimpleNamespace(Popen=lambda *args, **kw: calls.append((args, kw)), DEVNULL=-3,
-                              DETACHED_PROCESS=detached, CREATE_NEW_PROCESS_GROUP=group)
+                              CREATE_NO_WINDOW=no_window, CREATE_NEW_PROCESS_GROUP=group)
     monkeypatch.setattr(sandbox_job, 'subprocess', process)
     monkeypatch.setattr(sandbox_job, 'sys', SimpleNamespace(platform='win32', executable='trusted-python'))
     db = tmp_path / 'queue.db'
@@ -311,4 +311,14 @@ def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     [(args, options)] = calls
     assert args[0] == ['trusted-python', '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db),
                        'serve', '--exit-on-cleanup-hold']
-    assert options['creationflags'] == detached | group and options['stdin'] == options['stderr'] == -3
+    assert options['creationflags'] == no_window | group and options['stdin'] == options['stderr'] == -3
+
+    calls.clear()
+    py = tmp_path / 'python.exe'
+    pyw = tmp_path / 'pythonw.exe'
+    py.write_bytes(b'')
+    pyw.write_bytes(b'')
+    monkeypatch.setattr(sandbox_job, 'sys', SimpleNamespace(platform='win32', executable=str(py)))
+    assert 'launch requested' in sandbox_job.ensure_background_runner(db)
+    [(args, options)] = calls
+    assert args[0][0] == str(pyw) and options['creationflags'] == no_window | group

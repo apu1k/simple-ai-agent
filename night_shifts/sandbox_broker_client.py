@@ -58,7 +58,13 @@ def _trigger() -> None:
     if not 0 < count < len(buffer):
         raise OSError("Windows system directory unavailable")
     exe = Path(buffer.value) / "schtasks.exe"
-    subprocess.run([str(exe), "/Run", "/TN", TASK_NAME], check=True, capture_output=True, timeout=8)
+    subprocess.run(
+        [str(exe), "/Run", "/TN", TASK_NAME],
+        check=True,
+        capture_output=True,
+        timeout=8,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
 
 
 def _sync_write(path: Path, data: bytes) -> None:

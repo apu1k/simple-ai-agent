@@ -39,9 +39,10 @@ class GitTree:
 
     @contextmanager
     def reader(self, *args: str, batch: bool = False) -> Iterator[tuple[IO[bytes] | None, IO[bytes]]]:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         with subprocess.Popen(self.command(*args), cwd=self.exe.parent, env=self.env,
                               stdin=subprocess.PIPE if batch else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags) as process:
             assert process.stdout is not None
             timer = Timer(7200, process.kill)
             timer.daemon = True
@@ -106,9 +107,10 @@ def open_git(source: Source) -> Iterator[GitTree]:
         git = GitTree(git_dir, exe, env, "", None)
 
         def run(*args: str) -> subprocess.CompletedProcess[bytes]:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             return subprocess.run(git.command(*args), cwd=exe.parent, env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, timeout=30)
+                                  stderr=subprocess.DEVNULL, timeout=30, creationflags=flags)
 
         def resolve(rev: str, *, peel: bool) -> str:
             result = run("rev-parse", "--verify", "--end-of-options", rev + ("^{commit}" if peel else ""))
