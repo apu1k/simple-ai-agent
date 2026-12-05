@@ -1,0 +1,240 @@
+"""Prepare a human-reviewable Sandbox proposal and enqueue it only after approval."""
+
+from __future__ import annotations
+
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import unicodedata
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from editing.model import EditStatus, SandboxJobPlan
+from night_shifts.gate_b_files import open_directory
+from night_shifts.gate_b_preview import build_preview, canonical
+from night_shifts.gate_b_profile import PreviewError, Profile, parse_profile
+from night_shifts.gate_c_live import _reject_elevated_host
+from night_shifts.sandbox_broker_client import SandboxBrokerClient
+from night_shifts.sandbox_broker_protocol import SandboxBrokerError
+from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxLimits, SandboxQueue, SandboxQueueError
+from night_shifts.sandbox_runner import _verified_preview, default_queue_db_path
+
+
+def default_runs_root() -> Path:
+    value = os.environ.get('AI_AGENT_SANDBOX_RUNS_ROOT') or r'D:\NightShift\sandbox_runs'
+    return Path(value).expanduser().resolve()
+
+
+def broker_installed() -> bool:
+    try:
+        return SandboxBrokerClient().is_installed()
+    except (OSError, ValueError, SandboxBrokerError):
+        return False
+
+
+def _check_paths(profile: Profile, db_path: Path, runs_root: Path) -> None:
+    for output in (db_path, runs_root):
+        if not output.is_absolute() or len(output.parts) <= 1 or output != output.resolve():
+            raise ValueError('Sandbox queue and runs paths must be canonical, absolute local paths')
+        if os.name == 'nt' and not re.fullmatch(r'[a-zA-Z]:', output.drive):
+            raise ValueError('Sandbox queue and runs paths must be on local drives')
+        for source in profile.sources:
+            root = source.path.resolve(strict=True)
+            if output.is_relative_to(root) or root.is_relative_to(output):
+                raise ValueError('Sandbox queue and runs paths must not overlap any workspace source')
+
+
+def build_profile_for_tool(
+    cwd: Path, *, repo_path: str = '', profile_path: str = '', revision: str | None = None,
+    upstream: str | None = None, allow_unpublished: bool | None = None, exclude: list[str] | None = None,
+    access: str | None = None,
+) -> tuple[Path, Profile]:
+    if (not isinstance(repo_path, str) or not isinstance(profile_path, str)
+            or bool(repo_path.strip()) == bool(profile_path.strip())):
+        raise ValueError('Provide exactly one of repo_path or profile_path')
+    # Keep source paths lexical so Gate B can reject links rather than silently follow them.
+    selected_path = profile_path if profile_path.strip() else repo_path
+    location = Path(os.path.abspath(cwd / Path(selected_path).expanduser()))
+    if profile_path.strip():
+        if any(value is not None for value in (revision, upstream, allow_unpublished, exclude, access)):
+            raise ValueError('Revision, upstream, allow_unpublished, exclude and access are for repo_path only')
+        with open_directory(location.parent) as directory, directory.file(location.name) as stream:
+            profile = parse_profile(stream.read(256 * 1024 + 1))
+    else:
+        profile = parse_profile(canonical({'version': 1, 'sources': [{
+            'name': 'code', 'kind': 'git', 'path': str(location),
+            'access': 'writable' if access is None else access,
+            'revision': 'HEAD' if revision is None else revision, 'upstream': upstream,
+            'allow_unpublished': upstream is None if allow_unpublished is None else allow_unpublished,
+            'exclude': [] if exclude is None else exclude,
+        }]}))
+    _check_paths(profile, default_queue_db_path(), default_runs_root())
+    return location, profile
+
+
+def _profile_json(profile: Profile) -> str:
+    sources = []
+    for source in profile.sources:
+        item = asdict(source)
+        item['path'] = str(source.path)
+        if source.kind != 'git':
+            for key in ('revision', 'upstream', 'allow_unpublished'):
+                item.pop(key)
+        sources.append(item)
+    raw = canonical({'version': 1, 'max_bytes': profile.max_bytes, 'sources': sources})
+    parse_profile(raw)  # Enforce size and schema on the persisted form too.
+    return raw.decode('ascii')
+
+
+def compute_preview(profile: Profile) -> dict[str, Any]:
+    preview = build_preview(profile)
+    sources = preview['sources']
+    assert isinstance(sources, list)
+    fields = ('name', 'kind', 'access', 'path', 'revision', 'files', 'bytes', 'sensitive_name_warnings')
+    summary = {key: preview[key] for key in ('preview_sha256', 'total_files', 'total_bytes')}
+    summary['sources'] = [{key: source[key] for key in fields} for source in sources]
+    if len(canonical(summary)) > 64 * 1024:
+        raise ValueError('Sandbox preview has too many warnings to review; narrow the workspace or exclude sensitive files')
+    return summary
+
+
+def _target(provider: str, model: str) -> str:
+    from llm.providers import PROVIDERS
+
+    if not isinstance(provider, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,79}', provider):
+        raise ValueError('An explicit configured provider key is required')
+    config = PROVIDERS.get(provider)
+    if config is None or config.api_type == 'completions':
+        raise ValueError('Select a configured provider with native tool support')
+    model = model or config.default_model
+    if not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}', model):
+        raise ValueError('An explicit valid model ID is required')
+    return model
+
+
+def configured_credentials() -> tuple[str, ...]:
+    from llm.providers import PROVIDERS
+
+    return tuple(sorted({config.api_key for config in PROVIDERS.values() if config.api_key and len(config.api_key) >= 8},
+                        key=len, reverse=True))
+
+
+def _check_review_text(*texts: str) -> None:
+    # Catch known credentials accidentally pasted into proposal fields. This is not a general-purpose secret scanner.
+    if any(secret in text for secret in configured_credentials() for text in texts):
+        raise ValueError('Sandbox proposal contains a configured credential; remove it before proposing a job')
+
+
+def _check_task(task_prompt: str) -> None:
+    if not isinstance(task_prompt, str) or not task_prompt.strip() or len(task_prompt.encode('utf-8')) > 32 * 1024:
+        raise ValueError('task_prompt must be nonempty UTF-8 and at most 32 KiB')
+    if any(ch not in '\t\n\r' and unicodedata.category(ch) in ('Cc', 'Cf') for ch in task_prompt):
+        raise ValueError('task_prompt may not contain hidden controls')
+
+
+def prepare_sandbox_job(
+    display_path: Path, profile: Profile, *, provider: str, model: str, task_prompt: str,
+    limits: SandboxLimits, depends_on_job_id: str | None = None, allow_sensitive_names: bool = False,
+) -> tuple[Path, SandboxJobPlan, str]:
+    model = _target(provider, model)
+    _check_task(task_prompt)
+    if type(allow_sensitive_names) is not bool:
+        raise ValueError('allow_sensitive_names must be a boolean')
+    db_path, runs_root = default_queue_db_path(), default_runs_root()
+    _check_paths(profile, db_path, runs_root)
+    if depends_on_job_id is not None:
+        if not isinstance(depends_on_job_id, str) or not re.fullmatch(r'sbx-[0-9a-f]{32}', depends_on_job_id):
+            raise ValueError('Invalid prerequisite job ID')
+        dependency = SandboxQueue(db_path, read_only=True).get(depends_on_job_id) if db_path.is_file() else None
+        if dependency is None or dependency.status in ('failed', 'cancelled'):
+            raise ValueError('Prerequisite Sandbox job does not exist or did not complete')
+    summary = compute_preview(profile)
+    warnings = any(source['sensitive_name_warnings'] for source in summary['sources'])
+    if warnings and not allow_sensitive_names:
+        raise ValueError('Credential-like filenames detected; exclude them or explicitly request review of the override')
+    job_id = f'sbx-{uuid4().hex}'
+    plan = SandboxJobPlan(
+        job_id=job_id, profile_json=_profile_json(profile), preview_sha256=summary['preview_sha256'],
+        preview_summary_json=canonical(summary).decode('ascii'), provider=provider, model=model, task_prompt=task_prompt,
+        depends_on_job_id=depends_on_job_id, queue_db_path=str(db_path), runs_root=str(runs_root),
+        allow_sensitive_names=allow_sensitive_names, **asdict(limits),
+    )
+    broker = 'detected' if broker_installed() else 'not detected (job can queue but will not auto-start)'
+    lines = [f'Pending Sandbox job: {job_id}', f'Provider/model: {provider} / {model}',
+             'The provider may receive the task and snippets from these sources.',
+             f'Preview SHA-256: {plan.preview_sha256}', f'Queue DB: {db_path}', f'Runs root: {runs_root}',
+             f'Local Sandbox broker: {broker}', f'Prerequisite: {depends_on_job_id or "none"}',
+             'Limits: ' + ', '.join(f'{key}={value}' for key, value in asdict(limits).items())]
+    if warnings:
+        lines.append('WARNING: Credential-like filenames are included under the requested override. Verify every warning.')
+    for source in summary['sources']:
+        lines.append(f"- {source['name']}: {source['kind']} ({source['access']}), "
+                     f"{source['files']} files / {source['bytes']} bytes")
+        lines.append(f"  Path: {source['path']}")
+        if source['revision'] is not None:
+            lines.append(f"  Commit: {source['revision']}")
+        for name in source['sensitive_name_warnings']:
+            lines.append(f'  WARNING: {name!r}')
+    lines.extend(('', 'Exact task to send (do not include secrets):', '---', task_prompt))
+    review = '\n'.join(lines)
+    _check_review_text(review, str(display_path), plan.profile_json, plan.preview_summary_json)
+    return display_path, plan, review
+
+
+def ensure_background_runner(db_path: Path) -> str:
+    if os.environ.get('AI_AGENT_SANDBOX_AUTO_START_RUNNER', '1') != '1':
+        return 'runner auto-start disabled'
+    if sys.platform != 'win32' or not broker_installed():
+        return 'runner not auto-started (Windows Sandbox broker not detected)'
+    try:
+        # Never start a model or SYSTEM task here. The existing supervisor lock is
+        # authoritative; a candidate started while another is active exits harmlessly.
+        subprocess.Popen(
+            [sys.executable, '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db_path), 'serve',
+             '--exit-on-cleanup-hold'], cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+    except OSError:
+        return 'runner launch failed (job remains queued; start the supervisor manually)'
+    return 'runner launch requested; check Sandbox status for progress'
+
+
+def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
+    try:
+        _reject_elevated_host()
+        _target(plan.provider, plan.model)
+        _check_task(plan.task_prompt)
+        _check_review_text(plan.task_prompt)
+        profile = parse_profile(plan.profile_json.encode('ascii'))
+        db_path, runs_root = Path(plan.queue_db_path), Path(plan.runs_root)
+        _check_paths(profile, db_path, runs_root)
+        if not re.fullmatch(r'sbx-[0-9a-f]{32}', plan.job_id):
+            raise ValueError('invalid approved job ID')
+        _verified_preview(profile, plan.preview_sha256, allow_sensitive_names=plan.allow_sensitive_names)
+        job_root = runs_root / plan.job_id
+        if os.path.lexists(job_root):
+            raise ValueError('Job output directory already exists')
+        limits = SandboxLimits(plan.max_steps, plan.max_tool_calls, plan.deadline_seconds,
+                               plan.compact_trigger_bytes, plan.keep_recent_steps, plan.memory_mb, plan.cpus)
+        job = SandboxQueue(db_path).enqueue(ApprovedSandboxJob(
+            profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
+            model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',
+            limits=limits, preview_summary_json=plan.preview_summary_json, depends_on_job_id=plan.depends_on_job_id,
+            allow_sensitive_names=plan.allow_sensitive_names,
+        ), job_id=plan.job_id)
+    except SandboxQueueError as exc:
+        return 'rejected', f'Sandbox job was not queued: {exc}.'
+    except (PreviewError, OSError, ValueError, RuntimeError):
+        return 'rejected', 'Sandbox job was not queued: the approved workspace or settings could not be verified.'
+    except sqlite3.Error:
+        return 'outcome_unknown', f'Queue outcome unknown for {plan.job_id}. Inspect sandbox_status before retrying.'
+    try:
+        runner = ensure_background_runner(Path(plan.queue_db_path))
+    except Exception:
+        runner = 'runner launch not confirmed; the job is queued'
+    return 'applied', f'Queued Sandbox job {job.job_id} ({plan.provider}/{plan.model}). {runner}.'

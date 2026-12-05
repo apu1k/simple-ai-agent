@@ -803,11 +803,11 @@ class AgentTextualApp(App):
             )
         elif key == "anthropic_reasoning_effort":
             self._exit_model_settings_mode()
-            label = "API default" if value is None else value
+            label = "API default" if value is None else str(value)
             self._append_chat("System", f"Anthropic reasoning effort set to {label}. Applies only to Claude Messages requests.")
         elif key == "gemini_thinking_level":
             self._exit_model_settings_mode()
-            label = "API default" if value is None else value
+            label = "API default" if value is None else str(value)
             self._append_chat(
                 "System",
                 f"Gemini thinking level set to {label}. Applies only to Google AI Studio and "
@@ -915,7 +915,7 @@ class AgentTextualApp(App):
             self.query_one('#pending_diff_scroll', VerticalScroll).scroll_home(animate=False)
             return
 
-        label = 'Git request' if edit.kind == 'git_commit' else 'Edit'
+        label = {'git_commit': 'Git request', 'sandbox_job': 'Sandbox job'}.get(edit.kind, 'Edit')
         metadata = Text(
             f"{label} #{edit.id} [{edit.kind}] {edit.status}\n{edit.path}\n\n",
             style="bold",

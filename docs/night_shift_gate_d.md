@@ -56,8 +56,8 @@ python -m night_shifts.sandbox_runner serve
 `serve` is a foreground process you can start in a separate terminal or
 supervise independently of chat. `run-once` handles at most one job. All
 commands accept `--db-path` before the subcommand; use the same database for
-`status [--job-id <id>]`, `cancel --job-id <id>`, and the supervisor. Gate D2
-will add chat and F9 integration. No autostart is set up by this installer.
+`status [--job-id <id>]`, `cancel --job-id <id>`, and the supervisor. The broker
+installer does not start a supervisor.
 
 The runner rechecks the exact preview before staging and again through Gate B
 when building the ISO. The lease stays live during blocking provider, staging,
@@ -72,3 +72,34 @@ job status, explicitly run `reconcile --job-id <id>` for that exact job. This
 checks broker ownership, fences a delayed start for the same job, and only
 clears the queue slot after a successful cleanup receipt. This does not delete
 other Gate A/B/C VMs. Keep unknown receipts and runner artifacts for diagnosis.
+
+## Gate D2: Sandbox from chat
+
+- `sandbox_preview` previews a committed Git checkout or a multi-source profile.
+  It does not stage an ISO, enqueue a job, or contact a provider.
+- `propose_sandbox_job` creates an F9 request. Review the snapshot digest,
+  exact task, provider/model, resource limits, and any filename warnings.
+  **No job is queued until you approve.** Approval rechecks the snapshot; the
+  runner checks it again before staging. Do not put credentials in task text.
+  Exclude sensitive files; filename checks are not a secret scan. An explicit
+  filename override is bound to the reviewed snapshot and shown in F9.
+- `sandbox_status` reports progress and cleanup state. `sandbox_cancel` cancels
+  a queued job or requests a cooperative stop for a running one.
+- `sandbox_review` shows bounded excerpts and file lists from completed or
+  partial review bundles. Guest text and patches are untrusted; submitting or
+  reviewing a job never applies a patch to your checkout. The tools redact
+  matching configured provider keys, not arbitrary secrets a worker may have
+  included in its files or report.
+
+These tools are head-agent only. Host settings `AI_AGENT_SANDBOX_QUEUE_DB`
+(default `D:\NightShift\sandbox_queue.sqlite3`) and `AI_AGENT_SANDBOX_RUNS_ROOT`
+(default `D:\NightShift\sandbox_runs`) select operator-controlled local paths.
+On Windows, approval requests an unelevated detached supervisor when the broker
+is installed. The queue lock prevents duplicate supervisors. Set
+`AI_AGENT_SANDBOX_AUTO_START_RUNNER=0` to run `serve` manually. A launch attempt
+is not confirmation the job started; use `sandbox_status` to check.
+
+The detached supervisor exits if cleanup holds the queue. After the operator
+reconciles that exact job, run `python -m night_shifts.sandbox_runner serve`
+against the same database to resume already queued jobs. Neither the chat tools
+nor the supervisor reconciles or retries an uncertain VM automatically.

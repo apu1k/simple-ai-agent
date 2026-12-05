@@ -52,6 +52,11 @@ _PROFILE_TOOLS: dict[AgentProfile, tuple[str, ...]] = {
         "http_get",
         "run_shell_command",
         "propose_git_commit",
+        "sandbox_preview",
+        "propose_sandbox_job",
+        "sandbox_status",
+        "sandbox_cancel",
+        "sandbox_review",
         "run_elevated_shell_command",
     ),
     AgentProfile.CODING_WORKER: (

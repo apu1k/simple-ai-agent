@@ -24,6 +24,7 @@ TerminalStatus = Literal["completed", "failed", "cancelled"]
 TerminalCleanup = Literal["cleaned", "cleanup_failed", "unknown"]
 _SHA = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[0-9a-f]{32}")
+_JOB_ID = re.compile(r"sbx-[0-9a-f]{32}")
 _GUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _RUNNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 _PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
@@ -61,7 +62,8 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     compactions INTEGER NOT NULL DEFAULT 0,
     last_heartbeat_at REAL,
     session_status TEXT,
-    error_code TEXT
+    error_code TEXT,
+    allow_sensitive_names INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS sandbox_jobs_fifo ON sandbox_jobs(status, created_at);
 CREATE INDEX IF NOT EXISTS sandbox_jobs_deps ON sandbox_jobs(depends_on_job_id);
@@ -119,6 +121,7 @@ class ApprovedSandboxJob:
     limits: SandboxLimits = field(default_factory=SandboxLimits)
     preview_summary_json: str = field(default="{}", repr=False)
     depends_on_job_id: str | None = None
+    allow_sensitive_names: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +182,7 @@ def _job(row: sqlite3.Row) -> SandboxJob:
             model=row["model"], task_prompt=row["task_prompt"], work_root=Path(row["work_root"]),
             review_dir=Path(row["review_dir"]), limits=SandboxLimits(**json.loads(row["limits_json"])),
             preview_summary_json=row["preview_summary_json"], depends_on_job_id=row["depends_on_job_id"],
+            allow_sensitive_names=("allow_sensitive_names" in row.keys() and bool(row["allow_sensitive_names"])),
         ), status=row["status"], cleanup_status=row["cleanup_status"], created_at=row["created_at"],
         updated_at=row["updated_at"], started_at=row["started_at"], finished_at=row["finished_at"],
         cancellation_requested=bool(row["cancellation_requested"]), runner_id=row["runner_id"],
@@ -191,15 +195,23 @@ def _job(row: sqlite3.Row) -> SandboxJob:
 class SandboxQueue:
     """One active job per queue; all state transitions use an immediate transaction."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        self.path = path.resolve()
+        self.read_only = read_only
+        if read_only:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+        with self._write() as db:
+            if not any(row['name'] == 'allow_sensitive_names' for row in db.execute('PRAGMA table_info(sandbox_jobs)')):
+                db.execute('ALTER TABLE sandbox_jobs ADD COLUMN allow_sensitive_names '
+                           'INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1))')
 
     def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=10)
+        location = self.path.as_uri() + '?mode=ro' if self.read_only else str(self.path)
+        db = sqlite3.connect(location, uri=self.read_only, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         return db
@@ -227,7 +239,7 @@ class SandboxQueue:
         if cursor.rowcount != 1:
             raise SandboxQueueError("sandbox job state or lease no longer permits this operation")
 
-    def enqueue(self, request: ApprovedSandboxJob) -> SandboxJob:
+    def enqueue(self, request: ApprovedSandboxJob, *, job_id: str | None = None) -> SandboxJob:
         """Store one already approved request. Dependencies are immutable and preexist, so cannot cycle."""
         if not _SHA.fullmatch(request.preview_sha256):
             raise ValueError("expected the exact approved preview SHA-256")
@@ -240,7 +252,11 @@ class SandboxQueue:
                 raise ValueError("work and review paths must be absolute non-root directories")
         profile = _json_object(request.profile_json, 256 * 1024)
         summary = _json_object(request.preview_summary_json, 64 * 1024)
-        job_id = f"sbx-{uuid.uuid4().hex}"
+        if type(request.allow_sensitive_names) is not bool:
+            raise ValueError("allow_sensitive_names must be a boolean")
+        job_id = f"sbx-{uuid.uuid4().hex}" if job_id is None else job_id
+        if not _JOB_ID.fullmatch(job_id):
+            raise ValueError("invalid sandbox job ID")
         with self._write() as db:
             now = time.time()
             dependency = request.depends_on_job_id
@@ -249,11 +265,11 @@ class SandboxQueue:
             db.execute(
                 """INSERT INTO sandbox_jobs (job_id, created_at, updated_at, status, cleanup_status,
                    depends_on_job_id, profile_json, preview_sha256, preview_summary_json, provider, model,
-                   task_prompt, limits_json, work_root, review_dir)
-                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names)
+                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, now, now, dependency, profile, request.preview_sha256, summary, request.provider,
                  request.model, request.task_prompt, _json(asdict(request.limits)), str(request.work_root),
-                 str(request.review_dir)),
+                 str(request.review_dir), int(request.allow_sensitive_names)),
             )
             return self._required(db, job_id)
 
@@ -268,6 +284,12 @@ class SandboxQueue:
         with closing(self._connect()) as db:
             rows = db.execute(f"SELECT * FROM sandbox_jobs {where} ORDER BY created_at DESC, rowid DESC LIMIT ?", params)
             return [_job(row) for row in rows]
+
+    def cleanup_hold_job_id(self) -> str | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT job_id FROM sandbox_jobs WHERE cleanup_status IN ('cleanup_failed','unknown') "
+                             "ORDER BY created_at, rowid LIMIT 1").fetchone()
+        return row['job_id'] if row is not None else None
 
     @staticmethod
     def _resolve_dependencies(db: sqlite3.Connection, now: float) -> list[str]:

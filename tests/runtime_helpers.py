@@ -52,6 +52,7 @@ def make_runtime(tmp_path: Path, **options):
             api_key=None, base_url=None, api_type="chat_completions",
         ),
         chat_store=ChatStore(tmp_path / "history"),
+        chat_session_id=getattr(options.get('persistence_store'), 'identity', None),
     )
     llm = SimpleNamespace(supports_native_tools=False)
     agent = StubAgent(state, llm)

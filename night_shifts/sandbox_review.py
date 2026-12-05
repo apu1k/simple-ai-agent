@@ -1,0 +1,105 @@
+"""Read bounded excerpts from a Sandbox review bundle without following links."""
+
+from __future__ import annotations
+
+import hmac
+import json
+from typing import Any
+
+from night_shifts.gate_b_files import open_directory
+from night_shifts.gate_b_profile import PreviewError, parse_profile, portable
+from night_shifts.sandbox_queue import SandboxJob
+
+_MAX_SUMMARY_BYTES = 2 * 1024 * 1024
+_MAX_PATCH_BYTES = 32 * 1024
+_MAX_PATH_LIST_BYTES = 16 * 1024
+_MAX_FINAL_BYTES = 32 * 1024
+
+
+def _bounded_paths(paths: object, remaining: int) -> tuple[list[str], int, bool]:
+    if not isinstance(paths, list):
+        raise ValueError('Invalid exported file list')
+    excerpt: list[str] = []
+    for value in paths:
+        if not isinstance(value, str) or any(part.casefold() == '.git' for part in value.split('/')):
+            raise ValueError('Invalid exported file path')
+        name = portable(tuple(value.split('/')))
+        cost = len(json.dumps(name)) + 2
+        if cost > remaining:
+            return excerpt, remaining, True
+        excerpt.append(name)
+        remaining -= cost
+    return excerpt, remaining, False
+
+
+def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
+    if type(max_patch_chars) is not int or not 1000 <= max_patch_chars <= 64_000:
+        raise ValueError('max_patch_chars must be an integer from 1000 to 64000')
+    if job.status not in ('completed', 'cancelled', 'failed'):
+        return {'review_available': False, 'note': 'Wait for the job to finish before reading its review bundle.'}
+    review_dir = job.request.review_dir  # Enter through the no-follow reader before touching any child.
+    profile = parse_profile(job.request.profile_json.encode('ascii'))
+    expected = {source.name: source.kind for source in profile.sources if source.access == 'writable'}
+    patch_budget, paths_budget = max_patch_chars, _MAX_PATH_LIST_BYTES
+    with open_directory(review_dir) as directory:
+        with directory.file('summary.json') as stream:
+            raw = stream.read(_MAX_SUMMARY_BYTES + 1)
+        if len(raw) > _MAX_SUMMARY_BYTES:
+            raise ValueError('Review summary exceeds the display limit; inspect the bundle manually')
+        summary = json.loads(raw.decode('utf-8'))
+        if (not isinstance(summary, dict) or summary.get('job_id') != job.job_id
+                or not isinstance(summary.get('preview_sha256'), str)
+                or not hmac.compare_digest(summary['preview_sha256'], job.request.preview_sha256)):
+            raise ValueError('Review summary does not match the approved job')
+        records = summary.get('sources')
+        if not isinstance(records, list) or len(records) != len(expected):
+            raise ValueError('Review summary does not match the approved writable sources')
+        sources = []
+        keys: tuple[str, ...]
+        for item in records:
+            if not isinstance(item, dict) or not isinstance(item.get('source'), str):
+                raise ValueError('Invalid exported source')
+            name, kind = item['source'], item.get('kind')
+            if name not in expected or kind != expected.pop(name):
+                raise ValueError('Review summary does not match the approved writable sources')
+            excerpt: dict[str, Any] = {'source': name, 'kind': kind}
+            if kind == 'git':
+                patch = f'sources/{name}/changes.patch'
+                if item.get('patch_file') != patch:
+                    raise ValueError('Unexpected patch path')
+                with (directory.child('sources') as files, files.child(name) as source_dir,
+                      source_dir.file('changes.patch') as stream):
+                    limit = min(patch_budget, _MAX_PATCH_BYTES)
+                    data = stream.read(limit + 1)
+                excerpt.update(patch_file=patch, patch_excerpt=data[:limit].decode('utf-8', errors='replace'),
+                               patch_truncated=len(data) > limit)
+                patch_budget -= min(len(data), limit)
+                keys = ('untracked_files',)
+            else:
+                keys = ('changed_files', 'deleted_files')
+            for key in keys:
+                names, paths_budget, truncated = _bounded_paths(item.get(key), paths_budget)
+                excerpt[key] = names
+                if truncated:
+                    excerpt[key + '_truncated'] = True
+            sources.append(excerpt)
+    session = summary.get('session_output')
+    final = session.get('final_response') if isinstance(session, dict) else None
+    if isinstance(final, str):
+        encoded = final.encode('utf-8', errors='replace')
+        final = encoded[:_MAX_FINAL_BYTES].decode('utf-8', errors='replace')
+        final_truncated = len(encoded) > _MAX_FINAL_BYTES
+    else:
+        final, final_truncated = None, False
+    return {
+        'review_available': True, 'final_response': final, 'final_response_truncated': final_truncated,
+        'sources': sources,
+    }
+
+
+def safe_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
+    try:
+        return read_review(job, max_patch_chars=max_patch_chars)
+    except (OSError, PreviewError, ValueError, RecursionError):
+        return {'review_available': False,
+                'note': 'Review bundle is missing, unsafe, invalid, unreadable, or exceeds display limits.'}

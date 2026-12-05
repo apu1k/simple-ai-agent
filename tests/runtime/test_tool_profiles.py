@@ -78,6 +78,20 @@ def test_git_proposal_and_general_elevation_are_head_only():
         assert 'inspect_privileged_image_copy' not in names
 
 
+def test_sandbox_tools_are_head_only():
+    from core.tool_registry import registry
+    from tools.system import sandbox
+
+    names = {'sandbox_preview', 'propose_sandbox_job', 'sandbox_status', 'sandbox_cancel', 'sandbox_review'}
+    source = _source_registry()
+    for name in names:
+        spec = registry.get(name)
+        assert spec is not None and spec.function is getattr(sandbox, name)
+    for profile in AgentProfile:
+        selected = set(build_profile_registry(profile, source_registry=source).names())
+        assert selected & names == (names if profile is AgentProfile.HEAD else set())
+
+
 def test_coding_worker_has_code_tools_but_not_head_network_tools():
     coding = build_profile_registry(
         AgentProfile.CODING_WORKER,

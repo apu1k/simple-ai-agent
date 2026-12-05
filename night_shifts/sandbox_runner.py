@@ -33,7 +33,9 @@ from night_shifts.sandbox_queue import (
     TerminalStatus,
 )
 
-_DEFAULT_QUEUE = Path(r"D:\NightShift\sandbox_queue.sqlite3")
+def default_queue_db_path() -> Path:
+    value = os.environ.get('AI_AGENT_SANDBOX_QUEUE_DB') or r'D:\NightShift\sandbox_queue.sqlite3'
+    return Path(value).expanduser().resolve()
 
 
 class RunnerBroker(Protocol):
@@ -77,13 +79,14 @@ def _supervisor_lock(path: Path) -> Iterator[None]:
         yield
 
 
-def _verified_preview(profile: Profile, approved: str) -> dict[str, Any]:
+def _verified_preview(profile: Profile, approved: str, *, allow_sensitive_names: bool = False) -> dict[str, Any]:
     preview = build_preview(profile)
     if not hmac.compare_digest(str(preview["preview_sha256"]), approved):
         raise SandboxQueueError("workspace differs from the approved preview")
     sources = preview.get("sources")
     if not isinstance(sources, list) or any(
-        not isinstance(item, dict) or item.get("sensitive_name_warnings") != [] for item in sources
+        not isinstance(item, dict) or not isinstance(item.get("sensitive_name_warnings"), list)
+        or (item["sensitive_name_warnings"] and not allow_sensitive_names) for item in sources
     ):
         raise SandboxQueueError("approved preview still contains credential-like names or invalid source metadata")
     return preview
@@ -151,7 +154,7 @@ class SandboxRunner:
             _check_output_paths(_source_paths(profile), work, review)
             if review.exists():
                 raise SandboxQueueError("review directory already exists")
-            preview = _verified_preview(profile, request.preview_sha256)
+            preview = _verified_preview(profile, request.preview_sha256, allow_sensitive_names=request.allow_sensitive_names)
             work.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f"{job.job_id}-", dir=work, ignore_cleanup_errors=True) as name:
                 root = Path(name)
@@ -232,12 +235,14 @@ class SandboxRunner:
         with _supervisor_lock(self.lock_file):
             return self._run_once()
 
-    def serve_forever(self, stop_event: threading.Event | None = None) -> None:
+    def serve_forever(self, stop_event: threading.Event | None = None, *, exit_on_cleanup_hold: bool = False) -> None:
         _reject_elevated_host()
         stop = stop_event or threading.Event()
         with _supervisor_lock(self.lock_file):
             while not stop.is_set():
                 if self._run_once() is None:
+                    if exit_on_cleanup_hold and self.queue.cleanup_hold_job_id() is not None:
+                        return  # Release the lock so the operator can reconcile explicitly.
                     stop.wait(self.poll_interval)
 
     def reconcile(self, job_id: str) -> SandboxJob:
@@ -259,7 +264,8 @@ def _status(job: SandboxJob) -> dict[str, Any]:
     return {"job_id": job.job_id, "status": job.status, "cleanup_status": job.cleanup_status,
             "depends_on_job_id": job.request.depends_on_job_id, "provider": job.request.provider,
             "model": job.request.model, "steps": job.steps, "tool_calls": job.tool_calls,
-            "compactions": job.compactions, "started_at": job.started_at, "finished_at": job.finished_at,
+            "compactions": job.compactions, "created_at": job.created_at, "started_at": job.started_at,
+            "finished_at": job.finished_at, "cancellation_requested": job.cancellation_requested,
             "last_heartbeat_at": job.last_heartbeat_at, "session_status": job.session_status, "error_code": job.error_code,
             "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id}
 
@@ -287,7 +293,7 @@ def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db-path", type=Path, default=_DEFAULT_QUEUE)
+    parser.add_argument("--db-path", type=Path, default=default_queue_db_path())
     commands = parser.add_subparsers(dest="command", required=True)
     enqueue = commands.add_parser("enqueue", help="queue an already-reviewed preview; no VM or API call")
     for option in ("profile", "work-root", "review-dir", "task-file"):
@@ -302,7 +308,8 @@ def main(argv: list[str] | None = None) -> int:
     enqueue.add_argument("--deadline-seconds", type=float, default=defaults.deadline_seconds)
     enqueue.add_argument("--cpus", type=int, default=defaults.cpus)
     enqueue.add_argument("--memory-mb", type=int, default=defaults.memory_mb)
-    commands.add_parser("serve", help="run a foreground supervisor independent of chat")
+    serve = commands.add_parser("serve", help="run a supervisor independent of chat")
+    serve.add_argument("--exit-on-cleanup-hold", action="store_true", help="leave the lock free for operator reconciliation")
     commands.add_parser("run-once")
     commands.add_parser("status").add_argument("--job-id")
     commands.add_parser("cancel").add_argument("--job-id", required=True)
@@ -334,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SandboxQueueError("sandbox broker not installed; no job was started")
             runner = SandboxRunner(queue, broker=broker)
             if args.command == "serve":
-                runner.serve_forever()
+                runner.serve_forever(exit_on_cleanup_hold=args.exit_on_cleanup_hold)
                 return 0
             if args.command == "reconcile":
                 result = _status(runner.reconcile(args.job_id))

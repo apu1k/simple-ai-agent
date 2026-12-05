@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from llm.base import LLMResponse, NativeToolCall
+from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import parse_profile
@@ -93,7 +93,11 @@ class ChatClient:
         self.queue, self.job_id, self.cancel = queue, job_id, cancel
         self.turns = 0
 
-    def chat(self, messages: list[dict], **kwargs: Any) -> LLMResponse | str:
+    def submit_tool_outputs(self, tool_outputs: list[NativeToolOutput]) -> LLMResponse | str:
+        raise AssertionError('Chat-completions fixture must not use a native continuation')
+
+    def chat(self, messages: list[dict], tools: list[dict] | None = None,
+             tool_choice: str | dict | None = None) -> LLMResponse | str:
         self.turns += 1
         if self.turns == 1:
             if self.cancel:
@@ -161,6 +165,8 @@ def test_uncertain_start_holds_slot_and_reconciles_only_on_request(tmp_path: Pat
     assert result is not None and result.job_id == first and result.cleanup_status == "unknown"
     assert runner.run_once() is None
     assert broker.events == [("start", first)]
+    runner.serve_forever(exit_on_cleanup_hold=True)
+    assert broker.events == [("start", first)]  # Detached serve releases the lock but never reconciles.
     assert runner.reconcile(first).cleanup_status == "cleaned"
     assert broker.events[-1] == ("reconcile", first)
     result = runner.run_once()
