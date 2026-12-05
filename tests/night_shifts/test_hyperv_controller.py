@@ -72,11 +72,22 @@ def test_create_uses_trusted_names_fixed_scripts_and_persists_policy(tmp_path: P
         rf"\\.\pipe\night-shift-{sandbox.sandbox_id}-com1"
     )
     assert "-SwitchName" not in create_arguments
+    assert "-BaseImageSha256" not in create_arguments
     disk_path = Path(create_arguments[create_arguments.index("-DiskPath") + 1])
     config_path = Path(create_arguments[create_arguments.index("-VmConfigPath") + 1])
     assert disk_path == controller.config.workspace_root.resolve() / sandbox.sandbox_id / "worker.vhdx"
     assert config_path == disk_path.parent / "vm-config"
     assert not config_path.exists()  # the fake runner does not create a real VM
+
+
+def test_creation_script_leaves_base_image_digest_verification_to_controller():
+    script = (
+        Path(__file__).resolve().parents[2]
+        / "night_shifts" / "backends" / "hyperv_scripts" / "create.ps1"
+    ).read_text(encoding="utf-8").lower()
+    assert "get-filehash" not in script
+    assert "baseimagesha256" not in script
+    assert "test-path -literalpath $baseimage -pathtype leaf" in script
 
 
 def test_creation_script_explicitly_locates_configuration_with_the_disposable_disk():
@@ -197,7 +208,7 @@ def test_create_rejects_changed_base_image_before_hyperv_call(tmp_path: Path):
     controller, runner = build_controller(tmp_path)
     controller.config.base_image.write_bytes(b"tampered")
 
-    with pytest.raises(HyperVError, match="SHA-256"):
+    with pytest.raises(HyperVError, match="base image SHA-256 does not match trusted configuration"):
         controller.create(job_id="job-1", spec=SandboxSpec())
 
     assert runner.calls == []

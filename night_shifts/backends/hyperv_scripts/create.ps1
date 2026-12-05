@@ -2,7 +2,6 @@ param(
     [Parameter(Mandatory = $true)][string]$VmName,
     [Parameter(Mandatory = $true)][string]$OwnerMarker,
     [Parameter(Mandatory = $true)][string]$BaseImage,
-    [Parameter(Mandatory = $true)][string]$BaseImageSha256,
     [Parameter(Mandatory = $true)][string]$DiskPath,
     [Parameter(Mandatory = $true)][string]$VmConfigPath,
     [Parameter(Mandatory = $true)][string]$ComPortPipe,
@@ -16,12 +15,10 @@ $ErrorActionPreference = 'Stop'
 if (@(Get-VM -ErrorAction Stop | Where-Object { $_.Name -ieq $VmName }).Count -ne 0) {
     throw "A VM with the requested trusted name already exists"
 }
+# The controller verifies the base image SHA-256 once with hashlib.file_digest
+# immediately before invoking create.ps1.
 if (-not (Test-Path -LiteralPath $BaseImage -PathType Leaf)) {
     throw "The configured base image does not exist"
-}
-$actualDigest = (Get-FileHash -LiteralPath $BaseImage -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($actualDigest -ne $BaseImageSha256.ToLowerInvariant()) {
-    throw "The base image digest changed before VM creation"
 }
 if (Test-Path -LiteralPath $DiskPath) {
     throw "The disposable disk path already exists"

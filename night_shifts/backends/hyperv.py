@@ -258,7 +258,6 @@ class HyperVSandboxController:
                     "-VmName", vm_name,
                     "-OwnerMarker", self._owner_marker(sandbox),
                     "-BaseImage", str(self.config.base_image.resolve()),
-                    "-BaseImageSha256", self.config.base_image_sha256.lower(),
                     "-DiskPath", str(disk_path),
                     "-VmConfigPath", str(disk_path.parent / "vm-config"),
                     "-ComPortPipe", self._serial_pipe_path(sandbox),
