@@ -23,7 +23,9 @@ $gateAFixture = @{
     VmName = 'night-shift-' + ('a' * 32)
     Marker = 'night-shift-owner:' + ('a' * 32)
     Removed = $false
-    State = if ($Scenario -in @('running', 'stop_unconfirmed')) { 'Running' } else { 'Off' }
+    State = if ($Scenario -in @('running', 'stop_unconfirmed')) { 'Running' } elseif ($Scenario -eq 'transient_stopping') { 'Stopping' } else { 'Off' }
+    GetVmCount = 0
+    GetVhdCount = 0
     Id = [guid]'01a23bfd-e464-4829-8b83-de9e69c9db14'
     OtherId = [guid]'5d3e5890-17e0-45cc-abe7-7fa10e9c78fa'
 }
@@ -48,6 +50,10 @@ function Get-VM {
             [pscustomobject]@{ Name = $gateAFixture.VmName; Notes = ''; Id = [guid]::NewGuid(); State = 'Off' }
         }
         return
+    }
+    $gateAFixture.GetVmCount += 1
+    if ($Scenario -eq 'transient_stopping' -and $gateAFixture.GetVmCount -ge 3) {
+        $gateAFixture.State = 'Off'
     }
     $notes = if ($Scenario -eq 'wrong_owner') { $gateAFixture.Marker.ToUpperInvariant() } else { $gateAFixture.Marker }
     [pscustomobject]@{ Name = $gateAFixture.VmName; Notes = $notes; Id = $gateAFixture.Id; State = $gateAFixture.State }
@@ -84,9 +90,11 @@ function Get-VHD {
     if ($Path -cne $DiskPath) { throw 'unexpected VHD query' }
     if ($Scenario -eq 'vhd_query_error') { Write-Error 'fixture VHD inventory failed'; return }
     if ($Scenario -eq 'vhd_missing') { return }
+    $gateAFixture.GetVhdCount += 1
+    $attached = ($Scenario -eq 'disk_attached') -or ($Scenario -eq 'transient_attached' -and $gateAFixture.GetVhdCount -lt 3)
     $kind = if ($Scenario -eq 'non_disposable') { 'Dynamic' } else { 'Differencing' }
     [pscustomobject]@{ Path = $DiskPath; VhdFormat = 'VHDX'; VhdType = $kind;
-        Attached = ($Scenario -eq 'disk_attached') }
+        Attached = $attached }
 }
 $parameters = @{ VmName = $gateAFixture.VmName; OwnerMarker = $gateAFixture.Marker }
 if ([IO.Path]::GetFileName($Target) -eq 'destroy.ps1') { $parameters.DiskPath = $DiskPath }
@@ -105,6 +113,8 @@ catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
         ("status", "wrong_owner", "", "owner marker", True),
         ("destroy", "missing", "", None, False),
         ("destroy", "running", "fixture stop\nfixture remove", None, False),
+        ("destroy", "transient_stopping", "fixture remove", None, False),
+        ("destroy", "transient_attached", "fixture remove", None, False),
         ("destroy", "query_error", "", "fixture inventory failed", True),
         ("destroy", "duplicate", "", "ambiguous", True),
         ("destroy", "wrong_owner", "", "owner marker", True),
