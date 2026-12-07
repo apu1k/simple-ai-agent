@@ -252,11 +252,6 @@ are not deployed by committing/restarting the app.
 
 ## Captured V2 pipe permissions and policy review — 2026-10-18
 
-The [COM1 pipe security review](night_shift_pipe_security_review.md) records the
-separately approved preservation failure and successful diagnostic, exact receipt
-bindings, final state and native follow-up experiments. It supersedes the earlier
-missing-SID diagnostic gap, not the consumed inspection claim or its failed result.
-
 Diagnostic `7223f9c08a7d4295bf28f78cfdf438e1` preserved ten verified backups,
 started only the exact retained recovery VM, captured COM1 security without any
 guest read/write/handshake, and observed it Off. Its 507-second run completed

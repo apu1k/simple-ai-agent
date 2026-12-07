@@ -1,6 +1,6 @@
 # Gate B1: preview a multi-source workspace
 
-B1 prepares a manifest on the PC. It reads and hashes the selected bytes but does **not** copy them to a disk, start a VM, fetch from the Internet, call a model, or require administrator rights. See [the Gate B plan](night_shift_plan.md#gate-b-design-revised) for the later VM steps.
+B1 prepares a manifest on the PC. It reads and hashes the selected bytes but does **not** copy them to a disk, start a VM, fetch from the Internet, call a model, or require administrator rights. See [the Gate C guide](night_shift_gate_c.md) for the later VM steps.
 
 ## Write a profile
 

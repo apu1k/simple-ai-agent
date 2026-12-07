@@ -54,7 +54,6 @@ Caddyfile
 !/scripts/privileged_command_helper.ps1
 !/scripts/privileged_command_bootstrap.cs
 !/scripts/install_privileged_command_helper.ps1
-!/scripts/install_gate_a_task.ps1
 !/scripts/install_sandbox_broker_task.ps1
 !/scripts/gate_b_disk_smoke.ps1
 !/scripts/validate_native_store_privileged_fixture.ps1
@@ -76,13 +75,6 @@ Caddyfile
 !/scripts/native_validator_section_boundary.cs
 !/scripts/native_validator_section_windows.cs
 !/scripts/native_validator_guardian_entry.cs
-!/scripts/native_validator_setup.cs
-!/scripts/native_validator_setup_windows.cs
-!/scripts/native_validator_setup_entry.cs
-!/scripts/native_validator_setup_host_files.cs
-!/scripts/native_validator_setup_supervisor.cs
-!/scripts/native_validator_setup_supervisor_windows.cs
-!/scripts/native_validator_setup_handoff.ps1
 logs
 
 # temporary logs

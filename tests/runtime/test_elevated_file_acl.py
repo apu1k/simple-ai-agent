@@ -4,7 +4,7 @@ The native fixture extracts only two function definitions. It checks the exact
 production descriptor in memory, then substitutes the current user as owner/group
 for disposable files so no Administrator token is needed. The production DACL is
 unchanged. The ACL-only helper fixture supplies a counting preparation double;
-native lease/write composition is covered separately in test_native_setup_launch.
+it does not exercise native lease/write composition.
 This does not establish real Administrator ownership or UAC behavior.
 """
 import os
@@ -127,7 +127,7 @@ Write-Output 'FILE_ACL_FIXTURES_PASSED'
 """
     result = subprocess.run(
         [str(exe), '-NoProfile', '-NonInteractive', '-Command', script],
-        capture_output=True, text=True, timeout=20,
+        capture_output=True, text=True, timeout=20, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'FILE_ACL_FIXTURES_PASSED' in result.stdout

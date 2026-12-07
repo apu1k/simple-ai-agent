@@ -6,6 +6,10 @@ adapters; it is not a protected install/starter or an independently trusted buil
 Never run checkout code elevated. Windows/CLR and builder-runtime/load policy
 must be trusted BEFORE loading compiler or builder code; pins cannot prove that.
 """
+# Catch interrupts as well as backend exceptions so compiler jobs and held
+# inputs are either closed or retained for review after an uncertain outcome.
+# ruff: noqa: BLE001
+
 from __future__ import annotations
 
 import hashlib
@@ -129,18 +133,12 @@ class _ValidatorBuildOwner:
 
     def __init__(self, review: object, *, source_files: object, toolchain_files: object,
                  kernel: _BuildKernel, clock: Callable[[], float], deadline: float,
-                 setup_phase: str | None = None) -> None:
-        if setup_phase is None:
+                 command_bootstrap: bool = False) -> None:
+        if not command_bootstrap:
             self._recipe = build.plan_validation_build(review, source_files=source_files, toolchain_files=toolchain_files)
-        elif setup_phase == 'command_bootstrap':
+        else:
             from night_shifts import bootstrap_native_command_build as command_build
             self._recipe = command_build.plan_command_bootstrap_build(review, source_files=source_files, toolchain_files=toolchain_files)
-        else:
-            from night_shifts import bootstrap_native_setup_build as setup_build
-            if setup_phase not in ('host', 'watchdog'):
-                raise ValidatorBuildOwnerRefused('build_purpose')
-            plan = setup_build.plan_setup_host_build if setup_phase == 'host' else setup_build.plan_setup_watchdog_build
-            self._recipe = plan(review, source_files=source_files, toolchain_files=toolchain_files)
         self._api, self._clock = kernel, clock
         self._lock = threading.Lock()
         self._used = False

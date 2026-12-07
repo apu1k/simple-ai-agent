@@ -46,10 +46,7 @@ ENTRY_POINTS = (
     ('validator-provision-worker.exe', 'AiAgent.ValidatorWorker.ValidatorWorkerProgram'),
 )
 COMMAND_ENTRY_POINT = ('command-bootstrap.exe', 'AiAgent.ApprovedCommands.ApprovedCommandBootstrap')
-SETUP_ENTRY_POINTS = (
-    ('validator-setup-host.exe', 'AiAgent.ValidatorSetup.ValidatorSetupHostProgram'),
-    ('validator-setup-watchdog.exe', 'AiAgent.ValidatorSetup.ValidatorSetupWatchdogProgram'),
-)
+
 # No elevation request. A separately trusted starter supplies the elevated role;
 # the produced assemblies cannot authenticate their own pre-load provenance.
 MANIFEST_BYTES = (
@@ -86,7 +83,7 @@ class ValidatorBuildRecipe:
     # Independent COMPLETE alias inventories for the selected OS tool files.
     # They select verification targets only, never additional code to execute.
     toolchain_aliases: tuple[tuple[str, tuple[str, ...]], ...]
-    # Closed constructors only: original pair, setup host alone, watchdog alone.
+    # Closed constructors only: validator pair or command bootstrap.
     entry_points: tuple[tuple[str, str], ...] = ENTRY_POINTS
 
 

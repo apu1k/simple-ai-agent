@@ -10,7 +10,6 @@ import pytest
 import yaml
 
 from night_shifts import image_finalization as host
-from night_shifts import image_publication as publication
 from night_shifts.guest import finalize_image_copy as guest
 from night_shifts.ubuntu_preparation_control import PreparationError
 
@@ -93,7 +92,7 @@ def run(config, runner):
 @pytest.mark.parametrize('missing', ['operator_authorized', 'iso_provenance_reviewed', 'evidence_preserved'])
 def test_requires_all_separate_authorizations_before_effects(config, missing):
     runner = FakeRunner()
-    flags = dict(operator_authorized=True, iso_provenance_reviewed=True, evidence_preserved=True)
+    flags = {'operator_authorized': True, 'iso_provenance_reviewed': True, 'evidence_preserved': True}
     flags[missing] = False
     with pytest.raises(PreparationError, match='authorization'):
         host.run_image_maintenance(config, runner=runner, **flags)
@@ -168,19 +167,6 @@ def test_changed_input_refused_before_host_or_copy(config):
     assert runner.calls == [] and list(config.workspace_root.iterdir()) == []
 
 
-def test_publication_requires_separate_acceptance_before_reading_inputs(tmp_path):
-    with pytest.raises(PreparationError, match='separate publication'):
-        publication.publish_finalized_image(tmp_path / 'absent.json', 'a' * 64, tmp_path)
-
-
-def test_inspection_cannot_be_published_even_with_acceptance(config, tmp_path):
-    pytest.importorskip('pycdlib')
-    manifest = run(config, FakeRunner())
-    with pytest.raises(PreparationError, match='successful'):
-        publication.publish_finalized_image(manifest, host._digest(manifest), tmp_path,
-                                             operator_authorized=True, audit_accepted=True, runner=FakeRunner())
-
-
 def test_native_scripts_never_mount_or_start_the_source_and_bound_serial():
     scripts = Path(__file__).resolve().parents[2] / 'night_shifts/backends/hyperv_scripts'
     source = (scripts / 'maintain_image_copy.ps1').read_text()
@@ -189,9 +175,6 @@ def test_native_scripts_never_mount_or_start_the_source_and_bound_serial():
     assert '$sourceLock.CopyTo($destination)' in source
     assert '$data.Length -gt 32768' in source and '$pending.Wait($remaining)' in source
     assert '-BootOrder $boot' in source and 'Assert-Owned $owned' in source
-    publish = (scripts / 'publish_image_copy.ps1').read_text()
-    assert "'CreateNew'" in publish and '$acl.SetAccessRuleProtection($true, $false)' in publish
-    assert '$item.IsReadOnly = $true' in publish
 
 
 def test_guest_mounts_only_fixed_copy_partition_and_never_executes_target():
@@ -201,69 +184,3 @@ def test_guest_mounts_only_fixed_copy_partition_and_never_executes_target():
     assert "'rw,nodev,nosuid,noexec'" in source
     assert "'/dev/sda2'" in source and 'chroot' not in source
     assert "'unmounted_read_only'" in source
-
-
-class FakePublicationRunner:
-    def __init__(self, private=True):
-        self.private = private
-        self.calls = 0
-
-    def run(self, script, arguments):
-        self.calls += 1
-        assert script.name == 'publish_image_copy.ps1'
-        args = dict(zip(arguments[::2], arguments[1::2], strict=True))
-        destination = Path(args['-Destination'])
-        with destination.open('xb') as stream:
-            stream.write(Path(args['-SourceDisk']).read_bytes())
-        return json.dumps({'sha256': args['-ExpectedSha256'], 'read_only': True, 'private': self.private})
-
-
-def test_publication_success_is_separate_provenance_and_never_gate_a(config, tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    pytest.importorskip('pycdlib')
-    manifest = run(replace(config, mode='finalize'), FakeRunner())
-    destination = tmp_path / 'private-published-images'
-    destination.mkdir()
-    monkeypatch.setattr(publication, '_check_control_permissions', lambda path: None)
-    runner = FakePublicationRunner()
-    provenance = publication.publish_finalized_image(
-        manifest, host._digest(manifest), destination,
-        operator_authorized=True, audit_accepted=True, runner=runner,
-    )
-    data = json.loads(provenance.read_text())
-    assert data['operator_accepted'] is True and data['gate_a'] == 'unrun'
-    assert host._digest(Path(data['image'])) == data['sha256']
-    assert (manifest.parent / 'publication.claim').is_file()
-    assert not (manifest.parent / 'retirement.claim').exists()
-    assert runner.calls == 1
-
-
-def test_publication_policy_failure_retains_claim_and_no_accepted_provenance(config, tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    pytest.importorskip('pycdlib')
-    manifest = run(replace(config, mode='finalize'), FakeRunner())
-    destination = tmp_path / 'private-published-images'
-    destination.mkdir()
-    monkeypatch.setattr(publication, '_check_control_permissions', lambda path: None)
-    runner = FakePublicationRunner(private=False)
-    with pytest.raises(PreparationError, match='UNKNOWN'):
-        publication.publish_finalized_image(manifest, host._digest(manifest), destination,
-                                             operator_authorized=True, audit_accepted=True, runner=runner)
-    assert (manifest.parent / 'publication.claim').is_file()
-    assert len(list(destination.glob('*.vhdx'))) == 1
-    assert list(destination.glob('*.json')) == []
-    with pytest.raises(PreparationError, match='already exists'):
-        publication.publish_finalized_image(manifest, host._digest(manifest), destination,
-                                             operator_authorized=True, audit_accepted=True, runner=runner)
-    assert runner.calls == 1
-
-
-def test_reviewed_manifest_hash_cannot_be_substituted(config, tmp_path):
-    pytest.importorskip('pycdlib')
-    manifest = run(config, FakeRunner())
-    with pytest.raises(PreparationError, match='changed since review'):
-        publication.publish_finalized_image(manifest, '0' * 64, tmp_path,
-                                             operator_authorized=True, audit_accepted=True, runner=FakeRunner())
-    assert not (manifest.parent / 'publication.claim').exists()

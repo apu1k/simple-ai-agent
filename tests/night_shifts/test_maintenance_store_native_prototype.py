@@ -18,8 +18,16 @@ from types import SimpleNamespace
 import pytest
 
 from night_shifts import maintenance_store_native_prototype as m
-from night_shifts.maintenance_credentials_prototype import ADMINS_SID, FULL_CONTROL, SYSTEM_SID
-from night_shifts.ubuntu_preparation_control import AclRule, AclSnapshot, _current_user_sid
+from night_shifts.maintenance_credentials_prototype import (
+    ADMINS_SID,
+    FULL_CONTROL,
+    SYSTEM_SID,
+)
+from night_shifts.ubuntu_preparation_control import (
+    AclRule,
+    AclSnapshot,
+    _current_user_sid,
+)
 
 ATTEMPT = 'a' * 32
 USER = 'S-1-5-21-1-2-3-1001'
@@ -321,9 +329,8 @@ def test_native_reparse_target_is_not_followed(native):
         (path / 'linked.bin').symlink_to(target)
     except OSError:
         pytest.skip('unelevated symlink creation unavailable')
-    with pytest.raises(m.NativeStoreRefused):
-        with api.relative(anchor, 'linked.bin', directory=False, create=False) as leaf:
-            m._check_shape(api.observe(leaf), directory=False)
+    with pytest.raises(m.NativeStoreRefused), api.relative(anchor, 'linked.bin', directory=False, create=False) as leaf:
+        m._check_shape(api.observe(leaf), directory=False)
     assert target.read_bytes() == m.MARKER
 
 
@@ -345,8 +352,7 @@ def test_no_secret_payload_parameter_or_production_caller():
     assert m.MARKER.startswith(b'NON-SECRET')
     root = Path(__file__).resolve().parents[2]
     candidates = {root / 'night_shifts' / name: 0 for name in
-                  ('bootstrap_native_media_store.py', 'bootstrap_native_provision.py',
-                   'bootstrap_native_build_windows.py', 'bootstrap_native_build_stage.py')}
+                  ('bootstrap_native_build_windows.py', 'bootstrap_native_build_stage.py')}
     for path in (root / 'night_shifts').rglob('*.py'):
         if path.name == 'maintenance_store_native_prototype.py':
             continue
@@ -364,13 +370,8 @@ def test_no_secret_payload_parameter_or_production_caller():
                     continue
                 assert 'maintenance_store_native_prototype' not in (node.module or '')
                 assert all(alias.name != 'maintenance_store_native_prototype' for alias in node.names)
-                # The new candidate itself must remain without any source
-                # importer, including existing production and guest code.
-                assert 'bootstrap_native_media_store' not in (node.module or '')
-                assert all(alias.name != 'bootstrap_native_media_store' for alias in node.names)
             elif isinstance(node, ast.Import):
                 assert all('maintenance_store_native_prototype' not in alias.name for alias in node.names)
-                assert all('bootstrap_native_media_store' not in alias.name for alias in node.names)
             elif path in candidates and isinstance(node, ast.Attribute):
                 assert node.attr not in ('write_marker', 'probe_new_store')
     assert set(candidates.values()) == {1}

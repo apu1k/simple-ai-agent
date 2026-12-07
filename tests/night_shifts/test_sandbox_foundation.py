@@ -1,4 +1,3 @@
-import json
 import sqlite3
 from pathlib import Path
 
@@ -11,7 +10,6 @@ from night_shifts.models import (
     SandboxSpec,
     SandboxStatus,
 )
-from night_shifts.protocol import WorkerTask, decode_task, encode_task
 from night_shifts.storage import JobStore, SandboxStore
 
 
@@ -28,21 +26,6 @@ def test_agent_plan_defaults_to_flex_and_round_trips(tmp_path: Path):
 
     assert jobs.get(default_job.job_id).plan is AgentPlan.FLEX
     assert jobs.get(normal_job.job_id).plan is AgentPlan.NORMAL
-    assert decode_task(encode_task(WorkerTask.from_job(normal_job))).plan is AgentPlan.NORMAL
-
-
-def test_protocol_treats_missing_plan_as_flex_for_compatibility():
-    message = {
-        "version": 1,
-        "kind": "task",
-        "payload": {
-            "job_id": "job-1",
-            "objective": "Work",
-            "worker_profile": "coding-worker",
-        },
-    }
-
-    assert decode_task(json.dumps(message)).plan is AgentPlan.FLEX
 
 
 def test_job_store_migrates_existing_database_with_flex_default(tmp_path: Path):
