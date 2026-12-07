@@ -448,8 +448,41 @@ def _bundle_digest(job: SandboxJob, selections: list[_Selection], allow_overwrit
     }))
 
 
+_GIT_EOL_ALLOWLIST = {
+    'core.autocrlf': frozenset({'true', 'false', 'input'}),
+    'core.eol': frozenset({'lf', 'crlf', 'native'}),
+}
+
+
+def _git_eol_args(exe: Path, root: Path) -> list[str]:
+    env = {key: value for key, value in os.environ.items()
+           if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
+                              'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME',
+                              'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'}}
+    env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
+    flags: list[str] = []
+    for key, allowed in _GIT_EOL_ALLOWLIST.items():
+        try:
+            result = subprocess.run(
+                [str(exe), '--no-pager', f'--git-dir={root / ".git"}',
+                 '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
+                 'config', '--get', key],
+                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=10,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            value = result.stdout.decode('ascii', errors='ignore').strip().lower()
+            if value in allowed:
+                flags.extend(('-c', f'{key}={value}'))
+    return flags
+
+
 def _git(root: Path, *args: str, patch: bytes | None = None) -> bytes:
     exe = _git_exe()
+    eol_args = _git_eol_args(exe, root)
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR'}}
     env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_LAZY_FETCH='1',
@@ -457,7 +490,8 @@ def _git(root: Path, *args: str, patch: bytes | None = None) -> bytes:
                GIT_GRAFT_FILE=os.devnull, GIT_ALLOW_PROTOCOL='')
     command = [str(exe), '--no-pager', '--literal-pathspecs', f'--git-dir={root / ".git"}', f'--work-tree={root}',
                '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
-               '-c', 'core.protectNTFS=true', '-c', 'core.protectHFS=true', '-c', 'apply.ignoreWhitespace=no', *args]
+               '-c', 'core.protectNTFS=true', '-c', 'core.protectHFS=true', '-c', 'apply.ignoreWhitespace=no',
+               *eol_args, *args]
     try:
         result = subprocess.run(command, cwd=root, env=env, input=patch,
                                 stdin=subprocess.DEVNULL if patch is None else None,

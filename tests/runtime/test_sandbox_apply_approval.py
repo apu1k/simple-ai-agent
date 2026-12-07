@@ -448,3 +448,20 @@ def test_unselected_payload_not_bound_to_the_approval(workspace):
     assert apply_sandbox_apply(plan)[0] == 'applied'
     assert (ws.repo / 'a.txt').read_bytes() == b'sandbox version\n'
     assert (ws.repo / 'b.txt').read_bytes() == b'original\n' and not (ws.repo / 'new.bin').exists()
+
+
+def test_git_apply_honors_global_autocrlf_for_crlf_host_checkout(workspace, tmp_path, monkeypatch):
+    ws = workspace
+    job = ws.export()
+    global_cfg = tmp_path / 'global.gitconfig'
+    global_cfg.write_text('[core]\n\tautocrlf = true\n', encoding='utf-8')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(global_cfg))
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    _git(ws.repo, 'config', '--unset', 'core.autocrlf')
+    (ws.repo / 'a.txt').write_bytes(b'original\r\n')
+    (ws.repo / 'b.txt').write_bytes(b'original\r\n')
+    _, plan, _ = prepare_sandbox_apply(job, files=['a.txt'])
+    status, _ = apply_sandbox_apply(plan)
+    assert status == 'applied'
+    assert (ws.repo / 'a.txt').read_bytes() == b'sandbox version\r\n'
+    assert (ws.repo / 'b.txt').read_bytes() == b'original\r\n'
