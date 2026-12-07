@@ -6,6 +6,7 @@ import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
+from editing.sandbox_apply import SandboxApplyError, prepare_sandbox_apply
 from editing.sandbox_job import (
     broker_installed,
     build_profile_for_tool,
@@ -178,3 +179,27 @@ def sandbox_review(job_id: str, max_patch_chars: int = 24_000) -> str:
                       **safe_review(job, max_patch_chars=max_patch_chars)})
     except (OSError, sqlite3.Error, ValueError):
         return 'Error: Could not read the Sandbox queue.'
+
+
+@tool(description='Propose one F9 approval to apply exported changes from a finished Sandbox job without committing.',
+      params={'job_id': 'Exact finished Sandbox job ID.',
+              'sources': _opt('array', 'Writable source names; omit for all.', items={'type': 'string'}),
+              'files': _opt('array', 'Relative paths or source:path; omit for all.', items={'type': 'string'}),
+              'allow_overwrite': _opt('boolean', 'Permit untracked exports to overwrite existing host files.', False)},
+      requires_state=True)
+def propose_sandbox_apply(state: AgentState, job_id: str, sources: list[str] | None = None,
+                          files: list[str] | None = None, allow_overwrite: bool = False) -> str:
+    try:
+        path, plan, preview = prepare_sandbox_apply(job_id, sources=sources, files=files,
+                                                    allow_overwrite=allow_overwrite)
+        pending, _ = state.edit_store.propose_sandbox_apply(path, plan, preview)
+        counts = preview.split("\n", 4)[3]
+        return (f'Pending Sandbox apply #{pending.id} for {plan.job_id} (bundle={plan.bundle_sha256[:12]}). {counts}. '
+                'Review and approve or reject it in Pending (F9). No host files have changed.')
+    except SandboxApplyError as exc:
+        message = str(exc)
+        for secret in configured_credentials():
+            message = message.replace(secret, '[redacted]')
+        return f'Error: {message}'
+    except (OSError, PreviewError, sqlite3.Error, ValueError, RecursionError):
+        return 'Error: Could not verify the Sandbox review bundle or the host destinations.'

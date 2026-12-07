@@ -21,6 +21,7 @@ from core.tool_progress import (
 )
 from editing.git_commit import apply_commit
 from editing.model import EditStatus, PendingEdit
+from editing.sandbox_apply import apply_sandbox_apply
 from editing.sandbox_job import apply_sandbox_job
 from llm.base import LLMClient
 from llm.request_progress import REQUEST_PROGRESS_PREFIX
@@ -95,6 +96,7 @@ class AgentRuntime:
         self._worker: Thread | None = None
         self._git_worker: Thread | None = None
         self._sandbox_worker: Thread | None = None
+        self._sandbox_apply_worker: Thread | None = None
         self._progress = ""
         self._closed = False
         self._clients: dict[str, bool] = {}
@@ -274,7 +276,7 @@ class AgentRuntime:
             self._closed = True
             self._clients.clear()
             self.state.privileged_turn.revoke()
-            workers = (self._worker, self._git_worker, self._sandbox_worker)
+            workers = (self._worker, self._git_worker, self._sandbox_worker, self._sandbox_apply_worker)
             if first_close:
                 try:
                     self._publish("state_changed")
@@ -481,6 +483,8 @@ class AgentRuntime:
                     return self._start_git_approval(identity)
                 if accept and edit is not None and edit.kind == 'sandbox_job':
                     return self._start_sandbox_job_approval(identity)
+                if accept and edit is not None and edit.kind == 'sandbox_apply':
+                    return self._start_sandbox_apply_approval(identity)
                 operation = self.state.edit_store.approve if accept else self.state.edit_store.reject
                 # Shared by all runtimes on a multi-chat host. Revalidation and
                 # application must not race another chat's filesystem approval.
@@ -530,7 +534,8 @@ class AgentRuntime:
                 self._condition.notify_all()
 
     def _approval_in_progress(self) -> bool:
-        return any(worker is not None and worker.is_alive() for worker in (self._git_worker, self._sandbox_worker))
+        workers = (self._git_worker, self._sandbox_worker, self._sandbox_apply_worker)
+        return any(worker is not None and worker.is_alive() for worker in workers)
 
     def _start_sandbox_job_approval(self, identity: int) -> str:
         # Persist the one-shot claim before asynchronous revalidation and queue writes.
@@ -570,6 +575,49 @@ class AgentRuntime:
                 self._closed = True
                 self.state.privileged_turn.revoke()
                 self._messages.append(('Error', f'Sandbox job #{edit.id}: {result} Could not save the outcome.'))
+            finally:
+                self._condition.notify_all()
+
+    def _start_sandbox_apply_approval(self, identity: int) -> str:
+        # Persist the one-shot claim before asynchronous revalidation and working tree changes.
+        if self._sandbox_apply_worker is not None and self._sandbox_apply_worker.is_alive():
+            raise RuntimeBusyError('Another approved Sandbox apply is still running')
+        edit = self.state.edit_store.begin_sandbox_apply(identity)
+        worker = Thread(target=self._execute_sandbox_apply_approval, args=(edit,),
+                        name='agent-sandbox-apply', daemon=True)
+        self._sandbox_apply_worker = worker
+        message = f'Sandbox apply #{identity} accepted. Rechecking the approved workspace before updating the working tree.'
+        self._message('Approval', message)
+        self._publish('state_changed')
+        try:
+            worker.start()
+        except RuntimeError:
+            self.state.edit_store.finish_sandbox_apply(edit.id, 'rejected')
+            message = f'Sandbox apply #{identity} did not run: approval worker could not start.'
+            self._message('Approval', message)
+            self._publish('state_changed')
+        return message
+
+    def _execute_sandbox_apply_approval(self, edit: PendingEdit) -> None:
+        status: EditStatus
+        plan = edit.sandbox_apply
+        assert plan is not None
+        try:
+            with self._file_decision_lock:
+                status, result = apply_sandbox_apply(plan)
+        except Exception:  # noqa: BLE001 - the durable one-shot claim must be finalized.
+            status = 'outcome_unknown'
+            result = f'Apply outcome unknown for {plan.job_id}. Inspect the working tree before retrying.'
+        with self._condition:
+            try:
+                self.state.edit_store.finish_sandbox_apply(edit.id, status)
+                self._message('Approval', f'Sandbox apply #{edit.id}: {result}')
+                self._publish('state_changed')
+            except PersistenceError as error:
+                self._persistence_error = str(error)
+                self._closed = True
+                self.state.privileged_turn.revoke()
+                self._messages.append(('Error', f'Sandbox apply #{edit.id}: {result} Could not save the outcome.'))
             finally:
                 self._condition.notify_all()
 
@@ -837,6 +885,9 @@ class AgentRuntime:
         self.state.edit_store.configure_persistence(proposals, self._store.save_proposal)
         self.state.privileged_turn.revoke()
         warnings = [
+            (f"Sandbox apply #{edit.id} has outcome UNKNOWN for {edit.sandbox_apply.job_id}. "
+             "It cannot be approved again. Inspect the host working trees for partial changes before retrying.")
+            if edit.sandbox_apply is not None else
             (f"Sandbox proposal #{edit.id} has outcome UNKNOWN: {edit.sandbox_job.job_id}. "
              "It cannot be approved again. Inspect sandbox_status before taking further action.")
             if edit.sandbox_job is not None else

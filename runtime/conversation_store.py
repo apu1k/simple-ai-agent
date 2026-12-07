@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxJobPlan
+from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxApplyPlan, SandboxJobPlan
 from llm.responses_transcript import (
     EXECUTION_REFS_KEY,
     REPLAY_KEY,
@@ -228,6 +228,8 @@ class ChatRuntimeStore:
                     item["git_commit"] = GitCommitPlan(**item["git_commit"])
                 if item.get("sandbox_job") is not None:
                     item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
+                if item.get("sandbox_apply") is not None:
+                    item["sandbox_apply"] = SandboxApplyPlan(**item["sandbox_apply"])
                 proposals.append(PendingEdit(**item))
             return proposals
 

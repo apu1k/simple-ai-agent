@@ -90,6 +90,14 @@ other Gate A/B/C VMs. Keep unknown receipts and runner artifacts for diagnosis.
   reviewing a job never applies a patch to your checkout. The tools redact
   matching configured provider keys, not arbitrary secrets a worker may have
   included in its files or report.
+- `propose_sandbox_apply(job_id, sources?, files?, allow_overwrite?)` puts the
+  selected Git and folder exports from a finished job into **one** F9 approval.
+  Use `source:relative/path` to disambiguate filenames. Approval rechecks the
+  selected bundle digest and all target paths before writing. Non-conflicting
+  dirty Git trees are allowed; existing files targeted by Git untracked exports
+  require `allow_overwrite=true`. Folder replacements and deletions do not get
+  Git conflict checks. Approval changes only the working trees; it never stages
+  or commits. If the outcome is unknown, inspect for partial changes before retrying.
 
 These tools are head-agent only. Host settings `AI_AGENT_SANDBOX_QUEUE_DB`
 (default `D:\NightShift\sandbox_queue.sqlite3`) and `AI_AGENT_SANDBOX_RUNS_ROOT`

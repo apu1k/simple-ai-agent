@@ -23,7 +23,8 @@ class _FileBasicInfo(ctypes.Structure):
 
 
 class _WindowsFiles:
-    def __init__(self) -> None:
+    def __init__(self, *, dir_share: int = 1) -> None:
+        self.dir_share = dir_share
         dll = ctypes.WinDLL("kernel32.dll", use_last_error=True)
         self.create = dll.CreateFileW
         self.create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
@@ -45,7 +46,8 @@ class _WindowsFiles:
         # Pin ancestors with FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES.
         # Attributes-only handles do not enforce the deny-delete share mode on Windows.
         access = 0x81 if directory else 0x80000000  # GENERIC_READ for regular files
-        handle = self.create(_extended(path), access, 1, None, 3, 0x02300000, None)
+        share = self.dir_share if directory else 1
+        handle = self.create(_extended(path), access, share, None, 3, 0x02300000, None)
         if handle == ctypes.c_void_p(-1).value:
             raise PreviewError(f"cannot open {str(path)!r}: {ctypes.WinError(ctypes.get_last_error())}")
         try:
@@ -153,12 +155,14 @@ def _duplicate(handle: int) -> int:
 
 
 @contextmanager
-def open_directory(path: Path) -> Iterator[Directory]:
+def open_directory(path: Path, *, allow_dir_writes: bool = False) -> Iterator[Directory]:
     if not path.is_absolute() or len(path.parts) < 2 or ".." in path.parts:
         raise PreviewError("expected a local absolute directory below a drive root")
     with ExitStack() as stack:
         if os.name == "nt":
-            win = _WindowsFiles()
+            # FILE_SHARE_READ | FILE_SHARE_WRITE (still denying FILE_SHARE_DELETE)
+            # allows MoveFileExW/os.replace inside pinned writable host directories.
+            win = _WindowsFiles(dir_share=3 if allow_dir_writes else 1)
             if not re.fullmatch(r"[A-Za-z]:", path.drive) or win.drive_type(path.anchor) not in (2, 3):
                 raise PreviewError("Windows sources must be on local fixed or removable drives")
             current = Directory(Path(path.anchor), None, win)

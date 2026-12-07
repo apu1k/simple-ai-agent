@@ -82,7 +82,8 @@ def test_sandbox_tools_are_head_only():
     from core.tool_registry import registry
     from tools.system import sandbox
 
-    names = {'sandbox_preview', 'propose_sandbox_job', 'sandbox_status', 'sandbox_cancel', 'sandbox_review'}
+    names = {'sandbox_preview', 'propose_sandbox_job', 'propose_sandbox_apply',
+             'sandbox_status', 'sandbox_cancel', 'sandbox_review'}
     source = _source_registry()
     for name in names:
         spec = registry.get(name)

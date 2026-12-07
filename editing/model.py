@@ -18,7 +18,7 @@ class FileEdit:
 
 
 EditStatus = Literal["pending", "applying", "applied", "rejected", "outcome_unknown"]
-EditKind = Literal["edit", "create", "move", "delete", "copy", "git_commit", "sandbox_job"]
+EditKind = Literal["edit", "create", "move", "delete", "copy", "git_commit", "sandbox_job", "sandbox_apply"]
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,18 @@ class SandboxJobPlan:
     allow_sensitive_names: bool = False
 
 
+@dataclass(frozen=True)
+class SandboxApplyPlan:
+    job_id: str
+    preview_sha256: str
+    bundle_sha256: str
+    queue_db_path: str
+    review_dir: str
+    sources: list[str]
+    files: list[str]
+    allow_overwrite: bool = False
+
+
 @dataclass
 class PendingEdit:
     """
@@ -81,3 +93,4 @@ class PendingEdit:
     is_directory: bool = False
     git_commit: GitCommitPlan | None = None
     sandbox_job: SandboxJobPlan | None = None
+    sandbox_apply: SandboxApplyPlan | None = None

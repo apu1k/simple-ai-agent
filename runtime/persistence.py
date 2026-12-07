@@ -10,7 +10,7 @@ import sqlite3
 from threading import RLock
 from typing import Any, ContextManager, Iterator, Protocol, get_args
 
-from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxJobPlan
+from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxApplyPlan, SandboxJobPlan
 from llm.responses_transcript import RESULT_OVERRIDES_KEY, SEQUENCE_KEY
 from runtime.state import ANTHROPIC_REASONING_EFFORTS, GEMINI_THINKING_LEVELS, ApiType
 
@@ -137,6 +137,8 @@ class RuntimeStore:
                     item["git_commit"] = GitCommitPlan(**item["git_commit"])
                 if item.get("sandbox_job") is not None:
                     item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
+                if item.get("sandbox_apply") is not None:
+                    item["sandbox_apply"] = SandboxApplyPlan(**item["sandbox_apply"])
                 proposals.append(PendingEdit(**item))
             return proposals
 
