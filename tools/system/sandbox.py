@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import sqlite3
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from editing.model import validate_worker_model_settings
 from editing.sandbox_apply import SandboxApplyError, prepare_sandbox_apply
 from editing.sandbox_job import (
     broker_installed,
@@ -14,7 +16,9 @@ from editing.sandbox_job import (
     configured_credentials,
     prepare_sandbox_job,
 )
+from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST
 from night_shifts.gate_b_profile import PreviewError
+from night_shifts.sandbox_excludes import DEFAULT_EXCLUDES, _DefaultExcludes
 from night_shifts.sandbox_queue import SandboxLimits, SandboxQueue, SandboxQueueError
 from night_shifts.sandbox_review import safe_review
 from night_shifts.sandbox_runner import _status, default_queue_db_path
@@ -34,7 +38,9 @@ _WORKSPACE: dict[str, str | dict[str, Any]] = {
     'revision': _opt('string', 'HEAD (default) or an exact commit OID; repo_path only.'),
     'upstream': _opt('string', 'Local refs/remotes/... reference for a publication check; repo_path only.'),
     'allow_unpublished': _opt('boolean', 'Allow local commits; defaults to true without upstream. Repo_path only.'),
-    'exclude': _opt('array', 'Slash-separated exclusion globs; repo_path only.', items={'type': 'string'}, maxItems=64),
+    'exclude': _opt('array', 'Ordered slash-separated exclusion globs; ! re-includes a match. Repo_path only.',
+                    items={'type': 'string'}, maxItems=64),
+    'include_default_excludes': _opt('boolean', 'Exclude common sensitive filenames by default; repo_path only.', True),
     'access': _opt('string', 'Repo access; defaults to writable.', enum=['read-only', 'writable']),
 }
 
@@ -60,16 +66,50 @@ def _json(value: object) -> str:
       params=_WORKSPACE, requires_state=True)
 def sandbox_preview(state: AgentState, repo_path: str = '', profile_path: str = '', revision: str | None = None,
                     upstream: str | None = None, allow_unpublished: bool | None = None,
-                    exclude: list[str] | None = None, access: str | None = None) -> str:
+                    exclude: list[str] | None = None, access: str | None = None,
+                    include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES) -> str:
     try:
         _, profile = build_profile_for_tool(state.cwd, repo_path=repo_path, profile_path=profile_path, revision=revision,
                                             upstream=upstream, allow_unpublished=allow_unpublished, exclude=exclude,
-                                            access=access)
+                                            access=access, include_default_excludes=include_default_excludes)
         return _json({**compute_preview(profile), 'broker_installed': broker_installed()})
     except (OSError, PreviewError):
         return 'Error: Could not read the local profile or build a complete Sandbox preview.'
     except ValueError as exc:
         return f'Error: {exc}'
+
+
+def _worker_settings(state: AgentState, provider: str, *, openai_flex: bool | None,
+                     reasoning_effort: str | None, thinking_level: str | None) -> dict[str, Any]:
+    from llm.providers import PROVIDERS
+
+    config = PROVIDERS.get(provider)
+    if config is None or config.api_type == 'completions':
+        raise ValueError('Select a configured provider with native tool support')
+    api = config.api_type
+    gemini = api == 'gemini_vertex' or (
+        api == 'chat_completions' and urlsplit(config.base_url or '').hostname == GOOGLE_AI_STUDIO_HOST
+    )
+    openai = api in ('chat_completions', 'responses') and not gemini
+    anthropic = api == 'anthropic_messages'
+    if openai_flex is not None and not openai:
+        raise ValueError('openai_flex requires an OpenAI API provider')
+    if reasoning_effort is not None and not (openai or anthropic):
+        raise ValueError('reasoning_effort requires an OpenAI or Anthropic API provider')
+    if thinking_level is not None and not gemini:
+        raise ValueError('thinking_level requires a Gemini provider')
+    inherited = state.model_settings
+    settings: dict[str, Any] = {}
+    if openai:
+        settings['openai_flex'] = inherited.openai_flex if openai_flex is None else openai_flex
+        settings['openai_reasoning_effort'] = (inherited.openai_reasoning_effort if reasoning_effort is None
+                                               else reasoning_effort)
+    elif anthropic:
+        settings['anthropic_reasoning_effort'] = (inherited.anthropic_reasoning_effort if reasoning_effort is None
+                                                  else reasoning_effort)
+    elif gemini:
+        settings['gemini_thinking_level'] = inherited.gemini_thinking_level if thinking_level is None else thinking_level
+    return validate_worker_model_settings(settings)
 
 
 @tool(description=('Propose a disposable offline Sandbox job for human review in Pending (F9). Nothing is queued or '
@@ -87,6 +127,9 @@ def sandbox_preview(state: AgentState, repo_path: str = '', profile_path: str = 
           'keep_recent_steps': _opt('integer', 'Recent turns exempt from compaction.', 4, minimum=1, maximum=20),
           'memory_mb': _opt('integer', 'VM memory in MiB.', 4096, minimum=1024, maximum=16384),
           'cpus': _opt('integer', 'Number of virtual CPUs.', 2, minimum=1, maximum=8),
+          'openai_flex': _opt('boolean', 'OpenAI Flex override; defaults to the current setting.'),
+          'reasoning_effort': _opt('string', 'OpenAI or Anthropic reasoning effort; defaults to the current setting.'),
+          'thinking_level': _opt('string', 'Gemini thinking level; defaults to the current setting.'),
           'allow_sensitive_names': _opt('boolean', 'Show an explicit sensitive-filename override for human review.', False),
       }, requires_state=True)
 def propose_sandbox_job(
@@ -95,6 +138,8 @@ def propose_sandbox_job(
     access: str | None = None, provider: str = '', model: str = '', depends_on_job_id: str = '', max_steps: int = 48,
     max_tool_calls: int = 200, deadline_seconds: float = 900.0, compact_trigger_kb: int = 512,
     keep_recent_steps: int = 4, memory_mb: int = 4096, cpus: int = 2, allow_sensitive_names: bool = False,
+    include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES, openai_flex: bool | None = None,
+    reasoning_effort: str | None = None, thinking_level: str | None = None,
 ) -> str:
     try:
         if type(compact_trigger_kb) is not int or not 0 <= compact_trigger_kb < 2048:
@@ -106,12 +151,15 @@ def propose_sandbox_job(
         current = state.model_config
         target = provider or current.provider_key
         model = model or (current.model if current.provider_key == target else '')
+        settings = _worker_settings(state, target, openai_flex=openai_flex, reasoning_effort=reasoning_effort,
+                                    thinking_level=thinking_level)
         path, profile = build_profile_for_tool(state.cwd, repo_path=repo_path, profile_path=profile_path,
                                                revision=revision, upstream=upstream, allow_unpublished=allow_unpublished,
-                                               exclude=exclude, access=access)
+                                               exclude=exclude, access=access,
+                                               include_default_excludes=include_default_excludes)
         path, plan, preview = prepare_sandbox_job(path, profile, provider=target, model=model, task_prompt=task_prompt,
                                                   limits=limits, depends_on_job_id=depends_on_job_id or None,
-                                                  allow_sensitive_names=allow_sensitive_names)
+                                                  allow_sensitive_names=allow_sensitive_names, model_settings=settings)
         pending, _ = state.edit_store.propose_sandbox_job(path, plan, preview)
         return (f'Pending Sandbox job #{pending.id} ({plan.provider}/{plan.model}, preview={plan.preview_sha256[:12]}). '
                 'Review and approve or reject it in Pending (F9). Nothing has been queued or started.')

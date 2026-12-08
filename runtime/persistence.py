@@ -1,16 +1,23 @@
 """Durable single-host state. No provider credentials or privileged grants live here."""
 from __future__ import annotations
 
+import json
+import sqlite3
+import sys
 from contextlib import contextmanager
 from dataclasses import asdict
-import json
-import sys
 from pathlib import Path
-import sqlite3
 from threading import RLock
 from typing import Any, ContextManager, Iterator, Protocol, get_args
 
-from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxApplyPlan, SandboxJobPlan
+from editing.model import (
+    FileEdit,
+    GitCommitPlan,
+    PendingEdit,
+    SandboxApplyPlan,
+    SandboxJobPlan,
+    validate_worker_model_settings,
+)
 from llm.responses_transcript import RESULT_OVERRIDES_KEY, SEQUENCE_KEY
 from runtime.state import ANTHROPIC_REASONING_EFFORTS, GEMINI_THINKING_LEVELS, ApiType
 
@@ -118,8 +125,13 @@ class RuntimeStore:
                 db.execute("INSERT OR REPLACE INTO runs VALUES (?, ?)", (run["run_id"], _encode(run)))
 
     def save_proposal(self, proposal: PendingEdit) -> None:
+        payload = asdict(proposal)
+        if payload["sandbox_job"] is not None:
+            payload["sandbox_job"]["model_settings"] = validate_worker_model_settings(
+                payload["sandbox_job"]["model_settings"],
+            )
         with self.transaction() as db:
-            db.execute("INSERT OR REPLACE INTO proposals VALUES (?, ?)", (proposal.id, _encode(asdict(proposal))))
+            db.execute("INSERT OR REPLACE INTO proposals VALUES (?, ?)", (proposal.id, _encode(payload)))
 
     def recover_proposals(self) -> list[PendingEdit]:
         with self.transaction() as db:

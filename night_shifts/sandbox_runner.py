@@ -15,14 +15,24 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Protocol
 
+from editing.model import validate_worker_model_settings
 from llm.base import LLMClient
 from night_shifts.gate_b_iso import build_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import Profile, parse_profile
 from night_shifts.gate_b_runner import TransportFactory, run_attached_workspace_session
 from night_shifts.gate_c_agent import GateCProgress, make_gate_c_session
-from night_shifts.gate_c_live import _check_output_paths, _reject_elevated_host, _source_paths, _task
-from night_shifts.sandbox_broker_client import BrokerOutcomeUnknown, BrokerRejected, SandboxBrokerClient
+from night_shifts.gate_c_live import (
+    _check_output_paths,
+    _reject_elevated_host,
+    _source_paths,
+    _task,
+)
+from night_shifts.sandbox_broker_client import (
+    BrokerOutcomeUnknown,
+    BrokerRejected,
+    SandboxBrokerClient,
+)
 from night_shifts.sandbox_queue import (
     ApprovedSandboxJob,
     SandboxJob,
@@ -32,6 +42,8 @@ from night_shifts.sandbox_queue import (
     TerminalCleanup,
     TerminalStatus,
 )
+from runtime.state import ModelSettings
+
 
 def default_queue_db_path() -> Path:
     value = os.environ.get('AI_AGENT_SANDBOX_QUEUE_DB') or r'D:\NightShift\sandbox_queue.sqlite3'
@@ -50,13 +62,20 @@ class RunnerBroker(Protocol):
 ClientFactory = Callable[[str, str], LLMClient]
 
 
-def _provider_client(provider: str, model: str) -> LLMClient:
+def _configure_worker_client(client: LLMClient, model_settings: dict[str, Any] | None) -> LLMClient:
+    configure = getattr(client, "configure_model_settings", None)
+    if model_settings and callable(configure):
+        configure(ModelSettings(**validate_worker_model_settings(model_settings)))
+    return client
+
+
+def _provider_client(provider: str, model: str, model_settings: dict[str, Any] | None = None) -> LLMClient:
     from llm.providers import PROVIDERS, create_llm_client
 
     config = PROVIDERS.get(provider)
     if config is None:
         raise ValueError("requested provider is not configured")
-    return create_llm_client(config, model)
+    return _configure_worker_client(create_llm_client(config, model), model_settings)
 
 
 @contextmanager
@@ -167,8 +186,10 @@ class SandboxRunner:
                     return "cancelled", "cleaned", None, None
                 limits = request.limits
                 error_code = "provider_initialization_failed"
+                # Injected factories keep the original two-argument contract.
+                client = _configure_worker_client(self.client_factory(request.provider, request.model), request.model_settings)
                 session = make_gate_c_session(
-                    client=self.client_factory(request.provider, request.model), task_prompt=request.task_prompt,
+                    client=client, task_prompt=request.task_prompt,
                     max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
                     deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
                     keep_recent_steps=limits.keep_recent_steps, cancellation_requested=lease.cancellation_requested,

@@ -20,7 +20,17 @@ from night_shifts.gate_b_profile import PreviewError, Profile, parse_profile
 from night_shifts.gate_c_live import _reject_elevated_host
 from night_shifts.sandbox_broker_client import SandboxBrokerClient
 from night_shifts.sandbox_broker_protocol import SandboxBrokerError
-from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxLimits, SandboxQueue, SandboxQueueError
+from night_shifts.sandbox_excludes import (
+    DEFAULT_EXCLUDES,
+    _DefaultExcludes,
+    resolve_repo_excludes,
+)
+from night_shifts.sandbox_queue import (
+    ApprovedSandboxJob,
+    SandboxLimits,
+    SandboxQueue,
+    SandboxQueueError,
+)
 from night_shifts.sandbox_runner import _verified_preview, default_queue_db_path
 
 
@@ -51,7 +61,7 @@ def _check_paths(profile: Profile, db_path: Path, runs_root: Path) -> None:
 def build_profile_for_tool(
     cwd: Path, *, repo_path: str = '', profile_path: str = '', revision: str | None = None,
     upstream: str | None = None, allow_unpublished: bool | None = None, exclude: list[str] | None = None,
-    access: str | None = None,
+    access: str | None = None, include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES,
 ) -> tuple[Path, Profile]:
     if (not isinstance(repo_path, str) or not isinstance(profile_path, str)
             or bool(repo_path.strip()) == bool(profile_path.strip())):
@@ -60,17 +70,23 @@ def build_profile_for_tool(
     selected_path = profile_path if profile_path.strip() else repo_path
     location = Path(os.path.abspath(cwd / Path(selected_path).expanduser()))
     if profile_path.strip():
-        if any(value is not None for value in (revision, upstream, allow_unpublished, exclude, access)):
-            raise ValueError('Revision, upstream, allow_unpublished, exclude and access are for repo_path only')
+        if (include_default_excludes is not DEFAULT_EXCLUDES
+                or any(value is not None for value in (revision, upstream, allow_unpublished, exclude, access))):
+            raise ValueError('Revision, upstream, allow_unpublished, exclude, access and include_default_excludes '
+                             'are for repo_path only')
         with open_directory(location.parent) as directory, directory.file(location.name) as stream:
             profile = parse_profile(stream.read(256 * 1024 + 1))
     else:
+        enabled = True if include_default_excludes is DEFAULT_EXCLUDES else include_default_excludes
+        if not isinstance(enabled, bool):
+            raise ValueError('include_default_excludes must be a boolean')
+        rules = resolve_repo_excludes(location, exclude=exclude, include_default_excludes=enabled)
         profile = parse_profile(canonical({'version': 1, 'sources': [{
             'name': 'code', 'kind': 'git', 'path': str(location),
             'access': 'writable' if access is None else access,
             'revision': 'HEAD' if revision is None else revision, 'upstream': upstream,
             'allow_unpublished': upstream is None if allow_unpublished is None else allow_unpublished,
-            'exclude': [] if exclude is None else exclude,
+            'exclude': rules,
         }]}))
     _check_paths(profile, default_queue_db_path(), default_runs_root())
     return location, profile
@@ -139,6 +155,7 @@ def _check_task(task_prompt: str) -> None:
 def prepare_sandbox_job(
     display_path: Path, profile: Profile, *, provider: str, model: str, task_prompt: str,
     limits: SandboxLimits, depends_on_job_id: str | None = None, allow_sensitive_names: bool = False,
+    model_settings: dict[str, Any] | None = None,
 ) -> tuple[Path, SandboxJobPlan, str]:
     model = _target(provider, model)
     _check_task(task_prompt)
@@ -161,20 +178,28 @@ def prepare_sandbox_job(
         job_id=job_id, profile_json=_profile_json(profile), preview_sha256=summary['preview_sha256'],
         preview_summary_json=canonical(summary).decode('ascii'), provider=provider, model=model, task_prompt=task_prompt,
         depends_on_job_id=depends_on_job_id, queue_db_path=str(db_path), runs_root=str(runs_root),
-        allow_sensitive_names=allow_sensitive_names, **asdict(limits),
+        allow_sensitive_names=allow_sensitive_names, model_settings={} if model_settings is None else model_settings,
+        **asdict(limits),
     )
+    active_settings = ', '.join(f'{key}={value}' for key, value in plan.model_settings.items()
+                                if value is not None and value is not False)
     broker = 'detected' if broker_installed() else 'not detected (job can queue but will not auto-start)'
     lines = [f'Pending Sandbox job: {job_id}', f'Provider/model: {provider} / {model}',
+             f'Model settings: {active_settings or "defaults"}',
              'The provider may receive the task and snippets from these sources.',
              f'Preview SHA-256: {plan.preview_sha256}', f'Queue DB: {db_path}', f'Runs root: {runs_root}',
              f'Local Sandbox broker: {broker}', f'Prerequisite: {depends_on_job_id or "none"}',
              'Limits: ' + ', '.join(f'{key}={value}' for key, value in asdict(limits).items())]
     if warnings:
         lines.append('WARNING: Credential-like filenames are included under the requested override. Verify every warning.')
-    for source in summary['sources']:
+    for source, spec in zip(summary['sources'], profile.sources, strict=True):
+        exclusions = ', '.join(ascii(rule) for rule in spec.exclude)
+        if len(exclusions) > 512:
+            exclusions = exclusions[:512] + '… (truncated)'
         lines.append(f"- {source['name']}: {source['kind']} ({source['access']}), "
                      f"{source['files']} files / {source['bytes']} bytes")
         lines.append(f"  Path: {source['path']}")
+        lines.append(f"  Exclusions ({len(spec.exclude)} rules, in order): {exclusions or 'none'}")
         if source['revision'] is not None:
             lines.append(f"  Commit: {source['revision']}")
         for name in source['sensitive_name_warnings']:
@@ -236,7 +261,7 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
             profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
             model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',
             limits=limits, preview_summary_json=plan.preview_summary_json, depends_on_job_id=plan.depends_on_job_id,
-            allow_sensitive_names=plan.allow_sensitive_names,
+            allow_sensitive_names=plan.allow_sensitive_names, model_settings=plan.model_settings,
         ), job_id=plan.job_id)
     except SandboxQueueError as exc:
         return 'rejected', f'Sandbox job was not queued: {exc}.'

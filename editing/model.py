@@ -2,12 +2,12 @@
 editing/model.py
 
 Data models for the pending-edit workflow.
-No logic — just types.
+Shared types and Sandbox worker-settings validation.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,36 @@ class GitCommitPlan:
     tree: str
 
 
+def validate_worker_model_settings(raw: object) -> dict[str, Any]:
+    """Return a snapshot of the strictly allowlisted, non-secret worker settings."""
+    # runtime.state imports EditStore, which in turn imports this module.
+    from runtime.state import (
+        ANTHROPIC_REASONING_EFFORTS,
+        GEMINI_THINKING_LEVELS,
+        OPENAI_REASONING_EFFORTS,
+    )
+
+    if not isinstance(raw, dict):
+        raise ValueError("Worker model settings must be an object")  # noqa: TRY004 - invalid serialized input
+    efforts = {
+        "openai_reasoning_effort": OPENAI_REASONING_EFFORTS,
+        "anthropic_reasoning_effort": ANTHROPIC_REASONING_EFFORTS,
+        "gemini_thinking_level": GEMINI_THINKING_LEVELS,
+    }
+    settings: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key == "openai_flex":
+            if type(value) is not bool:
+                raise ValueError("openai_flex must be a boolean")
+        elif isinstance(key, str) and key in efforts:
+            if value is not None and (type(value) is not str or value not in efforts[key]):
+                raise ValueError(f"Invalid {key}; expected one of {', '.join(efforts[key])} or null")
+        else:
+            raise ValueError("Unknown worker model setting")
+        settings[key] = value
+    return settings
+
+
 @dataclass(frozen=True)
 class SandboxJobPlan:
     job_id: str
@@ -53,6 +83,10 @@ class SandboxJobPlan:
     memory_mb: int = 4096
     cpus: int = 2
     allow_sensitive_names: bool = False
+    model_settings: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model_settings", validate_worker_model_settings(self.model_settings))
 
 
 @dataclass(frozen=True)

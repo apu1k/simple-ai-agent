@@ -98,10 +98,13 @@ class _Scan:
     upstream_tip: str | None = None
 
     def exclude(self, parts: tuple[str, ...]) -> bool:
-        if not any(matches(pattern, parts) for pattern in self.source.exclude):
-            return False
-        self.excluded += 1
-        return True
+        excluded = False
+        for rule in self.source.exclude:
+            negated = rule.startswith("!")
+            if matches(rule[1:] if negated else rule, parts):
+                excluded = not negated
+        self.excluded += int(excluded)
+        return excluded
 
     def include(self, parts: tuple[str, ...]) -> bool:
         selection = self.source.include

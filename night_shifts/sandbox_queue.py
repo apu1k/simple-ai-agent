@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from editing.model import validate_worker_model_settings
+
 JobStatus = Literal["queued", "provisioning", "running", "completed", "failed", "cancelled"]
 CleanupStatus = Literal["pending", "cleaned", "cleanup_failed", "unknown"]
 TerminalStatus = Literal["completed", "failed", "cancelled"]
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     preview_summary_json TEXT NOT NULL,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    model_settings_json TEXT NOT NULL DEFAULT '{}',
     task_prompt TEXT NOT NULL,
     limits_json TEXT NOT NULL,
     work_root TEXT NOT NULL,
@@ -122,6 +125,7 @@ class ApprovedSandboxJob:
     preview_summary_json: str = field(default="{}", repr=False)
     depends_on_job_id: str | None = None
     allow_sensitive_names: bool = False
+    model_settings: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -176,13 +180,16 @@ def _json_object(text: str, limit: int) -> str:
 
 
 def _job(row: sqlite3.Row) -> SandboxJob:
+    columns = row.keys()  # sqlite3.Row membership tests values, not column names.
+    settings = json.loads(row["model_settings_json"], object_pairs_hook=_unique) if "model_settings_json" in columns else {}
     return SandboxJob(
         job_id=row["job_id"], request=ApprovedSandboxJob(
             profile_json=row["profile_json"], preview_sha256=row["preview_sha256"], provider=row["provider"],
             model=row["model"], task_prompt=row["task_prompt"], work_root=Path(row["work_root"]),
             review_dir=Path(row["review_dir"]), limits=SandboxLimits(**json.loads(row["limits_json"])),
             preview_summary_json=row["preview_summary_json"], depends_on_job_id=row["depends_on_job_id"],
-            allow_sensitive_names=("allow_sensitive_names" in row.keys() and bool(row["allow_sensitive_names"])),
+            allow_sensitive_names=("allow_sensitive_names" in columns and bool(row["allow_sensitive_names"])),
+            model_settings=validate_worker_model_settings(settings),
         ), status=row["status"], cleanup_status=row["cleanup_status"], created_at=row["created_at"],
         updated_at=row["updated_at"], started_at=row["started_at"], finished_at=row["finished_at"],
         cancellation_requested=bool(row["cancellation_requested"]), runner_id=row["runner_id"],
@@ -205,9 +212,12 @@ class SandboxQueue:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
         with self._write() as db:
-            if not any(row['name'] == 'allow_sensitive_names' for row in db.execute('PRAGMA table_info(sandbox_jobs)')):
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(sandbox_jobs)')}
+            if 'allow_sensitive_names' not in columns:
                 db.execute('ALTER TABLE sandbox_jobs ADD COLUMN allow_sensitive_names '
                            'INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1))')
+            if 'model_settings_json' not in columns:
+                db.execute("ALTER TABLE sandbox_jobs ADD COLUMN model_settings_json TEXT NOT NULL DEFAULT '{}'")
 
     def _connect(self) -> sqlite3.Connection:
         location = self.path.as_uri() + '?mode=ro' if self.read_only else str(self.path)
@@ -252,6 +262,7 @@ class SandboxQueue:
                 raise ValueError("work and review paths must be absolute non-root directories")
         profile = _json_object(request.profile_json, 256 * 1024)
         summary = _json_object(request.preview_summary_json, 64 * 1024)
+        model_settings = _json(validate_worker_model_settings(request.model_settings))
         if type(request.allow_sensitive_names) is not bool:
             raise ValueError("allow_sensitive_names must be a boolean")
         job_id = f"sbx-{uuid.uuid4().hex}" if job_id is None else job_id
@@ -265,11 +276,11 @@ class SandboxQueue:
             db.execute(
                 """INSERT INTO sandbox_jobs (job_id, created_at, updated_at, status, cleanup_status,
                    depends_on_job_id, profile_json, preview_sha256, preview_summary_json, provider, model,
-                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names)
-                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names, model_settings_json)
+                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, now, now, dependency, profile, request.preview_sha256, summary, request.provider,
                  request.model, request.task_prompt, _json(asdict(request.limits)), str(request.work_root),
-                 str(request.review_dir), int(request.allow_sensitive_names)),
+                 str(request.review_dir), int(request.allow_sensitive_names), model_settings),
             )
             return self._required(db, job_id)
 

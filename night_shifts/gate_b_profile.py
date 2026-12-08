@@ -79,15 +79,21 @@ def matches(pattern: str, path: tuple[str, ...]) -> bool:
     return match(0, 0)
 
 
-def _patterns(raw: object) -> tuple[str, ...]:
+def _patterns(raw: object, *, allow_negation: bool = False) -> tuple[str, ...]:
     if not isinstance(raw, list) or len(raw) > 64:
         raise PreviewError("include/exclude must be lists of up to 64 patterns")
     for value in raw:
-        if not isinstance(value, str) or not 1 <= len(value) <= 256 or "\\" in value:
+        if not isinstance(value, str):
+            raise PreviewError("patterns must be strings")
+        negated = value.startswith("!")
+        if negated and not allow_negation:
+            raise PreviewError("include patterns cannot be negated")
+        pattern = value[1:] if negated else value
+        if not 1 <= len(pattern) <= 256 or "\\" in pattern:
             raise PreviewError("patterns must be nonempty strings with relative '/' separators")
-        parts = value.split("/")
+        parts = pattern.split("/")
         if (len(parts) > MAX_DEPTH or any(p in ("", ".", "..") or ("**" in p and p != "**") for p in parts)
-                or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in value)):
+                or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in pattern)):
             raise PreviewError(f"invalid workspace pattern: {value!r}")
     return tuple(raw)
 
@@ -121,7 +127,7 @@ def _source(raw: object) -> Source:
     if kind == "git" and ((upstream is not None) == allow):
         raise PreviewError("Git source requires a remote-tracking upstream or explicit allow_unpublished: true")
     return Source(name, kind, root, access, _patterns(raw.get("include", [])),
-                  _patterns(raw.get("exclude", [])), revision, upstream, allow)
+                  _patterns(raw.get("exclude", []), allow_negation=True), revision, upstream, allow)
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:

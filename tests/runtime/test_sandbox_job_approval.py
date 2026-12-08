@@ -6,6 +6,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -16,13 +17,21 @@ from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import parse_profile
 from night_shifts.gate_b_runner import write_review_bundle
 from night_shifts.gate_c_live import _fixture
+from night_shifts.sandbox_excludes import DEFAULT_SENSITIVE_EXCLUDES
 from night_shifts.sandbox_queue import SandboxQueue, SandboxQueueError
 from night_shifts.sandbox_runner import _verified_preview
 from runtime.chat_store import ChatStore
 from runtime.conversation_store import ConversationStorage
+from runtime.state import ModelSettings
 from runtime.wire import public_frame
 from tests.runtime_helpers import make_runtime
-from tools.system.sandbox import propose_sandbox_job, sandbox_cancel, sandbox_preview, sandbox_review, sandbox_status
+from tools.system.sandbox import (
+    propose_sandbox_job,
+    sandbox_cancel,
+    sandbox_preview,
+    sandbox_review,
+    sandbox_status,
+)
 
 pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
 _CONFIGURED_FIXTURE_KEY = 'sandbox-configured-credential-fixture'
@@ -77,6 +86,7 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
         before = (repo / 'calc.py').read_bytes()
         exact = build_preview(parse_profile(canonical({'version': 1, 'sources': [{
             'name': 'code', 'kind': 'git', 'path': str(repo), 'access': 'writable', 'allow_unpublished': True,
+            'exclude': DEFAULT_SENSITIVE_EXCLUDES,
         }]})))
         preview = json.loads(sandbox_preview(rt.state, repo_path=repo.name))
         assert preview['preview_sha256'] == exact['preview_sha256']
@@ -90,6 +100,7 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
         entry = _propose(rt, repo, max_tool_calls=321, compact_trigger_kb=0)
         assert 'fixture / fixture-model' in entry['diff'] and preview['preview_sha256'] in entry['diff']
         assert 'Fix add and run its tests.' in entry['diff'] and 'max_tool_calls=321' in entry['diff']
+        assert 'Model settings: defaults' in entry['diff']
         with pytest.raises(ValueError, match='review it again'):
             rt.decide_file_pending(entry['id'], accept=True, revision='stale')
         assert not db.parent.exists()
@@ -144,6 +155,9 @@ def test_multi_source_sensitive_override_is_explicit_and_digest_bound(tmp_path, 
         assert [source['name'] for source in preview['sources']] == ['code', 'docs']
         assert preview['sources'][1]['sensitive_name_warnings'] == ['.env']
         assert 'repo_path only' in sandbox_preview(rt.state, profile_path=profile.name, revision='HEAD')
+        assert 'repo_path only' in sandbox_preview(rt.state, profile_path=profile.name, include_default_excludes=True)
+        assert 'repo_path only' in propose_sandbox_job(rt.state, 'Review both sources.', profile_path=profile.name,
+                                                     include_default_excludes=False)
         assert 'exactly one' in sandbox_preview(rt.state, repo_path=repo.name, profile_path=profile.name)
         with monkeypatch.context() as patch:
             patch.setenv('AI_AGENT_SANDBOX_RUNS_ROOT', str(folder / 'unsafe'))
@@ -173,6 +187,97 @@ def test_multi_source_sensitive_override_is_explicit_and_digest_bound(tmp_path, 
         _verified_preview(frozen, job.request.preview_sha256, allow_sensitive_names=True)
 
 
+def test_repo_ignore_defaults_overrides_and_f9_review(tmp_path, workspace):
+    repo, db, _ = workspace
+    _commit(repo, 'providers.toml', 'placeholder configuration')
+    _commit(repo, 'generated.txt', 'generated')
+    ignore = repo / '.sandboxignore'
+    ignore.write_text('# Checkout policy\ngenerated.txt\n', encoding='utf-8')
+    rt, _ = make_runtime(tmp_path)
+    try:
+        preview = json.loads(sandbox_preview(rt.state, repo_path=repo.name))
+        assert preview['total_files'] == 3 and not preview['sources'][0]['sensitive_name_warnings']
+        for override in ({'include_default_excludes': False}, {'exclude': ['!providers.toml']}):
+            preview = json.loads(sandbox_preview(rt.state, repo_path=repo.name, **override))
+            assert preview['total_files'] == 4
+            assert preview['sources'][0]['sensitive_name_warnings'] == ['providers.toml']
+            assert 'Credential-like filenames' in propose_sandbox_job(rt.state, 'Fix add.', repo_path=repo.name,
+                                                                     **override)
+        ignore.write_text('generated.txt\n!providers.toml\n', encoding='utf-8')
+        assert 'Credential-like filenames' in propose_sandbox_job(rt.state, 'Fix add.', repo_path=repo.name)
+        assert not rt.pending() and not db.exists()
+        entry = _propose(rt, repo, allow_sensitive_names=True)
+        assert 'Exclusions' in entry['diff'] and "'generated.txt', '!providers.toml'" in entry['diff']
+        assert "WARNING: 'providers.toml'" in entry['diff'] and 'placeholder configuration' not in entry['diff']
+        ignore.unlink()  # The approved excludes come from the proposal snapshot.
+        _accept(rt, entry)
+    finally:
+        rt.close()
+    [job] = _listed(db)
+    frozen = parse_profile(job.request.profile_json.encode('ascii'))
+    assert frozen.sources[0].exclude == (*DEFAULT_SENSITIVE_EXCLUDES, 'generated.txt', '!providers.toml')
+
+
+@pytest.mark.parametrize('api, url, inherited, overrides, expected, invalid', [
+    ('responses', None, {'openai_flex': True, 'openai_reasoning_effort': 'high'},
+     {'openai_flex': False, 'reasoning_effort': 'low'}, {'openai_flex': False, 'openai_reasoning_effort': 'low'},
+     {'reasoning_effort': 'invalid'}),
+    ('anthropic_messages', None, {'anthropic_reasoning_effort': 'medium'},
+     {'reasoning_effort': 'max'}, {'anthropic_reasoning_effort': 'max'}, {'reasoning_effort': 'none'}),
+    ('gemini_vertex', None, {'gemini_thinking_level': 'low'},
+     {'thinking_level': 'high'}, {'gemini_thinking_level': 'high'}, {'reasoning_effort': 'high'}),
+    ('chat_completions', 'https://generativelanguage.googleapis.com/v1beta/openai/', {'gemini_thinking_level': 'low'},
+     {'thinking_level': 'minimal'}, {'gemini_thinking_level': 'minimal'}, {'openai_flex': False}),
+])
+def test_worker_settings_inherit_by_target_and_allow_overrides(tmp_path, workspace, monkeypatch,
+                                                               api, url, inherited, overrides, expected, invalid):
+    repo, db, _ = workspace
+    monkeypatch.setitem(PROVIDERS, 'target', ProviderConfig('target', 'Target', None, url, api, 'model', False))
+    rt, _ = make_runtime(tmp_path)
+    try:
+        rt.state.model_settings = ModelSettings(include_diff=True, openai_flex=True, openai_reasoning_effort='high',
+                                                anthropic_reasoning_effort='medium', gemini_thinking_level='low')
+        assert propose_sandbox_job(rt.state, 'Fix add.', repo_path=repo.name, provider='target', **invalid).startswith(
+            'Error: ',
+        )
+        assert not rt.pending()
+        first = _propose(rt, repo, provider='target')
+        plan = rt.state.edit_store.all()[first['id']].sandbox_job
+        assert plan.model_settings == inherited
+        assert 'Model settings: ' + ', '.join(f'{key}={val}' for key, val in inherited.items()) in first['diff']
+        rt.decide_file_pending(first['id'], accept=False, revision=first['revision'])
+        second = _propose(rt, repo, provider='target', **overrides)
+        assert 'Model settings: ' + ', '.join(f'{key}={val}' for key, val in expected.items() if val) in second['diff']
+        assert 'openai_flex=False' not in second['diff']
+        rt.state.model_settings = ModelSettings()
+        _accept(rt, second)
+    finally:
+        rt.close()
+    [job] = _listed(db)
+    assert job.request.model_settings == expected
+
+
+def test_legacy_pending_plan_without_model_settings(tmp_path, workspace):
+    repo, _, _ = workspace
+    state_db = tmp_path / 'state.sqlite3'
+    rt, _ = make_runtime(tmp_path, persistence_path=state_db)
+    try:
+        _propose(rt, repo)
+    finally:
+        rt.close()
+    with closing(sqlite3.connect(state_db)) as conn, conn:
+        (payload,) = conn.execute('SELECT payload FROM proposals').fetchone()
+        saved = json.loads(payload)
+        del saved['sandbox_job']['model_settings']
+        conn.execute('UPDATE proposals SET payload = ?', (json.dumps(saved),))
+    rt, _ = make_runtime(tmp_path, persistence_path=state_db)
+    try:
+        entry = _pending(rt)
+        assert rt.state.edit_store.all()[entry['id']].sandbox_job.model_settings == {}
+    finally:
+        rt.close()
+
+
 @pytest.mark.parametrize('mode', ['legacy', 'scoped'])
 def test_pending_and_claimed_proposals_round_trip(tmp_path, workspace, mode):
     repo, db, _ = workspace
@@ -187,7 +292,8 @@ def test_pending_and_claimed_proposals_round_trip(tmp_path, workspace, mode):
 
     rt, storage = open_runtime()
     try:
-        entry = _propose(rt, repo)
+        entry = _propose(rt, repo, openai_flex=True, reasoning_effort='high')
+        assert 'Model settings: openai_flex=True, openai_reasoning_effort=high' in entry['diff']
         original = rt.state.edit_store.all()[entry['id']].sandbox_job
     finally:
         rt.close()
@@ -260,8 +366,6 @@ def test_queue_migration_defaults_false(tmp_path, workspace):
         _accept(rt, _propose(rt, repo))
     finally:
         rt.close()
-    from contextlib import closing
-
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute('ALTER TABLE sandbox_jobs DROP COLUMN allow_sensitive_names')
     assert not _listed(db)[0].request.allow_sensitive_names  # Read-only status works before migration.
