@@ -10,7 +10,7 @@ import hmac
 import json
 import os
 from threading import RLock
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -66,12 +66,17 @@ class DecisionArgs(Arguments):
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class DismissSandboxArgs(Arguments):
+    job_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(default=None, max_length=64)
+
+
 ARGUMENTS: dict[str, type[Arguments]] = {
     "submit": MessageArgs, "new_chat": NewChatArgs, "reset_context": Arguments,
     "reload_context": Arguments, "compact_context": Arguments,
     "load_chat": SessionArgs, "change_directory": DirectoryArgs,
     "switch_model": ModelArgs, "set_model_setting": SettingArgs,
     "decide_pending": DecisionArgs, "set_desktop_elevation": DesktopElevationArgs,
+    "dismiss_sandbox_workers": DismissSandboxArgs,
 }
 
 
@@ -81,7 +86,7 @@ class CommandRequest(Arguments):
     session_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     operation: Literal["submit", "new_chat", "reset_context", "reload_context", "compact_context",
                        "load_chat", "change_directory", "switch_model", "set_model_setting",
-                       "decide_pending", "set_desktop_elevation"]
+                       "decide_pending", "set_desktop_elevation", "dismiss_sandbox_workers"]
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 

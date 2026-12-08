@@ -497,7 +497,7 @@ class AgentTextualApp(App):
                 "\\reload_runtime: restart the local managed Windows backend and Textual Serve; "
                 "refresh your browser after they come back up.\n"
                 "\\reload_runtime --check: verify the stack without draining or restarting it.\n"
-                "\\sandbox_dismiss [job_id]: on the sandbox host, hide one finished worker or all "
+                "\\sandbox_dismiss [job_id]: hide one finished worker or all "
                 "visible finished workers with no pending apply or cleanup hold.",
             )
             return
@@ -506,8 +506,6 @@ class AgentTextualApp(App):
         if parts[:1] == ["\\sandbox_dismiss"]:
             if len(parts) > 2:
                 self._append_chat("System", "Usage: \\sandbox_dismiss [job_id]")
-            elif getattr(self.runtime, "sandbox_workers", None) is not None:
-                self._append_chat("System", "Run \\sandbox_dismiss in the local UI on the sandbox host.")
             else:
                 self._dismiss_sandbox_workers(text.strip().split()[1:] or None)
             return
@@ -1827,10 +1825,9 @@ class AgentTextualApp(App):
             self._selected_pending_id = worker["pending_id"]
             self._enter_pending_select_mode()
         else:
-            host = " on the sandbox host" if getattr(self.runtime, "sandbox_workers", None) is not None else ""
             hint = (
                 "Cleanup must be reconciled before dismissal." if worker["state"] == "cleanup_hold" else
-                f"Use \\sandbox_dismiss {worker['job_id']}{host} to hide finished workers."
+                f"Use \\sandbox_dismiss {worker['job_id']} to hide finished workers."
             )
             self._append_chat(
                 "System",
@@ -1840,6 +1837,12 @@ class AgentTextualApp(App):
 
     @work(group="sandbox-dismiss")
     async def _dismiss_sandbox_workers(self, job_ids: list[str] | None) -> None:
+        if getattr(self.runtime, "sandbox_workers", None) is not None:
+            try:
+                self.runtime.dismiss_sandbox_workers(job_ids)
+            except Exception as error:
+                self._append_chat("Error", str(error))
+            return
         dismissed = await asyncio.to_thread(dismiss_sandbox_jobs, job_ids, edit_store=self.state.edit_store)
         self._append_chat("System", f"Dismissed sandbox workers: {', '.join(dismissed)}." if dismissed else
                           "No eligible finished sandbox workers were dismissed.")

@@ -38,6 +38,7 @@ from runtime.events import EventHistoryExpired, RunInfo, RuntimeEvent, RuntimeSn
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore, validate_checkpoint
 from runtime.prompt import build_system_prompt
+from runtime.sandbox_rail import dismiss_sandbox_jobs
 from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
     AgentState,
@@ -132,6 +133,12 @@ class AgentRuntime:
         if not self.desktop_approval_enabled or (enabled and not desktop_ready()):
             raise PermissionError('An unlocked local Windows approval desktop is required')
         self.set_model_setting('elevated_commands', enabled, client_id=self._desktop_client_id)
+
+    def dismiss_sandbox_workers(self, job_ids: list[str] | None = None) -> list[str]:
+        with self._condition:
+            self._require_open()
+            edit_store = self.state.edit_store
+        return dismiss_sandbox_jobs(job_ids, edit_store=edit_store)
 
     def initialize(self) -> None:
         with self._condition:

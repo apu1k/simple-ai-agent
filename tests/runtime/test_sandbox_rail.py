@@ -212,5 +212,12 @@ def test_websocket_pushes_queue_only_updates_and_dismissal(tmp_path, monkeypatch
         assert queued["snapshot"]["sequence"] == initial["snapshot"]["sequence"]
         queue.request_cancel(job_id)
         assert stream.receive_json()["sandbox_workers"][0]["state"] == "cancelled"
-        assert dismiss_sandbox_jobs([job_id], db_path=queue.path) == [job_id]
+        response = client.post("/v1/commands", json={
+            "request_id": "1" * 32,
+            "server_id": app.state.server_id,
+            "operation": "dismiss_sandbox_workers",
+            "arguments": {"job_ids": [job_id]},
+        })
+        assert response.status_code == 200
+        assert response.json()["result"] == [job_id]
         assert stream.receive_json()["sandbox_workers"] == []

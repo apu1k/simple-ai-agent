@@ -155,6 +155,9 @@ class RemoteRuntimeClient:
         with self._lock:
             return [dict(worker) for worker in self._sandbox_workers]
 
+    def dismiss_sandbox_workers(self, job_ids: list[str] | None = None) -> None:
+        self._command("dismiss_sandbox_workers", job_ids=job_ids)
+
     def submit(self, text: str) -> None:
         self._command("submit", text=text)
 
@@ -483,6 +486,14 @@ class RemoteRuntimeClient:
                 if response.status_code == 200:
                     if (data.get("server_id") == body["server_id"] and "result" in data
                             and ("session_id" not in body or data.get("session_id") == body["session_id"])):
+                        if body["operation"] == "dismiss_sandbox_workers" and isinstance(data["result"], list):
+                            dismissed = [str(item) for item in data["result"]]
+                            self._notice(
+                                f"Dismissed sandbox workers: {', '.join(dismissed)}." if dismissed else
+                                "No eligible finished sandbox workers were dismissed.",
+                                role="System",
+                                session_id=body.get("session_id"),
+                            )
                         with self._lock:
                             if (self.supports_multi_chat and body["operation"] == "new_chat"
                                     and self._navigation_request == body["request_id"] and self._connected
