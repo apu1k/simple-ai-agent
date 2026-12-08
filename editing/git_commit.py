@@ -3,27 +3,63 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
+from collections.abc import Iterator
+from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 from urllib.parse import urlsplit
 
 from editing.model import EditStatus, GitCommitPlan
 
-MAX_FILES = 100
+MAX_FILES = 2000
 MAX_REVIEW_BYTES = 100_000
 _NETWORK_TIMEOUT = 60
+_DIFF_OPTIONS = ('--no-ext-diff', '--no-textconv', '--no-color', '--no-renames')
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 class GitError(ValueError):
     pass
 
 
+def _git_prefix(command: list[str], repo: Path, env: dict[str, str], timeout: int,
+                limit: int) -> tuple[int, bytes]:
+    # A pipe keeps even a single huge patch bounded; one extra byte detects
+    # overflow. Git diff runs without external diff drivers or a pager.
+    with subprocess.Popen(command, cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, creationflags=_NO_WINDOW) as process:
+        expired = Event()
+
+        def expire() -> None:
+            expired.set()
+            process.kill()
+
+        timer = Timer(timeout, expire)
+        timer.start()
+        try:
+            assert process.stdout is not None
+            prefix = process.stdout.read(limit + 1)
+            stopped = len(prefix) > limit and process.poll() is None
+            if stopped:
+                process.kill()
+            code = process.wait()
+        finally:
+            timer.cancel()
+            timer.join()
+            if process.poll() is None:
+                process.kill()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(command, timeout)
+        return (0 if stopped else code), prefix
+
+
 def _git(repo: Path, *args: str, env: dict[str, str] | None = None,
-         data: bytes | None = None, timeout: int = 20, config: tuple[str, ...] = ()) -> bytes:
+         data: bytes | None = None, timeout: int = 20, config: tuple[str, ...] = (),
+         max_output: int | None = None) -> bytes:
     # Do not let inherited GIT_DIR, GIT_INDEX_FILE, etc. redirect this operation.
     proc_env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     proc_env.update(GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never', GIT_OPTIONAL_LOCKS='0',
@@ -33,16 +69,20 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None,
     command = ['git', '--no-pager', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
                '-c', 'core.splitIndex=false', *config, *args]
     try:
-        result = subprocess.run(command, cwd=repo, env=proc_env, input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, timeout=timeout, check=False)
+        if max_output is None:
+            result = subprocess.run(command, cwd=repo, env=proc_env, input=data, capture_output=True,
+                                    timeout=timeout, check=False, creationflags=_NO_WINDOW)
+            code, stdout = result.returncode, result.stdout
+        else:
+            code, stdout = _git_prefix(command, repo, proc_env, timeout, max_output)
     except subprocess.TimeoutExpired as exc:
         raise GitError(f'Git {args[0]} timed out') from exc
     except OSError as exc:
         raise GitError(f'Could not start Git ({args[0]})') from exc
-    if result.returncode != 0:
+    if code != 0:
         # Do not echo remote output or URL credentials into pending/chat records.
-        raise GitError(f'Git {args[0]} failed (exit {result.returncode})')
-    return result.stdout
+        raise GitError(f'Git {args[0]} failed (exit {code})')
+    return stdout
 
 
 def _path(repo: Path, name: str) -> Path:
@@ -123,17 +163,45 @@ def _repo_ready(repo: Path) -> None:
         raise GitError('Resolve index conflicts before proposing a commit')
 
 
+def _chunk_paths(files: list[str], max_chars: int = 12_000, max_items: int = 100) -> Iterator[list[str]]:
+    chunk: list[str] = []
+    chars = 0
+    for name in files:
+        # CreateProcess counts UTF-16 units, including quoting, escaping and
+        # spaces between arguments. Leave ample room for fixed Git arguments.
+        size = len(subprocess.list2cmdline([name]).encode('utf-16-le', errors='surrogatepass')) // 2 + 1
+        if size > max_chars:
+            raise GitError('A selected file path is too long to pass to Git')
+        if len(chunk) >= max_items or chars + size > max_chars:
+            yield chunk
+            chunk, chars = [], 0
+        chunk.append(name)
+        chars += size
+    if chunk:
+        yield chunk
+
+
 def _snapshot(repo: Path, base: str, files: list[str], env: dict[str, str]) -> str:
     _git(repo, 'read-tree', base, env=env)
-    # Custom clean filters can run external code during a preview. Decline
-    # these files rather than silently bypassing conversion (e.g. Git LFS).
-    attrs = _git(repo, 'check-attr', '-z', 'filter', '--', *files, env=env).split(b'\0')
-    if any(value not in (b'unspecified', b'unset', b'set') for value in attrs[2::3]):
-        raise GitError('Files with custom Git clean filters (including Git LFS) are not supported')
-    _git(repo, 'add', '-A', '--', *files, env=env,
-         config=tuple(token for name in ('unspecified', 'unset', 'set') for token in (
-             '-c', f'filter.{name}.clean=', '-c', f'filter.{name}.process=', '-c', f'filter.{name}.required=false',
-         )))
+    config = tuple(token for name in ('unspecified', 'unset', 'set') for token in (
+        '-c', f'filter.{name}.clean=', '-c', f'filter.{name}.process=', '-c', f'filter.{name}.required=false',
+    ))
+
+    def check_filters(chunk: list[str]) -> None:
+        attrs = _git(repo, 'check-attr', '-z', 'filter', '--', *chunk, env=env).split(b'\0')
+        if any(value not in (b'unspecified', b'unset', b'set') for value in attrs[2::3]):
+            raise GitError('Files with custom Git clean filters (including Git LFS) are not supported')
+
+    chunks = list(_chunk_paths(files))
+    for chunk in chunks:
+        check_filters(chunk)
+    attributes_changed = False
+    for chunk in chunks:
+        if attributes_changed:
+            # Earlier chunks may have changed the index fallback for attributes.
+            check_filters(chunk)
+        _git(repo, 'add', '-A', '--', *chunk, env=env, config=config)
+        attributes_changed |= any(name.rsplit('/', 1)[-1].lower() == '.gitattributes' for name in chunk)
     tree = _git(repo, 'write-tree', env=env).decode().strip()
     names = _git(repo, 'diff', '--name-only', '--no-renames', '-z', base, tree, '--', env=env)
     if {os.fsdecode(name) for name in names.split(b'\0') if name} != set(files):
@@ -143,6 +211,66 @@ def _snapshot(repo: Path, base: str, files: list[str], env: dict[str, str]) -> s
 
 def _visible(text: str) -> str:
     return ''.join(c if c == '\n' or c.isprintable() else f'<U+{ord(c):04X}>' for c in text)
+
+
+def _render_patch(patch: bytes) -> tuple[str, bool]:
+    clipped = len(patch) > MAX_REVIEW_BYTES
+    if clipped:
+        # Discard the incomplete line before decoding (it may end mid-character).
+        head, newline, _ = patch[:MAX_REVIEW_BYTES].rpartition(b'\n')
+        patch = head + newline
+    visible = _visible(patch.decode('utf-8', errors='backslashreplace')).encode('utf-8')
+    if len(visible) > MAX_REVIEW_BYTES:
+        head, newline, _ = visible[:MAX_REVIEW_BYTES].rpartition(b'\n')
+        return (head + newline).decode('utf-8'), True
+    return visible.decode('utf-8'), clipped
+
+
+def _review_diff(repo: Path, base: str, tree: str, files: list[str], env: dict[str, str]) -> tuple[str, str]:
+    def diff(*args: str, max_output: int | None = None) -> bytes:
+        return _git(repo, 'diff', *_DIFF_OPTIONS, *args, base, tree, '--', env=env, max_output=max_output)
+
+    fields = diff('--name-status', '-z').rstrip(b'\0').split(b'\0')
+    statuses = {os.fsdecode(name): code.decode('ascii') for code, name in zip(fields[::2], fields[1::2])}
+    if statuses.keys() != set(files):
+        raise GitError('Git did not report change status for exactly the selected files')
+    deleted = {name for name, code in statuses.items() if code == 'D'}
+    added = sum(code == 'A' for code in statuses.values())
+    total = len(files)
+    file_label = 'file' if total == 1 else 'files'
+    counts = f'{total} {file_label}: {total - added - len(deleted)} modified, {added} added, {len(deleted)} deleted'
+    stat_text = diff('--stat=100,80').decode('utf-8', errors='backslashreplace')
+    summary = (f'Files ({counts}):\n' + ''.join(f'  {statuses[name]} {name}\n' for name in files)
+               + '\nDiffstat:\n' + stat_text)
+
+    patch_args = ('--full-index', '--patch')
+    mixed_deletions = 0 < len(deleted) < total
+    too_large = False
+    if mixed_deletions:
+        # Each removed text line takes at least two patch bytes. If those
+        # alone exceed the budget, skip generating the full patch altogether.
+        removed_lines = 0
+        for record in diff('--numstat', '-z').split(b'\0'):
+            if record:
+                _, removed, name = record.split(b'\t', 2)
+                if removed.isdigit() and os.fsdecode(name) in deleted:
+                    removed_lines += int(removed)
+        too_large = removed_lines * 2 > MAX_REVIEW_BYTES
+
+    excerpt, clipped = ('', True) if too_large else _render_patch(diff(*patch_args, max_output=MAX_REVIEW_BYTES))
+    omitted = 0
+    if clipped and mixed_deletions:
+        omitted = len(deleted)
+        # Lowercase d excludes deletions without passing another path list to Git.
+        excerpt, _ = _render_patch(diff(*patch_args, '--diff-filter=d', max_output=MAX_REVIEW_BYTES))
+
+    if clipped:
+        deleted_label = 'file' if omitted == 1 else 'files'
+        omission = (f' Full removal diffs for {omitted} deleted {deleted_label} omitted; see Files and Diffstat.'
+                    if omitted else '')
+        excerpt += (f'\n*** Diff preview truncated for display ({counts}).{omission}\n'
+                    f'Approval remains cryptographically bound to the exact reviewed Git tree OID: {tree}. ***\n')
+    return summary, excerpt
 
 
 def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path, GitCommitPlan, str]:
@@ -164,17 +292,12 @@ def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path
         (objects / 'info' / 'alternates').write_bytes(os.fsencode(_path(repo, 'objects').as_posix()) + b'\n')
         env = {'GIT_INDEX_FILE': str(temp / 'index'), 'GIT_OBJECT_DIRECTORY': str(objects)}
         tree = _snapshot(repo, base, selected, env)
-        patch = _git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
-                     '--full-index', '--patch', base, tree, '--', env=env)
-    if len(patch) > MAX_REVIEW_BYTES:
-        raise GitError('Diff exceeds the pending review limit; select fewer files')
+        summary, excerpt = _review_diff(repo, base, tree, selected, env)
     plan = GitCommitPlan(selected, message, branch, remote, ref, hashlib.sha256(url.encode()).hexdigest(), base, tree)
     preview = (f'COMMIT AND PUSH — approval runs Git with the backend account’s credentials.\n'
                f'Local branch: {branch}\nPush to: {remote} → {ref}\nRemote: {_display_url(url)}\n'
-               f'Base: {base}\nReviewed tree: {tree}\n\nFiles:\n'
-               + ''.join(f'  {name}\n' for name in selected)
-               + '\nCommit message:\n' + message + '\nReviewed diff:\n'
-               + patch.decode('utf-8', errors='backslashreplace'))
+               f'Base: {base}\nReviewed tree: {tree}\n\n{summary}'
+               f'\nCommit message:\n{message}\nReviewed diff:\n{excerpt}')
     return repo, plan, _visible(preview)
 
 
@@ -188,8 +311,11 @@ def _target(repo: Path, plan: GitCommitPlan, local_tip: str) -> str:
 
 
 def _changed_in_index(repo: Path, tree: str, files: list[str]) -> set[bytes]:
-    diff = _git(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', tree, '--', *files)
-    return set(diff.split(b'\0')) - {b''}
+    changed: set[bytes] = set()
+    for chunk in _chunk_paths(files):
+        diff = _git(repo, 'diff', '--cached', '--name-only', '--no-renames', '-z', tree, '--', *chunk)
+        changed.update(name for name in diff.split(b'\0') if name)
+    return changed
 
 
 def _verify_commit(repo: Path, plan: GitCommitPlan, commit: str) -> None:
@@ -238,7 +364,8 @@ def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
                     shutil.copyfile(index, preserved)
                 else:
                     _git(repo, 'read-tree', plan.base, env=sync_env)
-                _git(repo, 'reset', '-q', tree, '--', *plan.files, env=sync_env)
+                for chunk in _chunk_paths(plan.files):
+                    _git(repo, 'reset', '-q', tree, '--', *chunk, env=sync_env)
                 _target(repo, plan, plan.base)
                 commit_started = True
                 _git(repo, 'commit', '--file=-', '--cleanup=verbatim', env=env, data=plan.message.encode())

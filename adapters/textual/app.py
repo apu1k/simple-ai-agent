@@ -20,16 +20,20 @@ from textual.widgets import Footer, Input, Static, Tree
 
 from adapters.textual.approval_review import render_privileged_review
 from core.tool_artifacts import is_internal_tool_artifact
-from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.chat_store import DEFAULT_CHAT_TURN_LIMIT
 from runtime.events import EventHistoryExpired
+from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
+from runtime.reload import RuntimeReloadError, run_reload_check, trigger_runtime_reload
+from runtime.state import (
+    ANTHROPIC_REASONING_EFFORTS,
+    GEMINI_THINKING_LEVELS,
+    OPENAI_REASONING_EFFORTS,
+    ModelSettingValue,
+)
 
 if TYPE_CHECKING:
     from runtime.remote import RemoteRuntimeClient
     from runtime.service import AgentRuntime
-from runtime.state import (
-    ANTHROPIC_REASONING_EFFORTS, GEMINI_THINKING_LEVELS, ModelSettingValue, OPENAI_REASONING_EFFORTS,
-)
 
 
 class ClipboardInput(Input):
@@ -98,6 +102,7 @@ class AgentTextualApp(App):
         "\\new_chat",
         "\\history",
         "\\reload_context",
+        "\\reload_runtime",
         "\\compact",
         "\\reset",
         "\\pwd",
@@ -123,6 +128,7 @@ class AgentTextualApp(App):
         self._runtime_cursor = 0
         self._theme_dark = True
         self._processing = False
+        self._reloading_runtime = False
         self._mode: Literal[
             "chat",
             "model_select",
@@ -328,7 +334,9 @@ class AgentTextualApp(App):
         allowed_while_running = {"\\pending", "\\settings"}
         if getattr(self.runtime, "supports_multi_chat", False):
             allowed_while_running.update({"\\chats", "\\new_chat", "\\history", "\\help", "\\state", "\\pwd", "\\theme", "\\quit"})
-        if self._processing and text.lower() not in allowed_while_running:
+        # Let reload report why it was refused rather than ignoring Enter.
+        is_reload = text.split(maxsplit=1)[0].lower() == "\\reload_runtime"
+        if self._processing and not is_reload and text.lower() not in allowed_while_running:
             return
 
         input_widget.value = ""
@@ -451,13 +459,35 @@ class AgentTextualApp(App):
             self._append_chat(
                 "System",
                 "Supported Textual commands: \\help, \\models, \\settings, \\pending, \\chats, \\new_chat, "
-                "\\history, \\reload_context, \\compact, \\reset, \\pwd, \\cd, \\state, \\theme, \\quit\n"
+                "\\history, \\reload_context, \\reload_runtime, \\compact, \\reset, \\pwd, \\cd, \\state, \\theme, \\quit\n"
                 "\\reload_context: reload the last 32 saved turns without intermediate tool exchanges; "
                 "start a fresh provider conversation on the next message.\n"
                 "\\compact: elide large tool output older than the last 3 turns now; "
                 "the chat and provider conversation are kept.\n"
-                "\\reset: clear model context entirely (does not reload saved turns).",
+                "\\reset: clear model context entirely (does not reload saved turns).\n"
+                "\\reload_runtime: restart the local managed Windows backend and Textual Serve; "
+                "refresh your browser after they come back up.\n"
+                "\\reload_runtime --check: verify the stack without draining or restarting it.",
             )
+            return
+
+        parts = command.split()
+        if parts[:1] == ["\\reload_runtime"]:
+            if parts[1:] not in ([], ["--check"]):
+                self._append_chat("System", "Usage: \\reload_runtime [--check]")
+            elif self._processing:
+                self._append_chat("System", "Cannot reload the runtime while the agent is working. Finish the run first.")
+            elif self._reloading_runtime:
+                self._append_chat("System", "A runtime reload or reload check is already in progress.")
+            else:
+                check_only = len(parts) == 2
+                self._reloading_runtime = True
+                self._append_chat(
+                    "System",
+                    "Checking the managed Windows stack…" if check_only else
+                    "Checking the managed Windows stack before reloading. If disconnected, refresh your browser in a few seconds.",
+                )
+                self._reload_runtime_worker(check_only)
             return
 
         if command == "\\models":
@@ -545,6 +575,22 @@ class AgentTextualApp(App):
             "System",
             "Unknown command. Type \\help to see available commands.",
         )
+
+    @work(thread=True, group="runtime-reload")
+    def _reload_runtime_worker(self, check_only: bool) -> None:
+        try:
+            if check_only:
+                message = run_reload_check(self.runtime) or "Runtime reload check passed."
+            else:
+                message = trigger_runtime_reload(self.runtime)
+        except RuntimeReloadError as error:
+            self._from_any_thread(self._finish_runtime_reload, "Error", str(error))
+        else:
+            self._from_any_thread(self._finish_runtime_reload, "System", message)
+
+    def _finish_runtime_reload(self, who: str, message: str) -> None:
+        self._reloading_runtime = False
+        self._append_chat(who, message)
 
     def _enter_model_select_mode(self) -> None:
         if self._processing:
@@ -1272,14 +1318,14 @@ class AgentTextualApp(App):
             self._render_model_tree()
 
     def _from_any_thread(self, callback: Callable[..., None], *args: Any) -> None:
-        """Marshal UI-only model discovery results; ignore a disconnected UI."""
+        """Marshal worker results to the UI; ignore a disconnected UI."""
         if self._runtime_client_id is None:
             return
         try:
             self.call_from_thread(callback, *args)
         except RuntimeError:
-            # Model discovery may finish after the UI has unmounted. Never
-            # fall back to touching widgets from the discovery worker thread.
+            # Work may finish after the UI has unmounted. Never fall back to
+            # touching widgets from the worker thread.
             return
 
     @work(thread=True, exclusive=True, group="model-listing")

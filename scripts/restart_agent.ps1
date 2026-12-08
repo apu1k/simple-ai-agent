@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$CheckOnly)
+param([switch]$CheckOnly, [switch]$NonInteractive)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'agent_startup.ps1')
@@ -39,7 +39,13 @@ try {
         Write-Host 'Check only: no processes were stopped or started, and the backend was not drained.' -ForegroundColor Green
         return
     }
-    if (-not (Confirm-AgentRestart -Status $status)) {
+    if ($NonInteractive) {
+        if ($status -and $status.Legacy -and -not $status.Closed) {
+            throw 'This legacy backend lacks atomic maintenance drain. Close all clients and run restart_agent.bat to confirm interactively.'
+        }
+        Write-Host 'Non-interactive restart requested; proceeding with verified maintenance checks.'
+    }
+    elseif (-not (Confirm-AgentRestart -Status $status)) {
         Write-Host 'Cancelled. Nothing was stopped or drained.'
         return
     }
@@ -90,7 +96,9 @@ try {
     else { Write-Host 'Reopen/refresh your usual browser URL, then use \chats to load saved chat history.' }
 }
 catch {
-    Write-Host "Restart stopped: $($_.Exception.Message)" -ForegroundColor Red
+    $message = $_.Exception.Message
+    if ($env:AI_AGENT_TOKEN) { $message = $message.Replace($env:AI_AGENT_TOKEN, '[redacted]') }
+    Write-Host "Restart stopped: $message" -ForegroundColor Red
     Write-Host 'If it stopped midway, the backend may be drained or offline. Inspect logs before retrying; no automatic retry is performed.' -ForegroundColor Yellow
     exit 1
 }

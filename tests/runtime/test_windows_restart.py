@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shutil
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -160,7 +160,11 @@ if ($target.Process.Id -ne 321) { throw 'Wrong target' }
         assert "will not be stopped" in result.stderr or "refusing restart" in result.stderr
 
 
-@pytest.mark.parametrize("mode", ["success", "busy", "cancel", "drain-failed", "check-only"])
+@pytest.mark.parametrize("mode", [
+    "success", "busy", "cancel", "drain-failed", "check-only",
+    "noninteractive", "noninteractive-busy", "noninteractive-legacy",
+    "noninteractive-legacy-closed", "noninteractive-check-only",
+])
 def test_controller_never_touches_live_stack_and_stops_only_after_confirmation_and_drain(tmp_path, mode):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
@@ -189,12 +193,21 @@ function Get-AgentRestartStatus {
     $script:reads++
     $epoch = 'a'*32
     if ($script:reads -gt 1) { $epoch = 'b'*32 }
-    return [pscustomobject]@{ Legacy = $false; ServerId = $epoch; ProcessId = 501; Sequence = 7; Processing = ($env:AI_TEST_MODE -eq 'busy'); PendingCount = 2; Closed = $false }
+    return [pscustomobject]@{
+        Legacy = ($env:AI_TEST_MODE -like 'noninteractive-legacy*' -and $script:reads -eq 1)
+        Durable = $true; ServerId = $epoch; ProcessId = 501; Sequence = 7; PendingCount = 2
+        Processing = ($env:AI_TEST_MODE -like '*busy')
+        Closed = ($env:AI_TEST_MODE -eq 'noninteractive-legacy-closed')
+    }
 }
 function Confirm-AgentRestart { param($Status) Trace 'confirm'; return ($env:AI_TEST_MODE -ne 'cancel') }
 function Get-AgentRestartTree { param($Target) return @($Target.Process) }
 function Assert-AgentRestartTargetCurrent { param($Target,$Port) Trace "verify:$Port" }
-function Enter-AgentRestartDrain { param($Status,$Target) Trace 'drain'; if ($env:AI_TEST_MODE -eq 'drain-failed') { throw 'Simulated drain refusal' } }
+function Enter-AgentRestartDrain {
+    param($Status,$Target)
+    Trace 'drain'
+    if ($env:AI_TEST_MODE -eq 'drain-failed') { throw "Simulated drain refusal: $env:AI_AGENT_TOKEN" }
+}
 function Stop-AgentRestartProcesses { param($Processes) foreach ($process in $Processes) { Trace "stop:$($process.Id)" } }
 function Wait-AgentRestartBackendReleased { param($Project) Trace 'released' }
 function Start-AgentRestartLauncher { param($Project,$Name,$Script) Trace "start:$Name" }
@@ -203,22 +216,70 @@ function Get-AgentRestartPortOwner { param($Port) return $null }
 function Wait-AgentRestartTextualReady { Trace 'ready:textual' }
 """, encoding="utf-8")
     trace = tmp_path / "trace.txt"
-    script = "& $env:AI_TEST_ENTRY" + (" -CheckOnly" if mode == "check-only" else "")
-    result = powershell(script, env={"AI_TEST_ENTRY": str(entry), "AI_TEST_TRACE": str(trace), "AI_TEST_MODE": mode})
+    script = "& $env:AI_TEST_ENTRY"
+    if mode.startswith("noninteractive"):
+        script += " -NonInteractive"
+    if mode.endswith("check-only"):
+        script += " -CheckOnly"
+    result = powershell(script, env={
+        "AI_TEST_ENTRY": str(entry), "AI_TEST_TRACE": str(trace), "AI_TEST_MODE": mode, "AI_AGENT_TOKEN": TOKEN,
+    })
+    assert TOKEN not in result.stdout + result.stderr
     events = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
     stops = [event for event in events if event.startswith("stop:")]
     starts = [event for event in events if event.startswith("start:")]
-    if mode == "success":
+    if mode in {"success", "noninteractive", "noninteractive-legacy-closed"}:
         assert result.returncode == 0, result.stderr + result.stdout
         assert stops == ["stop:502", "stop:501"]
         assert starts == ["start:backend", "start:textual"]
-        assert events.index("confirm") < events.index("drain") < events.index("stop:502")
+        assert events.index("drain") < events.index("stop:502")
+        if mode == "success":
+            assert events.index("confirm") < events.index("drain")
+        else:
+            assert "confirm" not in events
+            assert "Non-interactive restart requested" in result.stdout
         assert events.index("ready:backend") < events.index("start:textual")
         assert "Caddy and Authelia were left untouched" in result.stdout
     else:
         assert not stops and not starts
-        if mode in {"busy", "check-only"}:
+        if mode.endswith(("busy", "check-only", "legacy")):
             assert "confirm" not in events and "drain" not in events
         if mode == "cancel":
             assert "confirm" in events and "drain" not in events
-        assert result.returncode == (1 if mode in {"busy", "drain-failed"} else 0)
+        if mode == "drain-failed":
+            assert "Simulated drain refusal: [redacted]" in result.stdout
+        if mode == "noninteractive-legacy":
+            assert "lacks atomic maintenance drain" in result.stdout
+            assert "confirm interactively" in result.stdout
+        if mode.endswith("check-only"):
+            assert "Check only: no processes were stopped or started" in result.stdout
+        failed = mode in {"busy", "drain-failed", "noninteractive-busy", "noninteractive-legacy"}
+        assert result.returncode == int(failed)
+
+
+def test_textual_tree_skips_the_restart_controller_and_its_subtree():
+    result = powershell(r"""
+. $env:AI_TEST_RESTART_HELPER
+$now = Get-Date
+$target = [pscustomobject]@{
+    Process = [pscustomobject]@{ Id = -101 }
+    Record = [pscustomobject]@{ ProcessId = -101; CreationDate = $now }
+}
+function Get-CimInstance {
+    param($ClassName, $ErrorAction)
+    return @(
+        [pscustomobject]@{ ProcessId = -102; ParentProcessId = -101; CreationDate = $now }
+        [pscustomobject]@{ ProcessId = $PID; ParentProcessId = -102; CreationDate = $now }
+        [pscustomobject]@{ ProcessId = -103; ParentProcessId = $PID; CreationDate = $now }
+        [pscustomobject]@{ ProcessId = -104; ParentProcessId = -102; CreationDate = $now }
+    )
+}
+function Open-AgentRestartProcess {
+    param($Record)
+    if ($Record.ProcessId -in @($PID, -103)) { throw 'Controller or its child was opened' }
+    return [pscustomobject]@{ Id = $Record.ProcessId }
+}
+$tree = @(Get-AgentRestartTree -Target $target)
+if (($tree.Id -join ',') -ne '-101,-102,-104') { throw 'Wrong Textual process tree' }
+""", env=helper_env())
+    assert result.returncode == 0, result.stderr + result.stdout

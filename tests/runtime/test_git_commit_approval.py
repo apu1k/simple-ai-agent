@@ -5,7 +5,14 @@ import subprocess
 
 import pytest
 
-from editing.git_commit import GitError, apply_commit, prepare_commit
+from editing.git_commit import (
+    MAX_FILES,
+    MAX_REVIEW_BYTES,
+    GitError,
+    _chunk_paths,
+    apply_commit,
+    prepare_commit,
+)
 from runtime.wire import public_frame
 from tests.runtime_helpers import make_runtime
 from tools.system.git_commit import propose_git_commit
@@ -124,3 +131,192 @@ def test_partial_staging_and_wildcard_selection_are_refused(repositories):
     assert git(repo, 'show', ':selected.txt') == 'staged'
     with pytest.raises(GitError):
         prepare_commit(repo, ['*.txt'], 'Not a glob')
+
+
+def truncated_excerpt(preview):
+    _, label, diff = preview.partition('\nReviewed diff:\n')
+    assert label
+    excerpt, marker, notice = diff.partition('\n*** Diff preview truncated for display')
+    assert marker
+    assert len(excerpt.encode('utf-8')) <= MAX_REVIEW_BYTES
+    assert excerpt.endswith('\n')
+    return excerpt, notice
+
+
+def test_large_mixed_pending_commit_lists_every_file_and_pushes_only_selection(tmp_path, repositories):
+    repo, remote = repositories
+    suffix = ' long path' * 7 + '.txt'
+    deleted = [f'a-delete-{i:03}{suffix}' for i in range(80)]
+    modified = [f'm-modify-{i:03}{suffix}' for i in range(30)]
+    added = [f'z-add-{i:03}{suffix}' for i in range(30)]
+    for name in deleted:
+        (repo / name).write_bytes(b'deleted body must not be in the excerpt\n' * 1000)
+    for name in modified:
+        (repo / name).write_bytes(b'before cleanup\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-m', 'Seed cleanup files')
+    git(repo, 'push')
+    base = git(repo, 'rev-parse', 'HEAD')
+    for name in deleted:
+        (repo / name).unlink()
+    for name in modified:
+        (repo / name).write_bytes(b'after cleanup\n')
+    for name in added:
+        (repo / name).write_bytes(b'new cleanup file\n')
+    (repo / 'other.txt').write_bytes(b'unrelated staged work\n')
+    git(repo, 'add', 'other.txt')
+    before = (repo / '.git' / 'index').read_bytes()
+
+    rt, _ = make_runtime(tmp_path, persistence_path=tmp_path / 'state.sqlite3')
+    try:
+        answer = propose_git_commit(rt.state, str(repo), deleted + modified + added, 'Large mixed cleanup')
+        assert 'Pending Git' in answer, answer
+        [entry] = public_frame(rt, 'server')['pending']
+        preview = entry['diff']
+        summary = preview.partition('\nDiffstat:\n')[0].splitlines()
+        assert 'Files (140 files: 30 modified, 30 added, 80 deleted):' in summary
+        for status, names in [('D', deleted), ('M', modified), ('A', added)]:
+            assert all(f'  {status} {name}' in summary for name in names)
+        assert '\nDiffstat:\n' in preview
+        assert '140 files changed, 60 insertions(+), 80030 deletions(-)' in preview
+        excerpt, notice = truncated_excerpt(preview)
+        assert '+after cleanup' in excerpt and '+new cleanup file' in excerpt
+        assert 'deleted body must not be in the excerpt' not in excerpt
+        assert '140 files: 30 modified, 30 added, 80 deleted' in notice
+        assert 'Full removal diffs for 80 deleted files omitted' in notice
+        tree = next(line.split()[-1] for line in summary if line.startswith('Reviewed tree: '))
+        assert f'exact reviewed Git tree OID: {tree}' in notice
+        assert (repo / '.git' / 'index').read_bytes() == before
+        assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
+        rt.decide_file_pending(entry['id'], accept=True, revision=entry['revision'])
+        assert not rt.pending()
+    finally:
+        rt.close()
+
+    assert rt.state.edit_store.all()[entry['id']].status == 'applied', rt.snapshot().messages
+    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
+    assert git(remote, 'rev-parse', 'main^{tree}') == tree
+    assert git(repo, 'rev-parse', 'HEAD^') == base
+    assert git(repo, 'diff', '--cached', '--name-only') == 'other.txt'
+    assert git(repo, 'show', ':other.txt') == 'unrelated staged work'
+    assert git(repo, 'show', 'HEAD:other.txt') == 'base'
+
+
+@pytest.mark.parametrize('tamper', [False, True])
+def test_large_single_file_pending_commit_is_bounded_and_bound_to_tree(tmp_path, repositories, tamper):
+    repo, remote = repositories
+    changed = repo / 'selected.txt'
+    changed.write_bytes(b'reviewed\x1b\n' + ('é' * 103 + '\n').encode() * 12_000)
+    blob = git(repo, 'hash-object', changed.name)
+    base = git(repo, 'rev-parse', 'HEAD')
+    rt, _ = make_runtime(tmp_path)
+    try:
+        answer = propose_git_commit(rt.state, str(repo), [changed.name], 'Large single-file diff')
+        assert 'Pending Git' in answer, answer
+        [entry] = public_frame(rt, 'server')['pending']
+        preview = entry['diff']
+        assert '\n  M selected.txt\n' in preview
+        assert '1 file changed' in preview
+        excerpt, notice = truncated_excerpt(preview)
+        assert '+reviewed<U+001B>' in excerpt
+        assert excerpt.splitlines()[-1] == '+' + 'é' * 103
+        assert '1 file: 1 modified, 0 added, 0 deleted' in notice
+        tree = next(line.split()[-1] for line in preview.splitlines() if line.startswith('Reviewed tree: '))
+        assert f'exact reviewed Git tree OID: {tree}' in notice
+        if tamper:
+            # Change bytes outside the excerpt; approval still checks the entire tree.
+            with changed.open('ab') as stream:
+                stream.write(b'not reviewed\n')
+        rt.decide_file_pending(entry['id'], accept=True, revision=entry['revision'])
+        assert not rt.pending()
+    finally:
+        rt.close()
+
+    status = rt.state.edit_store.all()[entry['id']].status
+    if tamper:
+        assert status == 'rejected', rt.snapshot().messages
+        assert any('changed after review' in message for _, message in rt.snapshot().messages)
+        assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
+        assert not (repo / '.git' / 'index.lock').exists()
+    else:
+        assert status == 'applied', rt.snapshot().messages
+        assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
+        assert git(remote, 'rev-parse', 'main^{tree}') == tree
+        assert git(remote, 'rev-parse', 'main:selected.txt') == blob
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_oversized_removal_with_few_lines_is_bounded(repositories, mixed):
+    repo, _ = repositories
+    removed = repo / 'deleted.txt'
+    removed.write_bytes(b'removed line\n' + b'x' * (MAX_REVIEW_BYTES * 2) + b'\n')
+    git(repo, 'add', removed.name)
+    git(repo, 'commit', '-m', 'Seed long lines')
+    git(repo, 'push')
+    removed.unlink()
+    files = [removed.name]
+    if mixed:
+        (repo / 'selected.txt').write_bytes(b'visible change\n')
+        files.append('selected.txt')
+
+    _, _, preview = prepare_commit(repo, files, 'Delete long lines')
+    excerpt, notice = truncated_excerpt(preview)
+    assert '\n  D deleted.txt\n' in preview
+    if mixed:
+        assert '+visible change' in excerpt
+        assert '-removed line' not in excerpt
+        assert 'Full removal diffs for 1 deleted file omitted' in notice
+    else:
+        assert excerpt.endswith('-removed line\n')
+        assert 'omitted' not in notice
+
+
+def test_small_patch_including_deletion_is_preserved(repositories):
+    repo, _ = repositories
+    (repo / 'deleted.txt').unlink()
+    (repo / 'selected.txt').write_bytes(b'small change\n')
+    root, plan, preview = prepare_commit(repo, ['deleted.txt', 'selected.txt'], 'Small mixed change')
+    assert apply_commit(root, plan)[0] == 'applied'
+    patch = git(repo, 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames',
+                '--full-index', '--patch', plan.base, plan.tree, '--')
+    assert preview.split('\nReviewed diff:\n', 1)[1] == patch + '\n'
+
+
+def test_file_limit_is_enforced(repositories):
+    repo, _ = repositories
+    files = [f'selected-{i}.txt' for i in range(MAX_FILES + 1)]
+    with pytest.raises(GitError, match='List 1–2000 explicit repository-relative files'):
+        prepare_commit(repo, files, 'Too many files')
+
+
+def test_path_chunks_count_quoted_utf16_units_and_items():
+    name = 'a " path ' + '😀' * 100
+    files = [f'{name}{i:03}.txt' for i in range(140)]
+    chunks = list(_chunk_paths(files))
+    assert [file for chunk in chunks for file in chunk] == files
+    assert len(chunks) >= 3  # The byte/character budget splits before the item limit.
+    for chunk in chunks:
+        assert len(chunk) <= 100
+        assert len(subprocess.list2cmdline(chunk).encode('utf-16-le')) // 2 < 12_000
+    assert [len(chunk) for chunk in _chunk_paths([f'{i}.txt' for i in range(140)])] == [100, 40]
+
+
+def test_filter_and_partial_staging_checks_cover_later_path_chunks(repositories):
+    repo, remote = repositories
+    files = [f'new-{i}.txt' for i in range(101)]
+    for name in files:
+        (repo / name).write_bytes(b'new\n')
+    (repo / '.gitattributes').write_bytes(b'selected.txt filter=lfs\n')
+    selected = repo / 'selected.txt'
+    selected.write_bytes(b'staged\n')
+    with pytest.raises(GitError, match='custom Git clean filters'):
+        prepare_commit(repo, files + [selected.name], 'Unsupported filter in the second chunk')
+    (repo / '.gitattributes').unlink()
+    git(repo, 'add', selected.name)
+    selected.write_bytes(b'working\n')
+    base = git(repo, 'rev-parse', 'HEAD')
+    root, plan, _ = prepare_commit(repo, files + [selected.name], 'Partially staged in the second chunk')
+    status, detail = apply_commit(root, plan)
+    assert status == 'rejected' and 'partial staging' in detail
+    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
+    assert git(repo, 'show', ':selected.txt') == 'staged'

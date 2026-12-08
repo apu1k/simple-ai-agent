@@ -8,8 +8,9 @@ from tools._base import tool
 @tool(
     description=(
         'Propose committing exactly the listed files and pushing the new commit to the '
-        'branch’s configured upstream. Pending (F9) shows the commit message, destination '
-        'and diff. No commit or push happens until accepted. This is not an elevated '
+        'branch’s configured upstream. Pending (F9) shows the commit message, destination, '
+        'complete file list, diffstat and a diff preview (an excerpt for large commits). '
+        'No commit or push happens until accepted. This is not an elevated '
         'operation. Approve any pending file edits before proposing the commit.'
     ),
     params={
