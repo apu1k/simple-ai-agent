@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from dataclasses import replace
 import ipaddress
 import json
 import os
+from collections import deque
+from dataclasses import replace
 from queue import Empty, Full, Queue
 from threading import Event, RLock, Thread
 from time import monotonic
@@ -70,6 +70,7 @@ class RemoteRuntimeClient:
         self._state = display_state()
         self._snapshot = RuntimeSnapshot(0, (), None, "", False)
         self._pending: dict[int, PendingView] = {}
+        self._sandbox_workers: list[dict[str, Any]] = []
         self._providers: dict[str, Any] = {}
         self._models: dict[str, list[str]] = {}
         self._sessions: list[Any] = []
@@ -150,6 +151,10 @@ class RemoteRuntimeClient:
         with self._lock:
             return dict(self._pending)
 
+    def sandbox_workers(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(worker) for worker in self._sandbox_workers]
+
     def submit(self, text: str) -> None:
         self._command("submit", text=text)
 
@@ -196,6 +201,7 @@ class RemoteRuntimeClient:
             self._server_cursor = 0
             self._snapshot = RuntimeSnapshot(0, (), None, "", False)
             self._pending = {}
+            self._sandbox_workers = []
             self._state = display_state()
             self._state.chat_session_id = session_id
             self._state.cwd = "Switching chat…"
@@ -347,6 +353,7 @@ class RemoteRuntimeClient:
             self._server_cursor = frame["snapshot"]["sequence"]
             self._snapshot = decode_snapshot(frame["snapshot"])
             self._state = display_state(frame["state"])
+            self._sandbox_workers = frame.get("sandbox_workers", [])
             self._pending = {
                 p["id"]: PendingView(**dict(p, revision=(
                     f"{self._server_id}:{self._selected_session_id}:{p['revision']}"
@@ -423,7 +430,7 @@ class RemoteRuntimeClient:
                                 tasks.create_task(self._refresh(http))
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception:  # noqa: BLE001 - reconnect after transport, protocol, or task-group failures
                     # Do not print exceptions retaining authenticated requests.
                     self._set_connected(False)
                     await asyncio.sleep(1)

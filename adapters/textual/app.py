@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, Literal
@@ -9,12 +10,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from rich.console import Group
 from rich.markdown import Markdown
 from rich.text import Text
-from textual import work
+from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, VerticalScroll
-from textual.events import Paste
+from textual.containers import Container, Horizontal, VerticalScroll
+from textual.events import Click, Paste
 from textual.geometry import Region
+from textual.message import Message
 from textual.suggester import SuggestFromList
 from textual.widgets import Footer, Input, Static, Tree
 
@@ -24,6 +26,7 @@ from runtime.chat_store import DEFAULT_CHAT_TURN_LIMIT
 from runtime.events import EventHistoryExpired
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.reload import RuntimeReloadError, run_reload_check, trigger_runtime_reload
+from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers
 from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
     GEMINI_THINKING_LEVELS,
@@ -64,6 +67,24 @@ class ClipboardInput(Input):
 
 
 
+class SandboxWorkerDot(Static):
+    class Selected(Message):
+        def __init__(self, worker: dict[str, Any]) -> None:
+            super().__init__()
+            self.worker = worker
+
+    def __init__(self, worker: dict[str, Any]) -> None:
+        state = worker["state"]
+        super().__init__("○" if state == "proposed" else "●", markup=False,
+                         classes=f"sandbox-dot sandbox-{state}")
+        self.worker = worker
+        self.tooltip = worker["tooltip"]
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self.post_message(self.Selected(self.worker))
+
+
 class AgentTextualApp(App):
     """Render runtime snapshots/events without owning agent execution."""
 
@@ -98,6 +119,7 @@ class AgentTextualApp(App):
         "\\models",
         "\\settings",
         "\\pending",
+        "\\sandbox_dismiss",
         "\\chats",
         "\\new_chat",
         "\\history",
@@ -138,6 +160,10 @@ class AgentTextualApp(App):
         ] = "chat"
 
         self._messages: list[tuple[str, str]] = []
+        self._sandbox_workers: list[dict[str, Any]] = []
+        self._known_sandbox_states: dict[str, str] = {}
+        self._sandbox_refresh_running = False
+        self._sandbox_refresh_requested = False
         self._privileged_evidence_progress = ''
         self._models_by_provider: dict[str, list[str]] = {}
         self._model_provider_status: dict[str, str] = {}
@@ -173,8 +199,10 @@ class AgentTextualApp(App):
             yield Static("", id="status_model")
             yield Static("", id="status_edits")
         yield Static('', id='privileged_progress', classes='hidden')
-        with VerticalScroll(id="chat_scroll"):
-            yield Static("", id="chat")
+        with Horizontal(id="chat_row"):
+            with VerticalScroll(id="chat_scroll"):
+                yield Static("", id="chat")
+            yield VerticalScroll(id="sandbox_rail", classes="hidden")
         with Container(id="model_select", classes="hidden"):
             yield Static("Model selection is loading...", id="model_header")
             yield Tree("Models", id="model_tree")
@@ -208,6 +236,7 @@ class AgentTextualApp(App):
     def on_mount(self) -> None:
         self.screen.add_class("theme-dark")
         self._connect_runtime()
+        self.set_interval(3, self._refresh_sandbox_rail)
         self._schedule_initial_input_focus()
 
     def _connect_runtime(self) -> None:
@@ -467,11 +496,22 @@ class AgentTextualApp(App):
                 "\\reset: clear model context entirely (does not reload saved turns).\n"
                 "\\reload_runtime: restart the local managed Windows backend and Textual Serve; "
                 "refresh your browser after they come back up.\n"
-                "\\reload_runtime --check: verify the stack without draining or restarting it.",
+                "\\reload_runtime --check: verify the stack without draining or restarting it.\n"
+                "\\sandbox_dismiss [job_id]: on the sandbox host, hide one finished worker or all "
+                "visible finished workers with no pending apply or cleanup hold.",
             )
             return
 
         parts = command.split()
+        if parts[:1] == ["\\sandbox_dismiss"]:
+            if len(parts) > 2:
+                self._append_chat("System", "Usage: \\sandbox_dismiss [job_id]")
+            elif getattr(self.runtime, "sandbox_workers", None) is not None:
+                self._append_chat("System", "Run \\sandbox_dismiss in the local UI on the sandbox host.")
+            else:
+                self._dismiss_sandbox_workers(text.strip().split()[1:] or None)
+            return
+
         if parts[:1] == ["\\reload_runtime"]:
             if parts[1:] not in ([], ["--check"]):
                 self._append_chat("System", "Usage: \\reload_runtime [--check]")
@@ -600,7 +640,7 @@ class AgentTextualApp(App):
         self._mode = "model_select"
         self._refresh_footer_bindings()
         self._model_search = ""
-        self.query_one("#chat_scroll", VerticalScroll).add_class("hidden")
+        self.query_one("#chat_row", Horizontal).add_class("hidden")
         self.query_one("#model_select", Container).remove_class("hidden")
         self.screen.add_class("model-select-mode")
 
@@ -627,7 +667,7 @@ class AgentTextualApp(App):
         self._mode = "chat"
         self._refresh_footer_bindings()
         self.query_one("#model_select", Container).add_class("hidden")
-        self.query_one("#chat_scroll", VerticalScroll).remove_class("hidden")
+        self.query_one("#chat_row", Horizontal).remove_class("hidden")
         self.screen.remove_class("model-select-mode")
 
         input_widget = self.query_one("#input", Input)
@@ -660,7 +700,7 @@ class AgentTextualApp(App):
         self._mode = "model_settings_select"
         self._refresh_footer_bindings()
         self._model_settings_search = ""
-        self.query_one("#chat_scroll", VerticalScroll).add_class("hidden")
+        self.query_one("#chat_row", Horizontal).add_class("hidden")
         self.query_one("#model_settings_select", Container).remove_class("hidden")
         self.screen.add_class("model-settings-select-mode")
 
@@ -674,7 +714,7 @@ class AgentTextualApp(App):
         self._mode = "chat"
         self._refresh_footer_bindings()
         self.query_one("#model_settings_select", Container).add_class("hidden")
-        self.query_one("#chat_scroll", VerticalScroll).remove_class("hidden")
+        self.query_one("#chat_row", Horizontal).remove_class("hidden")
         self.screen.remove_class("model-settings-select-mode")
 
         input_widget = self.query_one("#input", Input)
@@ -873,7 +913,7 @@ class AgentTextualApp(App):
         self._mode = "pending_select"
         self._refresh_footer_bindings()
         self._pending_search = ""
-        self.query_one("#chat_scroll", VerticalScroll).add_class("hidden")
+        self.query_one("#chat_row", Horizontal).add_class("hidden")
         self.query_one("#model_select", Container).add_class("hidden")
         self.query_one("#pending_select", Container).remove_class("hidden")
         self.screen.add_class("pending-select-mode")
@@ -888,7 +928,7 @@ class AgentTextualApp(App):
         self._mode = "chat"
         self._refresh_footer_bindings()
         self.query_one("#pending_select", Container).add_class("hidden")
-        self.query_one("#chat_scroll", VerticalScroll).remove_class("hidden")
+        self.query_one("#chat_row", Horizontal).remove_class("hidden")
         self.screen.remove_class("pending-select-mode")
 
         input_widget = self.query_one("#input", Input)
@@ -1074,7 +1114,7 @@ class AgentTextualApp(App):
         self._mode = "chat_select"
         self._refresh_footer_bindings()
         self._chat_search = ""
-        self.query_one("#chat_scroll", VerticalScroll).add_class("hidden")
+        self.query_one("#chat_row", Horizontal).add_class("hidden")
         self.query_one("#model_select", Container).add_class("hidden")
         self.query_one("#pending_select", Container).add_class("hidden")
         self.query_one("#chat_select", Container).remove_class("hidden")
@@ -1091,7 +1131,7 @@ class AgentTextualApp(App):
         self._mode = "chat"
         self._refresh_footer_bindings()
         self.query_one("#chat_select", Container).add_class("hidden")
-        self.query_one("#chat_scroll", VerticalScroll).remove_class("hidden")
+        self.query_one("#chat_row", Horizontal).remove_class("hidden")
         self.screen.remove_class("chat-select-mode")
 
         input_widget = self.query_one("#input", Input)
@@ -1731,6 +1771,79 @@ class AgentTextualApp(App):
 
     def _refresh_state(self) -> None:
         self._refresh_header()
+        self._refresh_sandbox_rail()
+
+    def _refresh_sandbox_rail(self) -> None:
+        if not self.is_running:
+            return
+        self._sandbox_refresh_requested = True
+        if not self._sandbox_refresh_running:
+            self._sandbox_refresh_running = True
+            self._update_sandbox_rail()
+
+    @work(group="sandbox-rail")
+    async def _update_sandbox_rail(self) -> None:
+        try:
+            while self._sandbox_refresh_requested:
+                self._sandbox_refresh_requested = False
+                remote_workers = getattr(self.runtime, "sandbox_workers", None)
+                if remote_workers is not None:
+                    workers = remote_workers()
+                else:
+                    store = self.state.edit_store
+                    workers = await asyncio.to_thread(list_sandbox_workers, store)
+                    if store is not self.state.edit_store:
+                        self._sandbox_refresh_requested = True
+                        continue
+                if workers == self._sandbox_workers:
+                    continue
+                rail = self.query_one("#sandbox_rail", VerticalScroll)
+                rail.set_class(not workers, "hidden")
+                await rail.remove_children()
+                if workers:
+                    await rail.mount(*(SandboxWorkerDot(worker) for worker in workers))
+                self._sandbox_workers = workers
+                known = self._known_sandbox_states
+                self._known_sandbox_states = {worker["key"]: worker["state"] for worker in workers}
+                for worker in workers:
+                    state = worker["state"]
+                    if (known.get(worker["key"]) in ("queued", "running")
+                            and state in ("completed", "failed", "cancelled", "cleanup_hold")):
+                        detail = " Ask to review or apply it." if state == "completed" else ""
+                        self._append_chat(
+                            "System",
+                            f"Sandbox job {worker['job_id']} {state.replace('_', ' ')} "
+                            f"({worker['steps']}/{worker['max_steps']} steps, {worker['model']}).{detail}",
+                        )
+        finally:
+            self._sandbox_refresh_running = False
+
+    @on(SandboxWorkerDot.Selected)
+    def _sandbox_dot_selected(self, event: SandboxWorkerDot.Selected) -> None:
+        if self._mode != "chat":
+            return
+        worker = event.worker
+        if worker["state"] in ("proposed", "apply_pending"):
+            self._selected_pending_id = worker["pending_id"]
+            self._enter_pending_select_mode()
+        else:
+            host = " on the sandbox host" if getattr(self.runtime, "sandbox_workers", None) is not None else ""
+            hint = (
+                "Cleanup must be reconciled before dismissal." if worker["state"] == "cleanup_hold" else
+                f"Use \\sandbox_dismiss {worker['job_id']}{host} to hide finished workers."
+            )
+            self._append_chat(
+                "System",
+                f"Sandbox job {worker['job_id']} · {worker['state']} · "
+                f"{worker['steps']}/{worker['max_steps']} steps · {worker['tool_calls']} tool calls. {hint}",
+            )
+
+    @work(group="sandbox-dismiss")
+    async def _dismiss_sandbox_workers(self, job_ids: list[str] | None) -> None:
+        dismissed = await asyncio.to_thread(dismiss_sandbox_jobs, job_ids, edit_store=self.state.edit_store)
+        self._append_chat("System", f"Dismissed sandbox workers: {', '.join(dismissed)}." if dismissed else
+                          "No eligible finished sandbox workers were dismissed.")
+        self._refresh_sandbox_rail()
 
     def _state_text(self) -> str:
         session_text = self.state.chat_session_id or "no active chat"

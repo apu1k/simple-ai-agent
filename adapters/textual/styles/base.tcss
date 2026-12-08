@@ -39,10 +39,32 @@ Screen {
     display: none;
 }
 
-#chat_scroll {
+#chat_row {
     height: 1fr;
     width: 100%;
+}
+
+#chat_scroll {
+    height: 1fr;
+    width: 1fr;
     scrollbar-size: 0 0;
+}
+
+#sandbox_rail {
+    height: 1fr;
+    width: 3;
+    background: $surface;
+    scrollbar-size: 0 0;
+}
+
+.sandbox-dot {
+    width: 100%;
+    height: 1;
+    text-align: center;
+}
+
+.sandbox-dot:hover {
+    background: $boost;
 }
 
 #chat {

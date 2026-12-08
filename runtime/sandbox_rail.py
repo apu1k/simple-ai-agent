@@ -1,0 +1,209 @@
+"""Credential-free display metadata for the sandbox worker rail."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from typing import TYPE_CHECKING, Any
+
+from night_shifts.sandbox_queue import SandboxJob, SandboxQueue
+from night_shifts.sandbox_runner import default_queue_db_path
+
+if TYPE_CHECKING:
+    from editing.store import EditStore
+
+_TERMINAL = frozenset({"completed", "failed", "cancelled"})
+_HOLD = frozenset({"unknown", "cleanup_failed"})
+_GROUP = {"running": 0, "queued": 1, "proposed": 2}
+_DISPLAY_LIMIT = 24
+_SCAN_LIMIT = 32
+_MAX_REVIEWED_BYTES = 64 * 1024
+# Each fixed-format ID needs 39 bytes including its quotes and separator.
+_MAX_REVIEWED_IDS = (_MAX_REVIEWED_BYTES - 1) // 39
+_JOB_ID = re.compile(r"sbx-[0-9a-f]{32}")
+_PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
+_ERROR_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_DISMISS_LOCK = Lock()
+_QUEUE_ERRORS = (OSError, RuntimeError, sqlite3.Error, ValueError, TypeError)
+
+
+class _RailQueue(SandboxQueue):
+    def _connect(self) -> sqlite3.Connection:
+        db = super()._connect()
+        # This is optional telemetry, not a queue operation worth waiting for.
+        db.execute("PRAGMA busy_timeout=25")
+        return db
+
+
+def _job_id(value: object) -> bool:
+    return isinstance(value, str) and _JOB_ID.fullmatch(value) is not None
+
+
+def _sidecar(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".reviewed.json")
+
+
+def _load_reviewed(path: Path) -> list[str]:
+    try:
+        if not path.is_file():
+            return []
+        with path.open("rb") as stream:
+            payload = stream.read(_MAX_REVIEWED_BYTES + 1)
+        if len(payload) <= _MAX_REVIEWED_BYTES:
+            items = json.loads(payload)
+            if isinstance(items, list) and all(_job_id(item) for item in items):
+                return list(dict.fromkeys(items))
+    except (OSError, ValueError, RecursionError):
+        pass
+    return []
+
+
+def _save_reviewed(path: Path, ids: list[str]) -> None:
+    retained = ids[-_MAX_REVIEWED_IDS:]
+    temp_path: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                prefix=path.name + ".", delete=False) as stream:
+            temp_path = Path(stream.name)
+            json.dump(retained, stream, separators=(",", ":"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp_path.replace(path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _summary(job_id: str, state: str, provider: str, model: str, max_steps: int, *,
+             steps: int = 0, tool_calls: int = 0, pending_id: int | None = None,
+             error_code: str | None = None, cleanup_status: str | None = None) -> dict[str, Any]:
+    # Explicit allowlist: never serialize plans, queue requests, or review bundles.
+    steps = steps if type(steps) is int else 0
+    max_steps = max_steps if type(max_steps) is int else 0
+    tool_calls = tool_calls if type(tool_calls) is int else 0
+    provider = provider if _PROVIDER.fullmatch(provider) else ""
+    model = model if _MODEL.fullmatch(model) else ""
+    label = {
+        "proposed": f"proposed in F9 (#{pending_id})",
+        "apply_pending": f"ready in F9 (apply #{pending_id})",
+        "cleanup_hold": f"cleanup hold ({cleanup_status})",
+    }.get(state, state)
+    return {
+        "key": f"pending:{pending_id}" if state == "proposed" else job_id,
+        "job_id": job_id, "state": state, "provider": provider, "model": model,
+        "steps": steps, "max_steps": max_steps, "tool_calls": tool_calls,
+        "pending_id": pending_id, "error_code": error_code if error_code and _ERROR_CODE.fullmatch(error_code) else None,
+        "cleanup_status": cleanup_status,
+        "tooltip": f"{job_id} · {label} ({steps}/{max_steps})" + (f" · {model}" if model else ""),
+    }
+
+
+def _edit_metadata(edit_store: EditStore | None) -> tuple[list[dict[str, Any]], set[str], dict[str, int]]:
+    proposed: list[dict[str, Any]] = []
+    reviewed: set[str] = set()
+    pending: dict[str, int] = {}
+    if edit_store is not None:
+        for edit in edit_store.all().values():
+            job = edit.sandbox_job
+            apply = edit.sandbox_apply
+            if edit.kind == "sandbox_job" and edit.status == "pending" and job and _job_id(job.job_id):
+                proposed.append(_summary(job.job_id, "proposed", job.provider, job.model, job.max_steps,
+                                         pending_id=edit.id))
+            elif edit.kind == "sandbox_apply" and apply and _job_id(apply.job_id):
+                if edit.status in ("applied", "rejected"):
+                    reviewed.add(apply.job_id)
+                elif edit.status == "pending":
+                    pending[apply.job_id] = edit.id
+    return proposed, reviewed, pending
+
+
+def _read_jobs(queue: SandboxQueue, limit: int) -> list[SandboxJob]:
+    jobs = queue.list_jobs(limit=limit)
+    if len(jobs) == limit and not any(job.cleanup_status in _HOLD for job in jobs):
+        # Newer jobs must not push an unreconciled cleanup hold off the rail.
+        hold_id = queue.cleanup_hold_job_id()
+        hold = queue.get(hold_id) if hold_id else None
+        if hold is not None and hold.cleanup_status in _HOLD:
+            jobs.append(hold)
+    return jobs
+
+
+def list_sandbox_workers(edit_store: EditStore | None, *, db_path: Path | None = None,
+                         limit: int = _SCAN_LIMIT) -> list[dict[str, Any]]:
+    """Combine F9 proposals with recent queue status, without exposing job content."""
+    proposed, reviewed, pending = _edit_metadata(edit_store)
+    workers = [(worker, worker["pending_id"]) for worker in proposed]
+    try:
+        path = (db_path or default_queue_db_path()).resolve()
+        if path.is_file():
+            jobs = _read_jobs(_RailQueue(path, read_only=True), limit)
+            reviewed.update(_load_reviewed(_sidecar(path)))
+            for job in jobs:
+                if not _job_id(job.job_id):
+                    continue
+                pending_id = None
+                if job.cleanup_status in _HOLD:
+                    state = "cleanup_hold"
+                elif job.status in ("provisioning", "running"):
+                    state = "running"
+                elif job.status == "queued":
+                    state = "queued"
+                elif job.status in _TERMINAL:
+                    pending_id = pending.get(job.job_id)
+                    if pending_id is not None:
+                        state = "apply_pending"
+                    elif job.job_id in reviewed:
+                        continue
+                    else:
+                        state = job.status
+                else:
+                    continue
+                workers.append((_summary(
+                    job.job_id, state, job.request.provider, job.request.model, job.request.limits.max_steps,
+                    steps=job.steps, tool_calls=job.tool_calls, pending_id=pending_id,
+                    error_code=job.error_code, cleanup_status=job.cleanup_status,
+                ), job.updated_at))
+    except _QUEUE_ERRORS:
+        # Missing/unreadable queue or malformed SQLite data should not hide F9 proposals.
+        workers = [(worker, worker["pending_id"]) for worker in proposed]
+    workers.sort(key=lambda item: (_GROUP.get(item[0]["state"], 3), -item[1]))
+    visible = workers[:_DISPLAY_LIMIT]
+    holds = [item for item in workers[_DISPLAY_LIMIT:] if item[0]["state"] == "cleanup_hold"]
+    if holds:
+        visible = visible[:max(0, _DISPLAY_LIMIT - len(holds))] + holds[:_DISPLAY_LIMIT]
+    return [worker for worker, _ in visible]
+
+
+def dismiss_sandbox_jobs(job_ids: list[str] | None = None, *, edit_store: EditStore | None = None,
+                         db_path: Path | None = None) -> list[str]:
+    """Persist dismissals for finished, cleaned jobs with no pending F9 apply."""
+    with _DISMISS_LOCK:
+        try:
+            path = (db_path or default_queue_db_path()).resolve()
+            if not path.is_file():
+                return []
+            if job_ids is None:
+                job_ids = [worker["job_id"] for worker in list_sandbox_workers(edit_store, db_path=path)
+                           if worker["state"] in _TERMINAL]
+            _, reviewed, pending = _edit_metadata(edit_store)
+            queue = _RailQueue(path, read_only=True)
+            sidecar = _sidecar(path)
+            existing = _load_reviewed(sidecar)
+            reviewed.update(existing)
+            dismissed = []
+            for job_id in dict.fromkeys(job_ids):
+                if not _job_id(job_id) or job_id in reviewed or job_id in pending:
+                    continue
+                job = queue.get(job_id)
+                if job is not None and job.status in _TERMINAL and job.cleanup_status == "cleaned":
+                    dismissed.append(job_id)
+            if dismissed:
+                _save_reviewed(sidecar, existing + dismissed)
+            return dismissed[-_MAX_REVIEWED_IDS:]
+        except _QUEUE_ERRORS:
+            return []

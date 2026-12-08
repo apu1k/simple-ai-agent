@@ -1,13 +1,14 @@
 """Explicit, credential-free per-conversation wire views."""
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass
 from hashlib import sha256
-import json
 from types import SimpleNamespace
 from typing import Any
 
 from runtime.events import RunInfo, RuntimeEvent, RuntimeSnapshot
+from runtime.sandbox_rail import list_sandbox_workers
 
 API_VERSION = 1
 
@@ -57,11 +58,16 @@ def public_frame(runtime: Any, server_id: str, cursor: int | None = None) -> dic
             ))
             for edit in runtime.pending().values() if isinstance(edit.id, int)
         ]
+        sandbox_workers = list_sandbox_workers(state.edit_store)
         return {
+            "sandbox_workers": sandbox_workers,
             "version": API_VERSION, "server_id": server_id, "reset": reset,
             "snapshot": asdict(snapshot),
             "events": [asdict(event) for event in events],
             "state": {
+                # The event stream compares display state to decide when to push.
+                # Queue changes do not advance the conversation event cursor.
+                "sandbox_rail_revision": sha256(json.dumps(sandbox_workers, sort_keys=True).encode()).hexdigest(),
                 "cwd": str(state.cwd), "chat_session_id": state.chat_session_id,
                 "model_config": {"provider_key": model.provider_key,
                                  "provider_label": model.provider_label,

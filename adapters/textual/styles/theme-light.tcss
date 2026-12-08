@@ -8,6 +8,29 @@ Screen.theme-light #chat {
     color: #1A1A1A;
 }
 
+Screen.theme-light .sandbox-proposed {
+    color: #626262;
+}
+
+Screen.theme-light .sandbox-queued {
+    color: #006C93;
+}
+
+Screen.theme-light .sandbox-running {
+    color: #8B5300;
+}
+
+Screen.theme-light .sandbox-completed,
+Screen.theme-light .sandbox-apply_pending {
+    color: #1C713B;
+}
+
+Screen.theme-light .sandbox-failed,
+Screen.theme-light .sandbox-cancelled,
+Screen.theme-light .sandbox-cleanup_hold {
+    color: #AC2626;
+}
+
 Screen.theme-light #model_select {
     background: #FFFFFF;
     color: #1A1A1A;
