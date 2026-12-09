@@ -87,8 +87,16 @@ def _build_no_redirect_opener() -> urllib.request.OpenerDirector:
     ),
     params={
         "url": "The full URL to fetch.",
-        "include_body": "Whether to include the response body (default False).",
-        "headers": "Optional JSON object of extra headers.",
+        "include_body": {
+            "type": "boolean",
+            "description": "Whether to include the response body.",
+            "default": False,
+        },
+        "headers": {
+            "type": "string",
+            "description": "Optional JSON object of extra headers.",
+            "default": "{}",
+        },
     },
     requires_state=True,
     example={

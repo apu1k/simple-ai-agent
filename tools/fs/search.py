@@ -31,8 +31,17 @@ _RG_TIMEOUT_SECONDS = 5
     description="Recursively find files by filename pattern.",
     params={
         "pattern": "Filename pattern, e.g. '*.py', '*.md', 'config*'.",
-        "path": "Directory to search in. Defaults to '.'.",
-        "max_results": "Maximum number of results to return. Defaults to 100.",
+        "path": {
+            "type": "string",
+            "description": "Directory to search in.",
+            "default": ".",
+        },
+        "max_results": {
+            "type": "integer",
+            "description": "Maximum number of results to return.",
+            "minimum": 1,
+            "default": 100,
+        },
     },
     requires_state=True,
     example={"action": "find_files", "input": {"pattern": "*.py", "path": ".", "max_results": 100}},
@@ -191,9 +200,22 @@ def _scan_file(
     description="Recursively search files for literal text or a Python regular expression.",
     params={
         "query": "Text or regular expression to search for.",
-        "path": "Directory to search in. Defaults to '.'.",
-        "file_pattern": "Filename pattern to limit searched files. Defaults to '*'.",
-        "max_results": "Maximum number of matches to return. Defaults to 100.",
+        "path": {
+            "type": "string",
+            "description": "Directory to search in.",
+            "default": ".",
+        },
+        "file_pattern": {
+            "type": "string",
+            "description": "Filename pattern to limit searched files.",
+            "default": "*",
+        },
+        "max_results": {
+            "type": "integer",
+            "description": "Maximum number of matches to return.",
+            "minimum": 1,
+            "default": 100,
+        },
         "regex": {
             "type": "boolean", "description": "Interpret query as a Python regex.", "default": False,
         },

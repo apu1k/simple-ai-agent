@@ -190,8 +190,7 @@ Filesystem behavior:
 - If mutation tools are listed, use their pending operations; never bypass them.
 
 General rules:
-- Use only the listed tools.
-- Use raw JSON only for tool calls (when not using native tool calling).
+- Use only the listed tools.{"" if use_native_tools else chr(10) + "- Use raw JSON only for tool calls."}
 - Use normal text only for final answers.
 
 Operational constraints:

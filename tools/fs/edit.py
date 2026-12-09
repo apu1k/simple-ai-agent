@@ -161,10 +161,11 @@ def propose_file_edit(
     params={
         "path": "Path to the file whose complete content should be replaced.",
         "content": "The new complete UTF-8 content for the file.",
-        "create_if_missing": (
-            "If true, propose creating the file when it does not exist. "
-            "Defaults to false."
-        ),
+        "create_if_missing": {
+            "type": "boolean",
+            "description": "If true, propose creating the file when it does not exist.",
+            "default": False,
+        },
         "include_diff": {
             "type": "boolean",
             "description": (

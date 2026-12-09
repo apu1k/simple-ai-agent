@@ -253,9 +253,23 @@ def analyze_python_file(state, path: str) -> str:
         "structured information without returning code bodies."
     ),
     params={
-        "pattern": "Filename pattern. Defaults to '*.py'.",
-        "path": "Directory to search in. Defaults to '.'.",
-        "max_files": "Maximum number of files to analyze.",
+        "pattern": {
+            "type": "string",
+            "description": "Filename pattern.",
+            "default": "*.py",
+        },
+        "path": {
+            "type": "string",
+            "description": "Directory to search in.",
+            "default": ".",
+        },
+        "max_files": {
+            "type": "integer",
+            "description": "Maximum number of files to analyze.",
+            "minimum": 1,
+            "maximum": MAX_ANALYZE_FILES,
+            "default": MAX_ANALYZE_FILES,
+        },
     },
     requires_state=True,
 )

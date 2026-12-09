@@ -51,7 +51,11 @@ def _protected_delete_error(path: Path, force: bool) -> str | None:
     params={
         "source": "Source file or directory path.",
         "destination": "Destination path.",
-        "force": "Overwrite destination if it exists. Defaults to false.",
+        "force": {
+            "type": "boolean",
+            "description": "Overwrite destination if it exists.",
+            "default": False,
+        },
     },
     requires_state=True,
     example={
@@ -92,8 +96,16 @@ def move_file(state, source: str, destination: str, force=False) -> str:
     ),
     params={
         "path": "File or directory path to delete.",
-        "recursive": "Required true for deleting directories. Defaults to false.",
-        "force": "If true, approval succeeds when the path is already absent. Defaults to false.",
+        "recursive": {
+            "type": "boolean",
+            "description": "Required true for deleting directories.",
+            "default": False,
+        },
+        "force": {
+            "type": "boolean",
+            "description": "If true, approval succeeds when the path is already absent.",
+            "default": False,
+        },
     },
     requires_state=True,
     example={
@@ -143,8 +155,16 @@ def delete_path(state, path: str, recursive=False, force=False) -> str:
     params={
         "source": "Source file or directory path.",
         "destination": "Destination path.",
-        "recursive": "Required true for copying directories. Defaults to false.",
-        "force": "Overwrite destination if it exists. Defaults to false.",
+        "recursive": {
+            "type": "boolean",
+            "description": "Required true for copying directories.",
+            "default": False,
+        },
+        "force": {
+            "type": "boolean",
+            "description": "Overwrite destination if it exists.",
+            "default": False,
+        },
     },
     requires_state=True,
     example={
@@ -187,8 +207,16 @@ def copy_file(state, source: str, destination: str, recursive=False, force=False
     description="Create a directory. This operation is applied immediately.",
     params={
         "path": "Directory path to create.",
-        "parents": "Create parent directories as needed. Defaults to true.",
-        "exist_ok": "Do not error if the directory already exists. Defaults to true.",
+        "parents": {
+            "type": "boolean",
+            "description": "Create parent directories as needed.",
+            "default": True,
+        },
+        "exist_ok": {
+            "type": "boolean",
+            "description": "Do not error if the directory already exists.",
+            "default": True,
+        },
     },
     requires_state=True,
     example={

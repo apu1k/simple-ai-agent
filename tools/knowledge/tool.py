@@ -22,14 +22,36 @@ _SYNTHESIZER = KnowledgeSynthesizer(_CONFIG.synthesis)
     ),
     params={
         "query": "Natural language search query.",
-        "sources": (
-            "Optional comma-separated source filter. Examples: "
-            "'memory', 'chats', 'search.long_term_memory', 'search.recent_chats'."
-        ),
-        "max_results": "Maximum evidence items per capability. Defaults to 10.",
-        "max_capabilities": "Maximum capabilities to execute. Defaults to 3.",
-        "include_trace": "Whether to include routing/debug trace. Defaults to false.",
-        "allow_network": "Whether network-backed capabilities may run. Defaults to false.",
+        "sources": {
+            "type": "string",
+            "description": (
+                "Optional comma-separated source filter. Examples: "
+                "'memory', 'chats', 'search.long_term_memory', 'search.recent_chats'."
+            ),
+            "default": None,
+        },
+        "max_results": {
+            "type": "integer",
+            "description": "Maximum evidence items per capability.",
+            "minimum": 1,
+            "default": 10,
+        },
+        "max_capabilities": {
+            "type": "integer",
+            "description": "Maximum capabilities to execute.",
+            "minimum": 1,
+            "default": 3,
+        },
+        "include_trace": {
+            "type": "boolean",
+            "description": "Whether to include routing/debug trace.",
+            "default": False,
+        },
+        "allow_network": {
+            "type": "boolean",
+            "description": "Whether network-backed capabilities may run.",
+            "default": False,
+        },
         "response_mode": {
             "type": "string",
             "enum": ["synthesized", "raw", "both"],
@@ -39,6 +61,7 @@ _SYNTHESIZER = KnowledgeSynthesizer(_CONFIG.synthesis)
                 "'both' only when the user explicitly requests both a synthesis "
                 "and the complete raw evidence. When uncertain, use 'synthesized'."
             ),
+            "default": "synthesized",
         },
     },
     requires_state=True,

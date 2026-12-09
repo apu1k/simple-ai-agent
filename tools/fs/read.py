@@ -49,7 +49,13 @@ def _format_entry(entry: Path) -> str:
         "List files and directories in a local directory. "
         "Relative paths are resolved against the current working directory."
     ),
-    params={"path": "Directory path to list. Defaults to '.'."},
+    params={
+        "path": {
+            "type": "string",
+            "description": "Directory path to list.",
+            "default": ".",
+        },
+    },
     requires_state=True,
     example={"action": "ls", "input": {"path": "."}},
 )

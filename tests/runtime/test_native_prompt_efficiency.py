@@ -132,7 +132,10 @@ def test_native_prompt_only_lists_assigned_names_and_retains_full_policy():
     assert f"- read_file(path, offset): {description}" in parser
     assert f"  - path: {parameter_description}" in parser
     assert '  Example: {"action": "read_file", "input": {"path": "docs/readme.txt", "offset": 10}}' in parser
-    assert native_policy == parser.split("Filesystem behavior:", 1)[1]
+    parser_policy = parser.split("Filesystem behavior:", 1)[1]
+    assert "- Use raw JSON only for tool calls." not in native_policy
+    assert "- Use raw JSON only for tool calls." in parser_policy
+    assert native_policy == parser_policy.replace("- Use raw JSON only for tool calls.\n", "")
     for section in ("General rules:", "Operational constraints:", "Knowledge response-mode policy:"):
         assert section in native_policy
     assert 'Use response_mode="synthesized" for ordinary knowledge searches.' in native_policy
