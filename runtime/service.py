@@ -2,30 +2,30 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from contextlib import nullcontext
-from copy import deepcopy
-from dataclasses import asdict, replace
-import json
+from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock, Thread
-from typing import Callable
 from uuid import uuid4
 
 from core.agent import Agent
-from core.context_compaction import CONTEXT_COMPACTION_PREFIX, INTERNAL_USER_KEY
+from core.context_compaction import CONTEXT_COMPACTION_PREFIX
 from core.tool_artifacts import is_internal_tool_artifact
 from core.tool_progress import (
     PRIVILEGED_APPROVAL_PREFIX,
     PRIVILEGED_EVIDENCE_PREFIX,
     approval_ui_context,
 )
-from editing.git_commit import apply_commit
-from editing.model import EditStatus, PendingEdit
-from editing.sandbox_apply import apply_sandbox_apply
-from editing.sandbox_job import apply_sandbox_job
+
+# Approval helpers look up these executors here at decision time.
+from editing.git_commit import apply_commit  # noqa: F401
+from editing.model import PendingEdit
+from editing.sandbox_apply import apply_sandbox_apply  # noqa: F401
+from editing.sandbox_job import apply_sandbox_job  # noqa: F401
 from llm.base import LLMClient
 from llm.request_progress import REQUEST_PROGRESS_PREFIX
-from llm.responses_transcript import RESULT_OVERRIDES_KEY, SEQUENCE_KEY
+from runtime import _service_pending, _service_persistence
 from runtime.bootstrap import build_model_config_and_client, create_agent
 from runtime.chat_store import (
     DEFAULT_CHAT_TURN_LIMIT,
@@ -35,25 +35,27 @@ from runtime.chat_store import (
 )
 from runtime.desktop_approval import DesktopApproval, desktop_ready
 from runtime.events import EventHistoryExpired, RunInfo, RuntimeEvent, RuntimeSnapshot
+from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
-from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore, validate_checkpoint
 from runtime.prompt import build_system_prompt
 from runtime.sandbox_rail import dismiss_sandbox_jobs
 from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
+    GEMINI_THINKING_LEVELS,
+    OPENAI_REASONING_EFFORTS,
     AgentState,
     AnthropicEffort,
-    GEMINI_THINKING_LEVELS,
     GeminiThinkingLevel,
     ModelSettingValue,
-    ModelSettings,
-    OPENAI_REASONING_EFFORTS,
 )
 
-
 __all__ = [
-    "AgentRuntime", "RuntimeBusyError", "EventHistoryExpired",
-    "RuntimeEvent", "RuntimeSnapshot", "RunInfo",
+    "AgentRuntime",
+    "EventHistoryExpired",
+    "RunInfo",
+    "RuntimeBusyError",
+    "RuntimeEvent",
+    "RuntimeSnapshot",
 ]
 
 
@@ -161,11 +163,6 @@ class AgentRuntime:
                 if not self._restoring:
                     self._capture_context()
                     self._checkpoint()
-
-    def _enable_responses_replay(self, llm: LLMClient) -> None:
-        enable = getattr(llm, "enable_local_replay", None)
-        if callable(enable) and callable(getattr(self._store, "stage_transcript", None)):
-            enable()
 
     def attach_client(self, *, can_approve: bool = False) -> str:
         """Register a trusted adapter, not a model-selected authorization."""
@@ -384,7 +381,7 @@ class AgentRuntime:
             if isinstance(latest, dict) and latest.get("provider_key") and latest.get("model"):
                 try:
                     self.switch_model(str(latest["provider_key"]), str(latest["model"]))
-                except Exception as error:
+                except Exception as error:  # noqa: BLE001
                     warnings.append(f"Failed to restore provider/model from chat state: {error}")
             self.state.chat_session_id = session_id
             self._restore_saved_turns(turns)
@@ -463,181 +460,6 @@ class AgentRuntime:
                 raise ValueError(f"Invalid model setting: {key}={value!r}")
             self._publish("state_changed")
 
-    def pending(self) -> dict[int | str, PendingEdit | PendingPrivilege]:
-        with self._condition:
-            entries: dict[int | str, PendingEdit | PendingPrivilege] = {
-                identity: deepcopy(edit)
-                for identity, edit in self.state.edit_store.pending().items()
-            }
-            entries.update(self.state.privileged_turn.pending())
-            return entries
-
-    def decide_pending(
-        self, identity: int | str, *, accept: bool, client_id: str | None = None,
-    ) -> str:
-        with self._condition:
-            self._require_open()
-            if isinstance(identity, str):
-                self._require_approver(client_id)
-                decision = self.state.privileged_turn.decide(identity, accept=accept)
-                suffix = ("Acceptance is not execution; Windows UAC follows if still eligible."
-                          if accept else "No execution.")
-                message = f"Administrator request #{identity}: {decision}. {suffix}"
-                self._message("Approval", message)
-            else:
-                edit = self.state.edit_store.get(identity)
-                if accept and edit is not None and edit.kind == 'git_commit':
-                    return self._start_git_approval(identity)
-                if accept and edit is not None and edit.kind == 'sandbox_job':
-                    return self._start_sandbox_job_approval(identity)
-                if accept and edit is not None and edit.kind == 'sandbox_apply':
-                    return self._start_sandbox_apply_approval(identity)
-                operation = self.state.edit_store.approve if accept else self.state.edit_store.reject
-                # Shared by all runtimes on a multi-chat host. Revalidation and
-                # application must not race another chat's filesystem approval.
-                with self._file_decision_lock:
-                    message = operation(identity)
-                self._message("System", message)
-                if accept:
-                    cwd_message = self._ensure_existing_cwd()
-                    if cwd_message:
-                        self._message("System", cwd_message)
-            self._publish("state_changed")
-            return message
-
-    def _start_git_approval(self, identity: int) -> str:
-        # Called under _condition; claim the proposal durably before returning
-        # to the UI. A long push never holds the runtime condition or API ledger.
-        if self._git_worker is not None and self._git_worker.is_alive():
-            raise RuntimeBusyError('Another approved Git request is still running')
-        edit = self.state.edit_store.begin_git_approval(identity)
-        worker = Thread(target=self._execute_git_approval, args=(edit,), name='agent-git-approval', daemon=True)
-        self._git_worker = worker
-        message = f'Git request #{identity} accepted. Rechecking the review before committing and pushing.'
-        self._message('Approval', message)
-        self._publish('state_changed')
-        worker.start()
-        return message
-
-    def _execute_git_approval(self, edit: PendingEdit) -> None:
-        try:
-            assert edit.git_commit is not None
-            with self._file_decision_lock:
-                status, result = apply_commit(edit.path, edit.git_commit)
-        except Exception:
-            status = 'outcome_unknown'
-            result = 'Git outcome unknown. Inspect the local branch and remote before retrying.'
-        with self._condition:
-            try:
-                self.state.edit_store.finish_git_approval(edit.id, status)
-                self._message('Approval', f'Git request #{edit.id}: {result}')
-                self._publish('state_changed')
-            except PersistenceError as error:
-                self._persistence_error = str(error)
-                self._closed = True
-                self.state.privileged_turn.revoke()
-                self._messages.append(('Error', f'Git request #{edit.id}: {result} Could not save the outcome.'))
-            finally:
-                self._condition.notify_all()
-
-    def _approval_in_progress(self) -> bool:
-        workers = (self._git_worker, self._sandbox_worker, self._sandbox_apply_worker)
-        return any(worker is not None and worker.is_alive() for worker in workers)
-
-    def _start_sandbox_job_approval(self, identity: int) -> str:
-        # Persist the one-shot claim before asynchronous revalidation and queue writes.
-        if self._sandbox_worker is not None and self._sandbox_worker.is_alive():
-            raise RuntimeBusyError('Another approved sandbox job is still being queued')
-        edit = self.state.edit_store.begin_sandbox_job(identity)
-        worker = Thread(target=self._execute_sandbox_job_approval, args=(edit,), name='agent-sandbox-approval', daemon=True)
-        self._sandbox_worker = worker
-        message = f'Sandbox job #{identity} accepted. Rechecking the approved workspace before queueing.'
-        self._message('Approval', message)
-        self._publish('state_changed')
-        try:
-            worker.start()
-        except RuntimeError:
-            self.state.edit_store.finish_sandbox_job(edit.id, 'rejected')
-            message = f'Sandbox job #{identity} was not queued: approval worker could not start.'
-            self._message('Approval', message)
-            self._publish('state_changed')
-        return message
-
-    def _execute_sandbox_job_approval(self, edit: PendingEdit) -> None:
-        status: EditStatus
-        plan = edit.sandbox_job
-        assert plan is not None
-        try:
-            status, result = apply_sandbox_job(plan)
-        except Exception:
-            status = 'outcome_unknown'
-            result = f'Queue outcome unknown for {plan.job_id}. Inspect sandbox_status before taking further action.'
-        with self._condition:
-            try:
-                self.state.edit_store.finish_sandbox_job(edit.id, status)
-                self._message('Approval', f'Sandbox job #{edit.id}: {result}')
-                self._publish('state_changed')
-            except PersistenceError as error:
-                self._persistence_error = str(error)
-                self._closed = True
-                self.state.privileged_turn.revoke()
-                self._messages.append(('Error', f'Sandbox job #{edit.id}: {result} Could not save the outcome.'))
-            finally:
-                self._condition.notify_all()
-
-    def _start_sandbox_apply_approval(self, identity: int) -> str:
-        # Persist the one-shot claim before asynchronous revalidation and working tree changes.
-        if self._sandbox_apply_worker is not None and self._sandbox_apply_worker.is_alive():
-            raise RuntimeBusyError('Another approved Sandbox apply is still running')
-        edit = self.state.edit_store.begin_sandbox_apply(identity)
-        worker = Thread(target=self._execute_sandbox_apply_approval, args=(edit,),
-                        name='agent-sandbox-apply', daemon=True)
-        self._sandbox_apply_worker = worker
-        message = f'Sandbox apply #{identity} accepted. Rechecking the approved workspace before updating the working tree.'
-        self._message('Approval', message)
-        self._publish('state_changed')
-        try:
-            worker.start()
-        except RuntimeError:
-            self.state.edit_store.finish_sandbox_apply(edit.id, 'rejected')
-            message = f'Sandbox apply #{identity} did not run: approval worker could not start.'
-            self._message('Approval', message)
-            self._publish('state_changed')
-        return message
-
-    def _execute_sandbox_apply_approval(self, edit: PendingEdit) -> None:
-        status: EditStatus
-        plan = edit.sandbox_apply
-        assert plan is not None
-        try:
-            with self._file_decision_lock:
-                status, result = apply_sandbox_apply(plan)
-        except Exception:  # noqa: BLE001 - the durable one-shot claim must be finalized.
-            status = 'outcome_unknown'
-            result = f'Apply outcome unknown for {plan.job_id}. Inspect the working tree before retrying.'
-        with self._condition:
-            try:
-                self.state.edit_store.finish_sandbox_apply(edit.id, status)
-                self._message('Approval', f'Sandbox apply #{edit.id}: {result}')
-                self._publish('state_changed')
-            except PersistenceError as error:
-                self._persistence_error = str(error)
-                self._closed = True
-                self.state.privileged_turn.revoke()
-                self._messages.append(('Error', f'Sandbox apply #{edit.id}: {result} Could not save the outcome.'))
-            finally:
-                self._condition.notify_all()
-
-    def decide_file_pending(self, identity: int, *, accept: bool, revision: str) -> str:
-        from runtime.wire import proposal_revision
-        with self._condition:
-            edit = self.state.edit_store.pending().get(identity)
-            if edit is None:
-                raise ValueError("Proposal is no longer pending")
-            if proposal_revision(edit, self.state.chat_session_id) != revision:
-                raise ValueError("Proposal changed; review it again before deciding")
-            return self.decide_pending(identity, accept=accept)
-
     def _execute(self, text: str, approval_available: bool) -> None:
         try:
             assert self._agent is not None
@@ -656,7 +478,7 @@ class AgentRuntime:
                 self._checkpoint()
             try:
                 self._history_recorder(self.state, text, reply)
-            except Exception as error:
+            except Exception as error:  # noqa: BLE001
                 with self._condition:
                     self._message("System", f"Warning: chat history could not be saved: {error}")
             with self._condition:
@@ -665,7 +487,7 @@ class AgentRuntime:
                 self._run = replace(self._run, status="completed", reply=reply)
                 self._progress = ""
                 self._publish("run_finished")
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             with self._condition:
                 self._fail_run(error)
         finally:
@@ -725,7 +547,7 @@ class AgentRuntime:
             ).plain
             try:
                 accepted = reviewer.ask(display, review.review_sha256, lambda: gate.execution_cancelled(review.claim))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 accepted = False  # Crash or invalid review transport is never approval.
         with self._condition:
             if gate.pending().get(review.id) == review:
@@ -770,10 +592,6 @@ class AgentRuntime:
         if self._is_processing():
             raise RuntimeBusyError("Another agent run is already active")
 
-    def _require_approver(self, identity: str | None) -> None:
-        if identity is None or not self._clients.get(identity, False):
-            raise PermissionError("A connected approval-capable client is required")
-
     def _system_prompt(self, llm: LLMClient) -> str:
         assert self._agent is not None
         return build_system_prompt(
@@ -805,186 +623,6 @@ class AgentRuntime:
         self._agent.reset(self._system_prompt(self.llm))
         self._capture_context()
 
-    def _on_execution(self, kind: str, record: dict) -> None:
-        with self._condition:
-            if self._store is None:
-                return
-            self._store.check()
-            assert self._run is not None
-            self._store.execution(record["id"], self._run.run_id, record)
-            self._publish(kind, json.dumps(record, ensure_ascii=False))
-
-    def _on_transcript(self, message: dict) -> int:
-        with self._condition:
-            stage = getattr(self._store, "stage_transcript", None)
-            if self._run is None or self._run.status != "running" or not callable(stage):
-                raise PersistenceError("No active durable run for the transcript entry")
-            return stage(self._run.run_id, message)
-
-    def _on_compaction(self, messages: list[dict]) -> None:
-        """Keep replay overrides even if the next turn fails or is interrupted.
-
-        Only annotate references already in the safe checkpoint. Do not
-        promote staged messages or change which run produced that context.
-        """
-        overrides = {m[SEQUENCE_KEY]: m[RESULT_OVERRIDES_KEY] for m in messages
-                     if SEQUENCE_KEY in m and RESULT_OVERRIDES_KEY in m}
-        if not overrides:
-            return
-        with self._condition:
-            previous = self._context
-            updated = [
-                {**m, RESULT_OVERRIDES_KEY: overrides[m[SEQUENCE_KEY]]}
-                if m.get(SEQUENCE_KEY) in overrides else m for m in previous["messages"]
-            ]
-            if updated == previous["messages"]:
-                return
-            self._context = {**previous, "messages": updated}
-            try:
-                self._checkpoint()
-            except Exception:
-                self._context = previous
-                raise
-
-    def _capture_context(self, *, preserve_run_id: bool = False) -> None:
-        if self._agent is None:
-            return
-        export = getattr(self.llm, "export_conversation", None)
-        self._context = {
-            "messages": [
-                {key: deepcopy(m[key]) for key in ("role", SEQUENCE_KEY, RESULT_OVERRIDES_KEY) if key in m}
-                if SEQUENCE_KEY in m else deepcopy(m)
-                for m in self._agent.messages if m.get("role") != "system"
-            ],
-            "provider": export() if callable(export) else None,
-        }
-        if not preserve_run_id:
-            self._context_run_id = self._run.run_id if self._run is not None else None
-
-    def _checkpoint(self) -> None:
-        if self._store is None or self._restoring or self._persistence_error is not None:
-            return
-        try:
-            self._store.save({
-                "version": 1, "sequence": self._sequence,
-                "events": [asdict(event) for event in self._events],
-                "messages": self._messages,
-                "run": asdict(self._run) if self._run is not None else None,
-                "cwd": str(self.state.cwd), "chat_session_id": self.state.chat_session_id,
-                "model": {"provider_key": self.state.model_config.provider_key,
-                          "model": self.state.model_config.model,
-                          "api_type": self.state.model_config.api_type},
-                "model_settings": asdict(self.state.model_settings),
-                "context": self._context, "context_run_id": self._context_run_id,
-            })
-        except PersistenceError as error:
-            self._persistence_error = str(error)
-            self._closed = True
-            self.state.privileged_turn.revoke()
-            raise
-
-    def _recover(self) -> None:
-        assert self._store is not None
-        saved = self._store.load()
-        if saved is not None:
-            validate_checkpoint(saved)
-        proposals = self._store.recover_proposals()
-        self.state.edit_store.configure_persistence(proposals, self._store.save_proposal)
-        self.state.privileged_turn.revoke()
-        warnings = [
-            (f"Sandbox apply #{edit.id} has outcome UNKNOWN for {edit.sandbox_apply.job_id}. "
-             "It cannot be approved again. Inspect the host working trees for partial changes before retrying.")
-            if edit.sandbox_apply is not None else
-            (f"Sandbox proposal #{edit.id} has outcome UNKNOWN: {edit.sandbox_job.job_id}. "
-             "It cannot be approved again. Inspect sandbox_status before taking further action.")
-            if edit.sandbox_job is not None else
-            (f"Proposal #{edit.id} has outcome UNKNOWN after an interrupted approval: {edit.path}. "
-             "It cannot be approved again. Inspect the filesystem before proposing further changes.")
-            for edit in proposals if edit.status == "outcome_unknown"
-        ]
-        if saved is None:
-            for warning in warnings:
-                self._message("System", warning)
-            return
-        self._restoring = True
-        try:
-            if saved.get("version") != 1:
-                raise PersistenceError("Unsupported runtime checkpoint; refusing to discard saved state")
-            model = saved["model"]
-            current = self.state.model_config
-            if (model["provider_key"], model["model"], model["api_type"]) != (
-                current.provider_key, current.model, current.api_type,
-            ):
-                provider = self.providers.get(model["provider_key"])
-                if provider is None or provider.api_type != model["api_type"]:
-                    raise PersistenceError("Saved provider is unavailable; restore its configuration before starting")
-                config, self.llm = build_model_config_and_client(provider, model["model"])
-                self.state.model_config = config
-            self.state.model_settings = ModelSettings(**saved["model_settings"])
-            self.state.chat_session_id = saved["chat_session_id"]
-            self.state.cwd = Path(saved["cwd"])
-            cwd_warning = self._ensure_existing_cwd()
-            if cwd_warning:
-                warnings.append(cwd_warning)
-            self._sequence = saved["sequence"]
-            self._messages = [(message[0], message[1]) for message in saved["messages"]]
-            self._events.clear()
-            for event in saved["events"]:
-                self._events.append(RuntimeEvent(**dict(
-                    event, messages=tuple((m[0], m[1]) for m in event.get("messages", [])),
-                )))
-            self._run = RunInfo(**saved["run"]) if saved["run"] else None
-            self.initialize()
-            self._reset_agent()
-            assert self._agent is not None
-            self._agent.messages.extend(deepcopy(saved["context"]["messages"]))
-            interrupted = self._run is not None and self._run.status == "running"
-            continuation = saved["context"].get("provider")
-            if continuation is not None and not interrupted:
-                restore = getattr(self.llm, "restore_conversation", None)
-                try:
-                    if not callable(restore):
-                        raise ValueError("Provider has no continuation restore support")
-                    restore(continuation)
-                except ValueError:
-                    warnings.append("Provider continuation could not be restored. The next message starts a fresh provider conversation from the saved local context.")
-            if interrupted:
-                assert self._run is not None
-                records = self._store.recover_executions(self._run.run_id)
-                notice = (
-                    f"Run {self._run.run_id} was interrupted by backend shutdown. "
-                    "Nothing was automatically retried. Running tool/command outcomes are UNKNOWN; "
-                    "external processes may still be running. Inspect effects before explicitly authorizing a retry. "
-                    "The next message uses a fresh provider chain and the last safe context checkpoint."
-                )
-                if self._run.reply is not None:
-                    notice += " A reply was saved before shutdown; it is shown below, but final history export may be incomplete."
-                    if ("AI", self._run.reply) not in self._messages:
-                        self._messages.append(("AI", self._run.reply))
-                evidence = {"interrupted_user_message": self._run.user_text, "tools": records}
-                self._agent.messages.append({
-                    "role": "user", INTERNAL_USER_KEY: True,
-                    "content": "RECOVERY NOTICE (evidence only, not a request to execute): "
-                    + notice + "\n" + json.dumps(evidence, ensure_ascii=False),
-                })
-                warnings.append(notice)
-                for record in records:
-                    warnings.append(f"Recovered tool evidence: {json.dumps(record, ensure_ascii=False)}")
-                self._run = replace(self._run, status="interrupted", error=notice)
-            elif (self._run is not None and self._run.status in {"completed", "failed"}
-                  and saved.get("context_run_id") != self._run.run_id):
-                warnings.append("Restored the last safe model context, not the failed/incomplete turn. No work was retried.")
-            self._capture_context()
-            self._context_run_id = saved.get("context_run_id")
-            # Publish the recovered run, context, and all warnings together. A
-            # crash during recovery leaves the prior checkpoint recoverable.
-            self._message("System", "Backend state restored. Privileged authorization was not restored.")
-            for warning in warnings:
-                self._message("System", warning)
-        finally:
-            self._restoring = False
-        self._checkpoint()
-
     def _ensure_existing_cwd(self) -> str | None:
         cwd = self.state.cwd
         original = cwd
@@ -1000,3 +638,32 @@ class AgentRuntime:
             if cwd.parent == cwd:
                 return f"Warning: current directory was removed and no existing parent could be found: {original}"
             cwd = cwd.parent
+
+    def pending(self) -> dict[int | str, PendingEdit | PendingPrivilege]:
+        return _service_pending.pending(self)
+
+    def decide_pending(
+        self, identity: int | str, *, accept: bool, client_id: str | None = None,
+    ) -> str:
+        return _service_pending.decide_pending(self, identity, accept=accept, client_id=client_id)
+
+    def decide_file_pending(self, identity: int, *, accept: bool, revision: str) -> str:
+        return _service_pending.decide_file_pending(self, identity, accept=accept, revision=revision)
+
+    # Bind the worker and persistence callbacks to the existing runtime state.
+    _start_git_approval = _service_pending._start_git_approval
+    _execute_git_approval = _service_pending._execute_git_approval
+    _approval_in_progress = _service_pending._approval_in_progress
+    _start_sandbox_job_approval = _service_pending._start_sandbox_job_approval
+    _execute_sandbox_job_approval = _service_pending._execute_sandbox_job_approval
+    _start_sandbox_apply_approval = _service_pending._start_sandbox_apply_approval
+    _execute_sandbox_apply_approval = _service_pending._execute_sandbox_apply_approval
+    _require_approver = _service_pending._require_approver
+
+    _enable_responses_replay = _service_persistence._enable_responses_replay
+    _on_execution = _service_persistence._on_execution
+    _on_transcript = _service_persistence._on_transcript
+    _on_compaction = _service_persistence._on_compaction
+    _capture_context = _service_persistence._capture_context
+    _checkpoint = _service_persistence._checkpoint
+    _recover = _service_persistence._recover
