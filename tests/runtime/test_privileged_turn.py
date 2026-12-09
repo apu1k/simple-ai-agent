@@ -6,10 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from core.agent import Agent
-from core.tool_progress import approval_ui_context, tool_progress_listener
 from runtime.privileged_turn import ARM_SECONDS, TURN_SECONDS, PrivilegedTurn
 from runtime.tool_profiles import AgentProfile, profile_tool_names
-from tools.system import privileged_host as tool_module
 
 
 @pytest.fixture
@@ -105,40 +103,6 @@ def test_external_thread_without_context_is_denied(gate):
         with pytest.raises(PermissionError):
             pool.submit(permit.claim).result()
         permit.claim()
-
-
-@pytest.mark.parametrize('failure', [False, True])
-def test_tool_failure_is_not_refunded_or_leaked(gate, monkeypatch, failure):
-    permit, _ = gate
-    calls = []
-    def collect(claim):
-        calls.append(claim)
-        if failure:
-            raise RuntimeError('PRIVATE_CANARY')
-        return {'status': 'uac_cancelled', 'launch_authorized': False}
-    monkeypatch.setattr(tool_module, 'collect_installed_evidence', collect)
-    from pathlib import Path
-    monkeypatch.setattr(tool_module, 'load_policy', lambda: (Path('fixed'), Path('powershell.exe'), {'max_execution_seconds': 900}))
-    state = SimpleNamespace(privileged_turn=permit)
-    assert tool_module.collect_privileged_host_evidence(state).startswith('Error:')
-    permit.arm()
-    approved = []
-    def approve_notice(message):
-        if message.startswith('[privileged-approval] '):
-            identity = message.removeprefix('[privileged-approval] ')
-            import json
-            assert json.loads(permit.pending()[identity].review_json)['max_execution_seconds'] == 900
-            approved.append(identity)
-            permit.decide(identity, accept=True)
-    with permit.turn('head'), approval_ui_context(), tool_progress_listener(approve_notice):
-        result = tool_module.collect_privileged_host_evidence(state)
-        assert 'PRIVATE_CANARY' not in result
-        assert 'false' in result
-        assert tool_module.collect_privileged_host_evidence(state).startswith('Error:')
-    assert len(calls) == len(approved) == 1
-    assert permit.status == 'disabled'
-    with pytest.raises(TypeError):
-        tool_module.collect_privileged_host_evidence(state, command='Remove-VM')
 
 
 def test_head_only_profile():

@@ -12,7 +12,6 @@ import pytest
 
 from runtime import elevated_commands as commands
 from runtime import privileged_host as evidence
-from runtime import privileged_inspection as inspection
 from runtime.privileged_turn import ELEVATED_OPERATION, PrivilegedTurn
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,16 +44,6 @@ def test_general_launcher_preserves_lower_installed_authority(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize('limit', [None, 60, 901, 1800, True, '900'])
-def test_inspection_refuses_missing_or_different_execution_cap(limit):
-    policy = {key: None for key in inspection.FIELDS}
-    policy.update(version=1, max_execution_seconds=limit)
-    if limit is None:
-        del policy['max_execution_seconds']
-    with pytest.raises(evidence.PrivilegedHostError):
-        inspection.validate_policy(policy)
-
-
-@pytest.mark.parametrize('limit', [None, 60, 901, 1800, True, '900'])
 def test_evidence_refuses_legacy_or_different_cap_before_uac(monkeypatch, tmp_path, limit):
     policy = {key: None for key in evidence.FIELDS}
     policy.update(version=1, max_execution_seconds=limit)
@@ -76,7 +65,6 @@ def quote(value):
 @pytest.mark.parametrize('filename,watchdog,general', [
     ('privileged_command_helper.ps1', 'CommandWatchdog', True),
     ('privileged_host_helper.ps1', 'EvidenceWatchdog', False),
-    ('privileged_inspection_helper.ps1', 'InspectionWatchdog', False),
 ])
 def test_native_watchdog_caps_arguments_and_kills_timed_out_parent_and_child(
     tmp_path, filename, watchdog, general,
@@ -153,7 +141,6 @@ Write-Output 'EXECUTION_LIMIT_FIXTURE_PASSED'
 def test_all_launch_sites_clamp_execution_separately_from_turn_deadline():
     command = (ROOT / 'scripts/privileged_command_helper.ps1').read_text()
     evidence_text = (ROOT / 'scripts/privileged_host_helper.ps1').read_text()
-    inspection_text = (ROOT / 'scripts/privileged_inspection_helper.ps1').read_text()
     # The command route now captures/clamps its ORIGINAL window before
     # preparation, not a renewed local millisecond allowance at launch.
     assert '$policy.max_timeout -ne 900' in command
@@ -163,11 +150,9 @@ def test_all_launch_sites_clamp_execution_separately_from_turn_deadline():
     assert command.index('$qpcLimit =') < command.index('$preparation = [CommandWatchdog]::Prepare')
     assert '$answer = [CommandWatchdog]::RunPrepared($preparation,$exe,(Command-Arguments $scriptPath),$request.cwd)' in command
     assert '[Math]::Min($remaining, 900)' in evidence_text
-    assert '[Math]::Min($remaining,900)' in inspection_text
-    assert inspection_text.index('if ($workerExit -eq 124)') < inspection_text.index('$factsPath =')
-    for text in (command, evidence_text, inspection_text):
+    for text in (command, evidence_text):
         assert '900000' in text and 'ArgumentOutOfRangeException' in text
-    for name in ('command', 'host', 'inspection'):
+    for name in ('command', 'host'):
         text = (ROOT / 'scripts' / f'install_privileged_{name}_helper.ps1').read_text()
         assert ('max_timeout=900' in text or 'max_execution_seconds = 900' in text
                 or 'max_execution_seconds=900' in text)

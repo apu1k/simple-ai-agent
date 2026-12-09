@@ -49,8 +49,6 @@ Caddyfile
 !/scripts/restart_agent.ps1
 !/scripts/privileged_host_helper.ps1
 !/scripts/install_privileged_host_helper.ps1
-!/scripts/privileged_inspection_helper.ps1
-!/scripts/install_privileged_inspection_helper.ps1
 !/scripts/privileged_command_helper.ps1
 !/scripts/privileged_command_bootstrap.cs
 !/scripts/install_privileged_command_helper.ps1
