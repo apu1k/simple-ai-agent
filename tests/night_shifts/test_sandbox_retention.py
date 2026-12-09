@@ -6,11 +6,14 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from night_shifts import sandbox_retention as retention
+from night_shifts import sandbox_runner
 from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
 from night_shifts.sandbox_retention import PruneReport, prune_finished_runs
 
@@ -123,6 +126,73 @@ def test_protects_active_cleanup_held_caller_held_and_unknown_runs(sandbox):
     assert all((p / "log").read_bytes() == b"log" for p in [*held, unreviewed])
     assert all((p / "sentinel").read_text() == "untouched" for p in unknown)
     assert not deletable.exists()
+
+
+def test_runner_prunes_only_after_completion_and_keeps_protected_runs(sandbox, monkeypatch):
+    queue, root = sandbox
+    for n in range(35):
+        _job(queue, root, n)
+    # Pending cleanup already protects the old folder but does not yet prevent a claim.
+    held = _job(queue, root, 35, status="failed", cleanup="pending")
+    finishing = _job(queue, root, 36, status="queued", cleanup="pending")
+    active = _job(queue, root, 37, status="queued", cleanup="pending")
+    protected = root / "operator-notes"
+    protected.mkdir()
+    (protected / "log").write_bytes(b"log")
+    runner = sandbox_runner.SandboxRunner(queue, broker=Mock())
+
+    def run_job(job, lease):
+        assert job.job_id == finishing.name
+        assert all((root / _id(n)).exists() for n in range(35))
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute("UPDATE sandbox_jobs SET cleanup_status='unknown' WHERE job_id=?", (held.name,))
+        return "completed", "cleaned", "completed", None
+
+    monkeypatch.setattr(runner, "_run_job", run_job)
+    completed = runner._run_once()
+    assert completed is not None and completed.status == "completed"
+    # The just-finished job counts toward the floor. The 4 oldest are removed,
+    # while the newer 31 plus the just-finished job survive.
+    assert {path.name for path in root.iterdir()} == {
+        *(_id(n) for n in range(4, 35)), finishing.name, held.name, active.name, protected.name,
+    }
+    assert all((path / "log").read_bytes() == b"log" for path in (held, active, protected))
+    assert len(_rows(queue)) == 38
+
+
+def test_runner_retention_failure_cannot_undo_completion(sandbox, monkeypatch):
+    queue, root = sandbox
+    finishing = _job(queue, root, 1, status="queued", cleanup="pending")
+    runner = sandbox_runner.SandboxRunner(queue, broker=Mock())
+    monkeypatch.setattr(runner, "_run_job", Mock(return_value=("completed", "cleaned", "completed", None)))
+    prune = Mock(side_effect=PermissionError("retention unavailable"))
+    monkeypatch.setattr(sandbox_runner, "prune_finished_runs", prune)
+
+    completed = runner._run_once()
+    assert completed is not None and completed.status == "completed"
+    assert completed == queue.get(finishing.name)
+    prune.assert_called_once_with(db_path=queue.path, runs_root=root, keep_finished=32, dry_run=False)
+
+
+@pytest.mark.parametrize("reason", ["custom_name", "custom_parent", "missing_root", "nonterminal"])
+def test_runner_skips_retention_if_not_a_finished_run_at_the_standard_layout(sandbox, monkeypatch, reason):
+    queue, root = sandbox
+    run = _job(queue, root, 0, status="queued", cleanup="pending", on_disk=reason != "missing_root")
+    if reason.startswith("custom"):
+        review = run / "custom" if reason == "custom_name" else root / "custom" / "review"
+        with closing(sqlite3.connect(queue.path)) as db, db:
+            db.execute("UPDATE sandbox_jobs SET review_dir=? WHERE job_id=?", (str(review), run.name))
+    if reason == "nonterminal":
+        job = queue.get(run.name)
+        assert job is not None
+        monkeypatch.setattr(queue, "complete_job", Mock(return_value=replace(job, status="running")))
+    runner = sandbox_runner.SandboxRunner(queue, broker=Mock())
+    monkeypatch.setattr(runner, "_run_job", Mock(return_value=("completed", "cleaned", "completed", None)))
+    prune = Mock()
+    monkeypatch.setattr(sandbox_runner, "prune_finished_runs", prune)
+
+    assert runner._run_once() is not None
+    prune.assert_not_called()
 
 
 def test_audit_only_rows_do_not_use_disk_retention_slots_and_query_is_not_capped(sandbox):

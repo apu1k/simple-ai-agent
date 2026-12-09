@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import os
@@ -32,6 +33,7 @@ import signal
 import socket
 import struct
 import subprocess
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +170,7 @@ class GuestWorkerHandler:
             "platform": platform.platform(),
             "kernel": platform.release(),
             "venv_present": bool(self.venv_bin and self.venv_bin.is_dir()),
+            "capabilities": ["apply_patch_edits", "search_text_scope"],
         }
 
     def _op_list_files(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -225,14 +228,33 @@ class GuestWorkerHandler:
         query = args.get("query")
         if not isinstance(query, str) or not query:
             raise WorkerRpcError("invalid_query", "query must be a non-empty string")
+        path = args.get("path", ".")
+        if not isinstance(path, str) or not path.strip() or ".git" in path.strip().casefold().split("/"):
+            raise WorkerRpcError("invalid_path", "expected a relative search path outside .git")
+        target = self._resolve_in_source(root, path, allow_root=True)
+        if any(part.casefold() == ".git" for part in target.relative_to(root).parts):
+            raise WorkerRpcError("invalid_path", "cannot search .git")
+        pattern = args.get("file_pattern", "*")
+        if (not isinstance(pattern, str) or not pattern.strip() or pattern.casefold() in (".", "..", ".git")
+                or any(char in pattern for char in ("/", "\\", "\x00"))):
+            raise WorkerRpcError("invalid_pattern", "file_pattern must be a filename glob without path components")
+        walk: Iterable[tuple[str, list[str], list[str]]]
+        if target.is_file():
+            walk = [(str(target.parent), [], [target.name])]
+        elif target.is_dir():
+            walk = os.walk(target)
+        else:
+            raise WorkerRpcError("not_found", "search path is not a file or directory")
         max_matches = min(int(args.get("max_matches", 100)), 500)
         matches: list[dict[str, Any]] = []
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = sorted(d for d in dirnames if d not in (".git", "__pycache__", ".venv"))
+        for dirpath, dirnames, filenames in walk:
+            dirnames[:] = sorted(d for d in dirnames if d.casefold() not in (".git", "__pycache__", ".venv"))
             for fname in sorted(filenames):
+                if fname.casefold() == ".git" or not fnmatch.fnmatchcase(fname, pattern):
+                    continue
                 full = Path(dirpath) / fname
                 try:
-                    if full.stat().st_size > 2 * 1024 * 1024:
+                    if full.is_symlink() or not full.is_file() or full.stat().st_size > 2 * 1024 * 1024:
                         continue
                     data = full.read_bytes()
                 except OSError:
@@ -253,10 +275,20 @@ class GuestWorkerHandler:
     def _op_apply_patch(self, args: dict[str, Any]) -> dict[str, Any]:
         _, root = self._get_source(args.get("source"), writable=True)
         target = self._resolve_in_source(root, args.get("path"))
-        find = args.get("find")
-        replace = args.get("replace")
-        if not isinstance(find, str) or not find or not isinstance(replace, str):
-            raise WorkerRpcError("invalid_patch", "find (non-empty) and replace strings required")
+        multi_edit = "edits" in args
+        if multi_edit:
+            if "find" in args or "replace" in args:
+                raise WorkerRpcError("invalid_patch", "supply either edits or find/replace, not both")
+            edits = args["edits"]
+            if not isinstance(edits, list) or not 1 <= len(edits) <= 32:
+                raise WorkerRpcError("invalid_patch", "edits must be a list of 1 to 32 replacements")
+        else:
+            edits = [{"find": args.get("find"), "replace": args.get("replace")}]
+        for edit in edits:
+            if (not isinstance(edit, dict) or edit.keys() != {"find", "replace"}
+                    or not isinstance(edit["find"], str) or not edit["find"]
+                    or not isinstance(edit["replace"], str)):
+                raise WorkerRpcError("invalid_patch", "find (non-empty) and replace strings required")
         if not target.is_file():
             raise WorkerRpcError("not_found", f"file not found: {args.get('path')!r}")
         raw = target.read_bytes()
@@ -264,16 +296,27 @@ class GuestWorkerHandler:
         if expected_sha is not None and _sha256_bytes(raw) != expected_sha:
             raise WorkerRpcError("sha_mismatch", "file content changed before patch")
         text = raw.decode("utf-8")
-        count = text.count(find)
-        if count != 1:
-            raise WorkerRpcError("patch_not_unique", f"expected exactly 1 match for find block, found {count}")
-        updated = text.replace(find, replace, 1).encode("utf-8")
+        for index, edit in enumerate(edits, start=1):
+            find = edit["find"]
+            if multi_edit:
+                start = text.find(find)
+                if start < 0 or text.find(find, start + 1) >= 0:
+                    raise WorkerRpcError("patch_not_unique", f"edit {index}: find must match exactly once")
+            else:
+                count = text.count(find)
+                if count != 1:
+                    raise WorkerRpcError("patch_not_unique", f"expected exactly 1 match for find block, found {count}")
+            text = text.replace(find, edit["replace"], 1)
+        updated = text.encode("utf-8")
         target.write_bytes(updated)
-        return {
+        receipt = {
             "path": target.relative_to(root).as_posix(),
             "sha256": _sha256_bytes(updated),
             "size": len(updated),
         }
+        if multi_edit:
+            receipt["edits_applied"] = len(edits)
+        return receipt
 
     def _op_write_file(self, args: dict[str, Any]) -> dict[str, Any]:
         _, root = self._get_source(args.get("source"), writable=True)

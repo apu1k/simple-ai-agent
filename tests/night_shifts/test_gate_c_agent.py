@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
+from llm.schema import build_tools_list
 from night_shifts import gate_c_agent
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_c_agent import GateCError, GateCProgress, make_gate_c_session
@@ -61,11 +62,27 @@ def _call(name: str, ident: str, **args: Any) -> LLMResponse:
 
 
 @contextmanager
-def _guest(tmp_path: Path) -> Iterator[tuple[FramedSocketTransport, dict[str, Any]]]:
+def _guest(
+    tmp_path: Path, *, legacy: bool = False, requests: list[dict[str, Any]] | None = None,
+) -> Iterator[tuple[FramedSocketTransport, dict[str, Any]]]:
     source = tmp_path / "guest"
     source.mkdir()
     (source / "calc.py").write_bytes(b"return a - b\n")
-    handler = GuestWorkerHandler({"sources": [
+    class TestGuest(GuestWorkerHandler):
+        def handle(self, request: dict[str, Any]) -> dict[str, Any]:
+            if requests is not None:
+                requests.append(request)
+            if legacy:
+                args = request.get("args", {})
+                if (request["op"] == "apply_patch" and "edits" in args
+                        or request["op"] == "search_text" and args.keys() & {"path", "file_pattern"}):
+                    return {"ok": False, "error": {"code": "unsupported_argument"}}
+            response = super().handle(request)
+            if legacy and request["op"] == "hello":
+                del response["data"]["capabilities"]
+            return response
+
+    handler = TestGuest({"sources": [
         {"name": "code", "kind": "git", "access": "writable", "backing_path": str(source)},
         {"name": "reference", "kind": "folder", "access": "read-only", "backing_path": str(source)},
     ]})
@@ -103,6 +120,177 @@ def test_chat_tools_with_signature_and_actual_guest_shell(tmp_path: Path) -> Non
     assert "GATE_C_OK" not in json.dumps(output)
     assert {tool["function"]["name"] for tool in client.tools} == {
         "list_files", "read_file", "search_text", "apply_patch", "write_file", "run_command",
+    }
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_atomic_edits_are_sequential_and_support_baked_guests(tmp_path: Path, legacy: bool) -> None:
+    edits = [{"find": "a - b", "replace": "temp"}, {"find": "temp", "replace": "a + b"}]
+    args = {"source": "code", "path": "calc.py", "edits": edits}
+    client = StructuredClient([_call("apply_patch", "patch", **args), "Done."])
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, legacy=legacy, requests=requests) as (transport, hello):
+        if not legacy:
+            assert hello["capabilities"] == ["apply_patch_edits", "search_text_scope"]
+        assert make_gate_c_session(client=client, task_prompt="repair calc")(transport, hello)["status"] == "completed"
+    result = client.outputs[0][0]
+    assert not result.is_error
+    receipt = json.loads(result.output)
+    assert (receipt["path"], receipt["edits_applied"], receipt["size"]) == ("calc.py", 2, 13)
+    assert (tmp_path / "guest" / "calc.py").read_bytes() == b"return a + b\n"
+    if legacy:
+        assert requests[1:] == [
+            {"op": "read_file", "args": {"source": "code", "path": "calc.py"}},
+            {"op": "write_file", "args": {"source": "code", "path": "calc.py", "content": "return a + b\n"}},
+        ]
+    else:
+        assert requests[1:] == [{"op": "apply_patch", "args": args}]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("second", ["missing", "a", "aa"])
+def test_later_missing_or_ambiguous_edit_leaves_original_bytes(tmp_path: Path, legacy: bool, second: str) -> None:
+    client = StructuredClient([_call("apply_patch", "patch", source="code", path="calc.py", edits=[
+        {"find": "a - b", "replace": "aaa"}, {"find": second, "replace": "xyz"},
+    ]), "Done."])
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, legacy=legacy, requests=requests) as (transport, hello):
+        make_gate_c_session(client=client, task_prompt="repair calc")(transport, hello)
+    result = client.outputs[0][0]
+    assert result.is_error and "edit 2" in result.output
+    assert (tmp_path / "guest" / "calc.py").read_bytes() == b"return a - b\n"
+    assert [request["op"] for request in requests] == ["hello", "read_file" if legacy else "apply_patch"]
+
+
+@pytest.mark.parametrize("read_problem", ["too_large", "truncated", "inconsistent_size", "lossy_decode"])
+def test_legacy_edits_refuse_incomplete_or_lossy_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_problem: str,
+) -> None:
+    client = StructuredClient([_call("apply_patch", "patch", source="code", path="calc.py", edits=[
+        {"find": "a - b", "replace": "a + b"},
+    ]), "Done."])
+    read_file = GuestWorkerHandler._op_read_file
+
+    def read(self: GuestWorkerHandler, args: dict[str, Any]) -> dict[str, Any]:
+        result = read_file(self, args)
+        if read_problem == "truncated":
+            result["truncated"] = True
+        elif read_problem == "inconsistent_size":
+            result["size"] += 1
+        return result
+
+    monkeypatch.setattr(GuestWorkerHandler, "_op_read_file", read)
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, legacy=True, requests=requests) as (transport, hello):
+        target = tmp_path / "guest" / "calc.py"
+        if read_problem == "too_large":
+            target.write_bytes(target.read_bytes() + b"x" * (256 * 1024))
+        elif read_problem == "lossy_decode":
+            # Invalid 3-byte prefix decodes to one 3-byte replacement character.
+            target.write_bytes(target.read_bytes() + bytes.fromhex("f1 80 80"))
+        before = target.read_bytes()
+        make_gate_c_session(client=client, task_prompt="repair calc")(transport, hello)
+    result = client.outputs[0][0]
+    assert result.is_error and "use single apply_patch calls" in result.output
+    assert target.read_bytes() == before
+    assert [request["op"] for request in requests] == ["hello", "read_file"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_scoped_search_filters_on_filename_and_whole_components(tmp_path: Path, legacy: bool) -> None:
+    client = StructuredClient([
+        LLMResponse(None, [
+            NativeToolCall("directory", "search_text", {
+                "source": "code", "query": "match", "path": " src ", "file_pattern": "*.py", "max_matches": 1,
+            }),
+            NativeToolCall("file", "search_text", {
+                "source": "code", "query": "match", "path": "src/two.py",
+            }),
+            NativeToolCall("glob", "search_text", {"source": "code", "query": "match", "file_pattern": "*.txt"}),
+        ]), "Done.",
+    ])
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, legacy=legacy, requests=requests) as (transport, hello):
+        source = tmp_path / "guest"
+        for filename in ("0.py", "src-other/no.py", "src/one.py", "src/two.py", "src/no.PY", "src/three.txt"):
+            path = source / filename
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"match\n")
+        make_gate_c_session(client=client, task_prompt="search files")(transport, hello)
+    expected = [("src/one.py", True), ("src/two.py", False), ("src/three.txt", False)]
+    for result, (match_path, truncated) in zip(client.outputs[0], expected, strict=True):
+        assert not result.is_error
+        assert json.loads(result.output) == {"matches": [{"path": match_path, "line": 1, "text": "match"}],
+                                             "truncated": truncated}
+    if legacy:
+        assert all(rpc["args"] == {"source": "code", "query": "match", "max_matches": 500} for rpc in requests[1:])
+    else:
+        assert requests[1]["args"] == {"source": "code", "query": "match", "path": "src",
+                                       "file_pattern": "*.py", "max_matches": 1}
+
+
+def test_legacy_scope_preserves_guest_truncation(tmp_path: Path) -> None:
+    client = StructuredClient([_call("search_text", "search", source="code", query="match", path="src"), "Done."])
+    with _guest(tmp_path, legacy=True) as (transport, hello):
+        source = tmp_path / "guest"
+        (source / "0.txt").write_bytes(b"match\n" * 500)
+        (source / "src").mkdir()
+        (source / "src" / "yes.txt").write_bytes(b"match\n")
+        make_gate_c_session(client=client, task_prompt="search files")(transport, hello)
+    assert not client.outputs[0][0].is_error
+    assert json.loads(client.outputs[0][0].output) == {"matches": [], "truncated": True}
+
+
+def test_gate_c_rejects_invalid_edits_and_scope_before_dispatch(tmp_path: Path) -> None:
+    bad_patches: list[dict[str, Any]] = [
+        {"find": "x"}, {"edits": []}, {"edits": "no"}, {"edits": [{"find": "x", "replace": ""}] * 33},
+        {"edits": [{"find": "", "replace": ""}]}, {"edits": [{"find": "x", "replace": 1}]},
+        {"edits": [{"find": "x", "replace": "", "typo": 1}]},
+        {"edits": [{"find": "x", "replace": ""}], "find": None, "replace": ""},
+    ]
+    bad_scopes = [{"path": "../elsewhere"}, {"path": "src/.Git/config"}, {"path": "bad\x00path"},
+                  {"file_pattern": "../*.py"}, {"file_pattern": ".git"}, {"file_pattern": "a\x00b"}]
+    calls = [NativeToolCall(f"p{i}", "apply_patch", {"source": "code", "path": "calc.py", **args})
+             for i, args in enumerate(bad_patches)]
+    calls += [NativeToolCall(f"s{i}", "search_text", {"source": "code", "query": "a", **args})
+              for i, args in enumerate(bad_scopes)]
+    client = StructuredClient([LLMResponse(None, calls), "Done."])
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, requests=requests) as (transport, hello):
+        make_gate_c_session(client=client, task_prompt="check validation")(transport, hello)
+    assert len(client.outputs[0]) == len(calls) and all(result.is_error for result in client.outputs[0])
+    assert requests == [{"op": "hello"}]
+
+
+@pytest.mark.parametrize("api_type", ["chat_completions", "responses", "anthropic_messages"])
+def test_tool_schema_exposes_optional_args_without_provider_specific_unions(api_type: str) -> None:
+    tools = build_tools_list(gate_c_agent._registry(), api_type)
+    if api_type == "chat_completions":
+        tools = [tool["function"] for tool in tools]
+    key = "input_schema" if api_type == "anthropic_messages" else "parameters"
+    params = {tool["name"]: tool[key] for tool in tools}
+    patch = params["apply_patch"]
+    assert patch["required"] == ["source", "path"]
+    assert patch["properties"]["find"]["type"] == patch["properties"]["replace"]["type"] == "string"
+    edits = patch["properties"]["edits"]
+    assert (edits["type"], edits["minItems"], edits["maxItems"]) == ("array", 1, 32)
+    assert edits["items"]["required"] == ["find", "replace"]
+    assert edits["items"]["additionalProperties"] is False
+    search = params["search_text"]
+    assert search["required"] == ["source", "query"]
+    assert search["properties"]["path"]["default"] == "."
+    assert search["properties"]["file_pattern"]["default"] == "*"
+
+
+def test_compaction_masks_large_edit_arrays_without_altering_original_arguments() -> None:
+    args = {"source": "code", "path": "calc.py", "edits": [{"find": "BEFORE", "replace": "AFTER" * 1000}]}
+    call = gate_c_agent._assistant_call(NativeToolCall("patch", "apply_patch", args))
+    masked = gate_c_agent._mask_arguments(call)
+    assert json.loads(call["function"]["arguments"]) == args
+    assert len(masked["function"]["arguments"]) < 256
+    assert json.loads(masked["function"]["arguments"]) == {
+        "source": "code", "path": "calc.py",
+        "edits": [{"find": "[Gate C compacted earlier argument]", "replace": "[Gate C compacted earlier argument]"}],
     }
 
 

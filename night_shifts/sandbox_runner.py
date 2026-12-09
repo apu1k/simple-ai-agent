@@ -42,6 +42,7 @@ from night_shifts.sandbox_queue import (
     TerminalCleanup,
     TerminalStatus,
 )
+from night_shifts.sandbox_retention import MIN_KEEP_FINISHED, prune_finished_runs
 from runtime.state import ModelSettings
 
 
@@ -248,8 +249,21 @@ class SandboxRunner:
             return None
         with _Lease(self.queue, job, self.runner_id, self.lease_seconds) as lease:
             status, cleanup, session_status, code = self._run_job(job, lease)
-        return self.queue.complete_job(job.job_id, self.runner_id, status=status, cleanup_status=cleanup,
-                                       session_status=session_status, error_code=code)
+        completed = self.queue.complete_job(job.job_id, self.runner_id, status=status, cleanup_status=cleanup,
+                                            session_status=session_status, error_code=code)
+        try:
+            review = job.request.review_dir
+            if completed.status in ("completed", "failed", "cancelled") and (
+                review.name == "review" and review.parent.name == job.job_id
+            ):
+                runs_root = review.parent.parent
+                if runs_root.is_dir():
+                    prune_finished_runs(db_path=self.queue.path, runs_root=runs_root,
+                                        keep_finished=MIN_KEEP_FINISHED, dry_run=False)
+        except Exception:  # noqa: BLE001, S110
+            # Retention is housekeeping; the terminal queue record is already committed.
+            pass
+        return completed
 
     def run_once(self) -> SandboxJob | None:
         _reject_elevated_host()

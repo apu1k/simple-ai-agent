@@ -7,7 +7,9 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from functools import cached_property
+from hashlib import sha256
 from typing import Any, TypedDict
 
 from core.tool_registry import ToolRegistry, ToolSpec
@@ -29,6 +31,8 @@ class GateCProgress(TypedDict):
 _MAX_ARGS_BYTES = 128 * 1024
 _MAX_REPLY_BYTES = 128 * 1024
 _MAX_TOOL_OUTPUT = 32 * 1024
+_LEGACY_READ_LIMIT = 256 * 1024  # Whole-file limit in the baked worker-v2 guest.
+_MAX_EDITS = 32
 DEFAULT_MAX_STEPS = 48
 DEFAULT_MAX_TOOL_CALLS = 200
 DEFAULT_DEADLINE_SECONDS = 900.0
@@ -55,10 +59,13 @@ def _list_files(source: str, path: str = ".", max_entries: int = 200) -> None: .
 def _read_file(source: str, path: str, start_line: int | None = None, end_line: int | None = None) -> None: ...
 
 
-def _search_text(source: str, query: str, max_matches: int = 100) -> None: ...
+def _search_text(source: str, query: str, max_matches: int = 100, path: str = ".", file_pattern: str = "*") -> None: ...
 
 
-def _apply_patch(source: str, path: str, find: str, replace: str) -> None: ...
+def _apply_patch(
+    source: str, path: str, find: str | None = None, replace: str | None = None,
+    edits: list[dict[str, str]] | None = None,
+) -> None: ...
 
 
 def _write_file(source: str, path: str, content: str) -> None: ...
@@ -78,18 +85,28 @@ def _registry() -> ToolRegistry:
     source = "Name of an approved workspace source."
     path = "Slash-separated path relative to the source root."
     root = {"type": "string", "description": path, "default": "."}
+    find = {"type": "string", "description": "Unique nonempty text to replace."}
+    replace = {"type": "string", "description": "Replacement text, possibly empty."}
+    edits = {
+        "type": "array", "default": None, "minItems": 1, "maxItems": _MAX_EDITS,
+        "description": "Apply these edits in order, writing only if all matches are unique.",
+        "items": {"type": "object", "required": ["find", "replace"], "additionalProperties": False,
+                  "properties": {"find": find, "replace": replace}},
+    }
     specs = (
         ToolSpec("list_files", _list_files, "List files within a source.",
                  {"source": source, "path": root, "max_entries": _integer("Result limit.", 500, 200)}),
         ToolSpec("read_file", _read_file, "Read a UTF-8 file or inclusive line range.",
                  {"source": source, "path": path, "start_line": _integer("First line.", 10**7, None),
                   "end_line": _integer("Last line.", 10**7, None)}),
-        ToolSpec("search_text", _search_text, "Search a source for literal text.",
-                 {"source": source, "query": "Nonempty literal needle.",
+        ToolSpec("search_text", _search_text, "Search a source, directory or single file for literal text.",
+                 {"source": source, "query": "Nonempty literal needle.", "path": root,
+                  "file_pattern": {"type": "string", "description": "Glob matched against filenames.", "default": "*"},
                   "max_matches": _integer("Result limit.", 500, 100)}),
-        ToolSpec("apply_patch", _apply_patch, "Replace one exact match in a writable file.",
-                 {"source": source, "path": path, "find": "Unique nonempty text to replace.",
-                  "replace": "Replacement text, possibly empty."}),
+        ToolSpec("apply_patch", _apply_patch,
+                 "Replace exact matches in a writable file. Supply either find and replace, or edits (not both).",
+                 {"source": source, "path": path, "find": {**find, "default": None},
+                  "replace": {**replace, "default": None}, "edits": edits}),
         ToolSpec("write_file", _write_file, "Create or replace a UTF-8 file in a writable source.",
                  {"source": source, "path": path, "content": "Complete new contents."}),
         ToolSpec("run_command", _run_command, "Run a build or check in the offline Linux guest.",
@@ -112,13 +129,53 @@ def _clip(text: str, limit: int) -> str:
     return raw[:limit - len(_TRUNCATED)].decode("utf-8", errors="ignore") + _TRUNCATED
 
 
+def _string_arg(value: object, key: str, *, allow_blank: bool = False) -> str:
+    if not isinstance(value, str) or "\x00" in value:
+        raise ValueError(f"{key} must be a string without NUL")
+    value.encode("utf-8")  # Refuse lone surrogates before using the transport.
+    if not allow_blank and not value.strip():
+        raise ValueError(f"{key} must not be empty")
+    return value
+
+
+def _patch_arguments(raw: dict[str, Any]) -> dict[str, Any]:
+    if "edits" not in raw:
+        return {"find": _string_arg(raw.get("find"), "find"),
+                "replace": _string_arg(raw.get("replace"), "replace", allow_blank=True)}
+    if "find" in raw or "replace" in raw:
+        raise ValueError("supply either edits or find/replace, not both")
+    edits = raw["edits"]
+    if not isinstance(edits, list) or not 1 <= len(edits) <= _MAX_EDITS:
+        raise ValueError(f"edits must be a list of 1 to {_MAX_EDITS} replacements")
+    for edit in edits:
+        if not isinstance(edit, dict) or edit.keys() != {"find", "replace"}:
+            raise ValueError("each edit must contain find and replace only")
+        if not _string_arg(edit["find"], "find", allow_blank=True):
+            raise ValueError("find must not be empty")
+        _string_arg(edit["replace"], "replace", allow_blank=True)
+    return {"edits": edits}
+
+
+def _search_path_parts(path: str) -> tuple[str, ...]:
+    if path == ".":
+        return ()
+    parts = tuple(path.split("/"))
+    if ("\\" in path or "\x00" in path or re.match(r"[a-zA-Z]:", path)
+            or any(part.casefold() in ("", ".", "..", ".git") for part in parts)):
+        raise ValueError("invalid_path: expected a relative search path outside .git")
+    return parts
+
+
 def _arguments(spec: ToolSpec, raw: object, access: dict[str, str]) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.keys() - spec.parameters.keys():
         raise ValueError("unexpected tool arguments")
     if len(_json(raw)) > _MAX_ARGS_BYTES:
         raise ValueError("tool arguments exceed the byte limit")
-    args: dict[str, Any] = {}
+    patch = spec.name == "apply_patch"
+    args = _patch_arguments(raw) if patch else {}
     for key, schema in spec.parameters.items():
+        if patch and key in {"find", "replace", "edits"}:
+            continue
         if isinstance(schema, dict) and schema["type"] == "integer":
             value = raw.get(key, schema["default"])
             if value is None and schema["default"] is None:
@@ -127,11 +184,7 @@ def _arguments(spec: ToolSpec, raw: object, access: dict[str, str]) -> dict[str,
                 raise ValueError(f"{key} must be an integer between {schema['minimum']} and {schema['maximum']}")
         else:
             value = raw.get(key, schema.get("default") if isinstance(schema, dict) else None)
-            if not isinstance(value, str) or "\x00" in value:
-                raise ValueError(f"{key} must be a string without NUL")
-            value.encode("utf-8")  # Refuse lone surrogates before using the transport.
-            if key not in {"content", "replace"} and not value.strip():
-                raise ValueError(f"{key} must not be empty")
+            value = _string_arg(value, key, allow_blank=key == "content")
         args[key] = value
     if args["source"] not in access:
         raise ValueError("unknown workspace source")
@@ -139,6 +192,12 @@ def _arguments(spec: ToolSpec, raw: object, access: dict[str, str]) -> dict[str,
         raise ValueError("read_only_source: operation requires a writable source")
     if args.get("start_line", 1) > args.get("end_line", 10**7):
         raise ValueError("start_line must not exceed end_line")
+    if spec.name == "search_text":
+        args["path"] = args["path"].strip()  # Match the guest jail's normalization.
+        _search_path_parts(args["path"])
+        pattern = args["file_pattern"]
+        if "/" in pattern or "\\" in pattern or pattern.casefold() in (".", "..", ".git"):
+            raise ValueError("file_pattern must be a filename glob without path components")
     return args
 
 
@@ -155,9 +214,92 @@ def _assistant_call(call: NativeToolCall) -> dict[str, Any]:
     return value
 
 
+def _request(
+    transport: FramedSocketTransport, op: str, args: dict[str, Any], timeout: float,
+) -> tuple[bool, dict[str, Any]]:
+    # Let transport failures abort the session: the response stream may be out of sync.
+    response = transport.request_json({"op": op, "args": args}, timeout_seconds=timeout)
+    succeeded = response.get("ok")
+    payload = response.get("data" if succeeded is True else "error")
+    if type(succeeded) is not bool or not isinstance(payload, dict):
+        raise GateCError("Guest returned an invalid tool response.")
+    return succeeded, payload
+
+
+def _legacy_apply_edits(
+    transport: FramedSocketTransport, args: dict[str, Any], timeout: float, deadline: float,
+    cancellation_requested: Callable[[], bool] | None,
+) -> tuple[bool, dict[str, Any]]:
+    locator = {"source": args["source"], "path": args["path"]}
+    succeeded, read = _request(transport, "read_file", locator, timeout)
+    incomplete = {"code": "incomplete_read",
+                  "message": "Cannot apply edits without a complete UTF-8 file read; use single apply_patch calls."}
+    if not succeeded:
+        return False, incomplete if read.get("code") == "file_too_large" else read
+    text, size = read.get("content"), read.get("size")
+    if (read.get("truncated", False) is not False or not isinstance(text, str)
+            or type(size) is not int or not 0 <= size <= _LEGACY_READ_LIMIT or len(text) > size):
+        return False, incomplete
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False, incomplete
+    # Legacy read_file decodes with replacement; its digest can detect even a
+    # lossy decode that happened to preserve the byte count.
+    if len(raw) != size or ("sha256" in read and read["sha256"] != sha256(raw).hexdigest()):
+        return False, incomplete
+
+    edits = args["edits"]
+    for index, edit in enumerate(edits, start=1):
+        find = edit["find"]
+        start = text.find(find)
+        if start < 0 or text.find(find, start + 1) >= 0:
+            return False, {"code": "patch_not_unique", "message": f"edit {index}: find must match exactly once"}
+        text = text.replace(find, edit["replace"], 1)
+    if cancellation_requested is not None and cancellation_requested():
+        return False, {"code": "cancelled", "message": "Patch cancelled before writing."}
+    timeout = min(30.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return False, {"code": "timed_out", "message": "Gate C session deadline expired before writing."}
+    succeeded, receipt = _request(transport, "write_file", {**locator, "content": text}, timeout)
+    if not succeeded:
+        return False, receipt
+    return True, {"path": args["path"], "edits_applied": len(edits), "size": len(text.encode("utf-8"))}
+
+
+def _legacy_search(
+    transport: FramedSocketTransport, args: dict[str, Any], timeout: float,
+) -> tuple[bool, dict[str, Any]]:
+    scope = _search_path_parts(args["path"])
+    pattern, limit = args["file_pattern"], args["max_matches"]
+    filtering = bool(scope) or pattern != "*"
+    succeeded, payload = _request(transport, "search_text", {
+        "source": args["source"], "query": args["query"], "max_matches": 500 if filtering else limit,
+    }, timeout)
+    if not succeeded or not filtering:
+        return succeeded, payload
+    matches = payload.get("matches")
+    if not isinstance(matches, list):
+        raise GateCError("Guest returned invalid search matches.")
+    filtered = []
+    for match in matches:
+        if not isinstance(match, dict) or not isinstance(match.get("path"), str):
+            raise GateCError("Guest returned an invalid search match.")
+        try:
+            parts = _search_path_parts(match["path"])
+        except ValueError:
+            continue
+        # Compare whole path components; `src` does not include `src-other`.
+        # Match case-sensitively, as fnmatch does on the Linux guest.
+        if parts and parts[:len(scope)] == scope and fnmatchcase(parts[-1], pattern):
+            filtered.append(match)
+    return True, {"matches": filtered[:limit], "truncated": bool(payload.get("truncated")) or len(filtered) > limit}
+
+
 def _invoke(
     transport: FramedSocketTransport, registry: ToolRegistry, call: NativeToolCall,
-    access: dict[str, str], deadline: float,
+    access: dict[str, str], deadline: float, capabilities: set[str],
+    cancellation_requested: Callable[[], bool] | None,
 ) -> NativeToolOutput:
     spec = registry.get(call.name)
     if spec is None:
@@ -178,13 +320,12 @@ def _invoke(
     if timeout <= 0:
         return NativeToolOutput(call.id, "Gate C session deadline expired.", is_error=True)
 
-    # Do not recover from a broken or timed-out exchange: the response stream can
-    # be out of sync. Let Gate B's finally block destroy the sandbox instead.
-    response = transport.request_json({"op": call.name, "args": args}, timeout_seconds=timeout)
-    succeeded = response.get("ok")
-    payload = response.get("data" if succeeded is True else "error")
-    if type(succeeded) is not bool or not isinstance(payload, dict):
-        raise GateCError("Guest returned an invalid tool response.")
+    if call.name == "apply_patch" and "edits" in args and "apply_patch_edits" not in capabilities:
+        succeeded, payload = _legacy_apply_edits(transport, args, timeout, deadline, cancellation_requested)
+    elif call.name == "search_text" and "search_text_scope" not in capabilities:
+        succeeded, payload = _legacy_search(transport, args, timeout)
+    else:
+        succeeded, payload = _request(transport, call.name, args, timeout)
     try:
         output = _clip(_json(payload), _MAX_TOOL_OUTPUT)
     except (TypeError, ValueError, RecursionError) as exc:
@@ -250,6 +391,10 @@ def _mask_arguments(call: dict[str, Any]) -> dict[str, Any]:
     for field in fields:
         if isinstance(args.get(field), str) and len(_json(args[field])) > len(_json(_MASKED_ARGUMENT)):
             args[field] = _MASKED_ARGUMENT
+    if name == "apply_patch" and isinstance(args.get("edits"), list):
+        masked_edits = [{"find": _MASKED_ARGUMENT, "replace": _MASKED_ARGUMENT}]
+        if len(_json(args["edits"])) > len(_json(masked_edits)):
+            args["edits"] = masked_edits
     condensed = _json(args)
     if len(condensed) >= len(raw):
         return call
@@ -340,6 +485,10 @@ def make_gate_c_session(
         raise ValueError("task prompt must be nonempty UTF-8 and at most 32 KiB")
     registry = _registry()
     schema = build_tools_list(registry, client.api_type)
+    if client.api_type == "responses":
+        # Do not let Responses normalize optional parameters to required ones.
+        for tool in schema:
+            tool["strict"] = False
     structured = client.supports_native_tool_outputs
     reset = getattr(client, "reset_conversation", None) if structured else None
     can_compact = compact_trigger_bytes > 0 and (not structured or callable(reset))
@@ -352,6 +501,8 @@ def make_gate_c_session(
             raise GateCError("Gate C session callbacks cannot be reused.")
         used = True
         sources, access = _workspace(hello)
+        advertised = hello.get("capabilities")
+        capabilities = {cap for cap in advertised if isinstance(cap, str)} if isinstance(advertised, list) else set()
         deadline = time.monotonic() + deadline_seconds
         configure_limits = getattr(client, "configure_worker_limits", None)
         if callable(configure_limits):
@@ -486,7 +637,7 @@ def make_gate_c_session(
                 if time.monotonic() >= deadline:
                     return finish("timed_out")
                 started = time.monotonic()
-                output = _invoke(transport, registry, call, access, deadline)
+                output = _invoke(transport, registry, call, access, deadline, capabilities, cancellation_requested)
                 pending.append(output)
                 # No tool argument or result values in the audit log.
                 audit.append({"step": steps, "tool": call.name if call.name in registry else "unknown",

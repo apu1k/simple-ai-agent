@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -75,11 +76,48 @@ def _redact(text: str) -> str:
     return text.replace(token, "[redacted]") if token else text
 
 
+def _import_failure(message: str, *, stderr: str | bytes | None, stdout: str | bytes | None) -> RuntimeReloadError:
+    details = [message]
+    for label, stream in (("stderr", stderr), ("stdout", stdout)):
+        if isinstance(stream, bytes):  # TimeoutExpired can carry bytes even in text mode.
+            stream = stream.decode(errors="replace")
+        text = _redact(stream or "").strip()
+        if len(text) > 1500:
+            text = f"{text[:500]}\n[truncated]\n{text[-1000:]}"
+        if text:
+            details.append(f"{label}: {text}")
+    return RuntimeReloadError("\n".join(details))
+
+
+def _check_python_imports(
+    root: Path, platform_name: str, run: Callable[..., subprocess.CompletedProcess[str]],
+) -> None:
+    venv_python = root / (".venv/Scripts/python.exe" if platform_name == "nt" else ".venv/bin/python")
+    try:
+        python_exe = str(venv_python) if venv_python.is_file() else sys.executable
+        result = run(
+            [python_exe, "-c", "import runtime.server, adapters.textual.app"],
+            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired as error:
+        raise _import_failure("Python import smoke check timed out after 15 seconds; reload aborted.",
+                              stderr=error.stderr, stdout=error.stdout) from None
+    except OSError as error:
+        raise RuntimeReloadError(_redact(f"Cannot run the Python import smoke check: {error}")) from None
+    if result.returncode:
+        raise _import_failure(f"Python import smoke check failed (exit {result.returncode}); reload aborted.",
+                              stderr=result.stderr, stdout=result.stdout)
+
+
 def run_reload_check(
     runtime: object, *, root: Path | None = None, platform_name: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    smoke_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
     root = check_reload_preflight(runtime, root=root, platform_name=platform_name)
+    # Keep the PowerShell runner contract independent of the Python subprocess.
+    _check_python_imports(root, platform_name or os.name, subprocess.run if smoke_runner is None else smoke_runner)
     run = subprocess.run if runner is None else runner
     try:
         result = run(
@@ -104,9 +142,10 @@ def trigger_runtime_reload(
     runtime: object, *, root: Path | None = None, platform_name: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     spawner: Callable[..., object] | None = None,
+    smoke_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
 ) -> str:
     root = _project_path(root)
-    summary = run_reload_check(runtime, root=root, platform_name=platform_name, runner=runner)
+    summary = run_reload_check(runtime, root=root, platform_name=platform_name, runner=runner, smoke_runner=smoke_runner)
     logs = root / "logs"
     prefix = f"runtime-reload-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}"
     out_path = logs / f"{prefix}.out.log"

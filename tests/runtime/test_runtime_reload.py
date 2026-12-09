@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, get_ident
@@ -111,11 +112,61 @@ def test_preflight_returns_the_project_root(remote, root, tmp_path, monkeypatch)
     assert check_reload_preflight(remote, root=Path(root.name), platform_name="nt") == root
 
 
-def test_run_reload_check_uses_hidden_powershell_and_redacts_output(remote, root, monkeypatch):
+@pytest.fixture
+def smoke_runner():
+    return Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+
+
+@pytest.mark.parametrize("has_venv", [True, False])
+def test_import_smoke_check_precedes_powershell(remote, root, monkeypatch, smoke_runner, has_venv):
+    venv = root / ".venv" / "Scripts" / "python.exe"
+    if has_venv:
+        venv.parent.mkdir(parents=True)
+        venv.touch()
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "run", smoke_runner)
+
+    def powershell(*args, **kwargs):
+        smoke_runner.assert_called_once_with(
+            [str(venv) if has_venv else sys.executable, "-c", "import runtime.server, adapters.textual.app"],
+            cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+            timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return subprocess.CompletedProcess([], 0, "Preflight passed.", "")
+
+    runner = Mock(side_effect=powershell)
+    assert run_reload_check(remote, root=root, platform_name="nt", runner=runner) == "Preflight passed."
+    runner.assert_called_once()
+
+
+@pytest.mark.parametrize("times_out", [False, True])
+def test_import_failure_aborts_before_powershell_or_spawn(remote, root, monkeypatch, times_out):
+    monkeypatch.setenv("AI_AGENT_TOKEN", TOKEN)
+    stdout = f"starting imports {TOKEN}"
+    stderr = f"{TOKEN}\n{'x' * 4000}\nSyntaxError: invalid syntax"
+    if times_out:
+        smoke_runner = Mock(side_effect=subprocess.TimeoutExpired([], 15, stdout.encode(), stderr.encode()))
+    else:
+        smoke_runner = Mock(return_value=subprocess.CompletedProcess([], 1, stdout, stderr))
+    runner, spawner = Mock(), Mock()
+    with pytest.raises(RuntimeReloadError, match="Python import smoke check") as error:
+        trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner,
+                               smoke_runner=smoke_runner)
+    message = str(error.value)
+    assert ("timed out after 15 seconds" if times_out else "exit 1") in message
+    assert "SyntaxError: invalid syntax" in message and "stdout: starting imports" in message
+    assert "[truncated]" in message and len(message) < 2000
+    assert TOKEN not in message and message.count("[redacted]") == 2
+    runner.assert_not_called()
+    spawner.assert_not_called()
+    assert not (root / "logs").exists()
+
+
+def test_run_reload_check_uses_hidden_powershell_and_redacts_output(remote, root, monkeypatch, smoke_runner):
     monkeypatch.setenv("AI_AGENT_TOKEN", TOKEN)
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     runner = Mock(return_value=subprocess.CompletedProcess([], 0, f" Verified {TOKEN} \r\n", ""))
-    assert run_reload_check(remote, root=root, platform_name="nt", runner=runner) == "Verified [redacted]"
+    assert run_reload_check(remote, root=root, platform_name="nt", runner=runner, smoke_runner=smoke_runner) == "Verified [redacted]"
     runner.assert_called_once_with(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
          str(root / "scripts" / "restart_agent.ps1"), "-CheckOnly"],
@@ -124,11 +175,11 @@ def test_run_reload_check_uses_hidden_powershell_and_redacts_output(remote, root
     )
 
 
-def test_run_reload_check_reports_nonzero_exit_and_redacts_both_streams(remote, root, monkeypatch):
+def test_run_reload_check_reports_nonzero_exit_and_redacts_both_streams(remote, root, monkeypatch, smoke_runner):
     monkeypatch.setenv("AI_AGENT_TOKEN", TOKEN)
     runner = Mock(return_value=subprocess.CompletedProcess([], 1, f"Restart stopped: port occupied {TOKEN}", TOKEN))
     with pytest.raises(RuntimeReloadError, match=r"exit 1[\s\S]*port occupied") as error:
-        run_reload_check(remote, root=root, platform_name="nt", runner=runner)
+        run_reload_check(remote, root=root, platform_name="nt", runner=runner, smoke_runner=smoke_runner)
     assert TOKEN not in str(error.value)
     assert str(error.value).count("[redacted]") == 2
 
@@ -137,24 +188,26 @@ def test_run_reload_check_reports_nonzero_exit_and_redacts_both_streams(remote, 
     (subprocess.TimeoutExpired([], 25, output=TOKEN), "timed out after 25 seconds"),
     (FileNotFoundError(f"PowerShell not found: {TOKEN}"), "Cannot run the PowerShell reload check"),
 ])
-def test_run_reload_check_reports_launch_errors(remote, root, monkeypatch, failure, message):
+def test_run_reload_check_reports_launch_errors(remote, root, monkeypatch, failure, message, smoke_runner):
     monkeypatch.setenv("AI_AGENT_TOKEN", TOKEN)
     with pytest.raises(RuntimeReloadError, match=message) as error:
-        run_reload_check(remote, root=root, platform_name="nt", runner=Mock(side_effect=failure))
+        run_reload_check(remote, root=root, platform_name="nt", runner=Mock(side_effect=failure),
+                         smoke_runner=smoke_runner)
     assert TOKEN not in str(error.value)
 
 
-def test_trigger_does_not_spawn_or_create_logs_if_check_fails(remote, root):
+def test_trigger_does_not_spawn_or_create_logs_if_check_fails(remote, root, smoke_runner):
     runner = Mock(return_value=subprocess.CompletedProcess([], 1, "Another local restart is already in progress.", ""))
     spawner = Mock()
     with pytest.raises(RuntimeReloadError, match="already in progress"):
-        trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner)
+        trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner,
+                               smoke_runner=smoke_runner)
     assert runner.call_args.args[0][-1] == "-CheckOnly"
     spawner.assert_not_called()
     assert not (root / "logs").exists()
 
 
-def test_trigger_checks_then_spawns_with_hidden_flags_and_log_files(remote, root, monkeypatch):
+def test_trigger_checks_then_spawns_with_hidden_flags_and_log_files(remote, root, monkeypatch, smoke_runner):
     monkeypatch.setenv("AI_AGENT_TOKEN", TOKEN)
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
@@ -174,7 +227,8 @@ def test_trigger_checks_then_spawns_with_hidden_flags_and_log_files(remote, root
         stderr.write(b"err")
 
     spawner = Mock(side_effect=spawn)
-    message = trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner)
+    message = trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner,
+                               smoke_runner=smoke_runner)
     spawner.assert_called_once()
     for stream, extension, content in (("stdout", "out", b"out"), ("stderr", "err", b"err")):
         handle = spawner.call_args.kwargs[stream]
@@ -188,11 +242,12 @@ def test_trigger_checks_then_spawns_with_hidden_flags_and_log_files(remote, root
     assert "Refresh your browser" in message
 
 
-def test_trigger_reports_spawn_error_and_closes_log_handles(remote, root):
+def test_trigger_reports_spawn_error_and_closes_log_handles(remote, root, smoke_runner):
     runner = Mock(return_value=subprocess.CompletedProcess([], 0, "Backend verified.", ""))
     spawner = Mock(side_effect=PermissionError("spawn refused"))
     with pytest.raises(RuntimeReloadError, match="spawn refused"):
-        trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner)
+        trigger_runtime_reload(remote, root=root, platform_name="nt", runner=runner, spawner=spawner,
+                               smoke_runner=smoke_runner)
     assert spawner.call_args.kwargs["stdout"].closed
     assert spawner.call_args.kwargs["stderr"].closed
 
