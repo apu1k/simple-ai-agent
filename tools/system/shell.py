@@ -12,27 +12,29 @@ import subprocess
 
 from tools._base import tool
 
-MAX_TIMEOUT = 30
+MAX_TIMEOUT = 120
 MAX_OUTPUT_BYTES = 50_000
 
 if os.name == "nt":
     STANDALONE_COMMANDS = frozenset([
         "python", "python3",
         "pip", "pip3",
-        "ruff", "mypy", "pytest",
+        "ruff", "mypy", "pytest", "rg",
         "where",
     ])
 else:
     STANDALONE_COMMANDS = frozenset([
         "python", "python3",
         "pip", "pip3",
-        "ruff", "mypy", "pytest",
+        "ruff", "mypy", "pytest", "rg",
         "cat", "head", "tail", "wc", "which",
         "echo", "env", "date", "df", "free",
     ])
 
 COMMANDS_WITH_SUBCOMMANDS = {
-    "git": frozenset(["status", "diff", "log", "show"]),
+    "git": frozenset([
+        "status", "diff", "log", "show", "rev-parse", "ls-files", "grep", "merge-base",
+    ]),
 }
 
 ARGS_ERROR = "Error: 'args' must be a list of strings or a JSON-encoded list of strings."
@@ -104,7 +106,7 @@ def _normalize_args(args) -> list[str] | str:
         },
         "timeout": {
             "type": "integer",
-            "description": "Maximum execution time in seconds (1-30).",
+            "description": f"Maximum execution time in seconds (1-{MAX_TIMEOUT}).",
             "minimum": 1,
             "maximum": MAX_TIMEOUT,
             "default": 30,
@@ -116,7 +118,7 @@ def _normalize_args(args) -> list[str] | str:
         "input": {"command": "git", "args": ["status"], "timeout": 10},
     },
 )
-def run_shell_command(state, command: str, args: list[str] = None, timeout: int = 30) -> str:
+def run_shell_command(state, command: str, args: list[str] | None = None, timeout: int = 30) -> str:
     if not isinstance(command, str) or not command.strip():
         return "Error: 'command' must be a non-empty string."
 
@@ -175,6 +177,8 @@ def run_shell_command(state, command: str, args: list[str] = None, timeout: int 
     try:
         result = subprocess.run(
             run_command,
+            shell=False,
+            check=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=False,
@@ -188,7 +192,7 @@ def run_shell_command(state, command: str, args: list[str] = None, timeout: int 
         return f"Error: Command '{cmd_base}' not found in PATH."
     except PermissionError:
         return f"Error: Permission denied running '{cmd_base}'."
-    except Exception as e:
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
         return f"Error: Failed to run command: {e}"
 
     # 4. Combine and check size

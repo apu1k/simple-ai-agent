@@ -6,19 +6,21 @@ Tests for tools/fs/read.py: pwd, ls, cd, and read_file.
 
 import sys
 import types
-
-import pytest
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
+
+from core.tool_registry import registry
 from editing.store import EditStore
-from tools.fs.read import pwd, ls, cd, read_file
+from llm.schema import build_tools_list
+from tools.fs.read import cd, ls, pwd, read_file
 
 
 @dataclass
 class FakeState:
     cwd: Path
-    edit_store: EditStore = None
+    edit_store: EditStore | None = None
 
     def __post_init__(self):
         if self.edit_store is None:
@@ -97,6 +99,31 @@ def test_read_file_returns_content(tmp_path):
     state = make_state(tmp_path)
     (tmp_path / "hello.txt").write_text("hello world", encoding="utf-8")
     assert read_file(state, "hello.txt") == "hello world"
+
+
+@pytest.mark.parametrize("api_type,schema_key", [
+    ("chat_completions", "parameters"),
+    ("responses", "parameters"),
+    ("anthropic_messages", "input_schema"),
+])
+def test_read_file_schema_has_optional_line_parameters(api_type, schema_key):
+    [definition] = build_tools_list(registry.select(("read_file",)), api_type)
+    schema = definition.get("function", definition)[schema_key]
+
+    assert schema["required"] == ["path"]
+    for name in ("start_line", "end_line"):
+        assert schema["properties"][name]["type"] == "integer"
+        assert "default" not in schema["properties"][name]
+    assert schema["properties"]["show_line_numbers"]["default"] is False
+
+
+def test_read_file_line_numbers_preserve_blank_lines_and_missing_final_newline(tmp_path):
+    state = make_state(tmp_path)
+    (tmp_path / "numbered.txt").write_bytes(b"first\r\n\r\nlast")
+
+    assert read_file(state, "numbered.txt", show_line_numbers=True) == "1: first\n2: \n3: last"
+    assert read_file(state, "numbered.txt", show_line_numbers="false") == "first\n\nlast"
+    assert read_file(state, "numbered.txt", start_line=2, show_line_numbers="true") == "2: \n3: last"
 
 
 def test_read_file_error_missing(tmp_path):
@@ -206,6 +233,10 @@ def test_read_file_pdf_returns_markdown_with_page_separators(tmp_path, monkeypat
     assert "## Page Two" in result
     assert "content two" in result
 
+    numbered = read_file(state, "doc.pdf", show_line_numbers=True)
+    assert "[Total extracted Markdown lines: 9]\n\n1: --- Page 1 ---\n2: \n3: # Page One" in numbered
+    assert numbered.endswith("8: ## Page Two\n9: content two\n")
+
 
 def test_read_file_pdf_line_range_returns_selected_markdown_lines(tmp_path, monkeypatch):
     state = make_state(tmp_path)
@@ -235,6 +266,10 @@ def test_read_file_pdf_line_range_returns_selected_markdown_lines(tmp_path, monk
     assert "bravo\ncharlie" in result
     assert "alpha" not in result
     assert "delta" not in result
+
+    numbered = read_file(state, "doc.pdf", start_line=4, end_line=5, show_line_numbers=True)
+    assert "[Showing extracted Markdown lines 4-5 of 6]" in numbered
+    assert numbered.endswith("\n\n4: bravo\n5: charlie\n")
 
 
 def test_read_file_pdf_line_range_start_beyond_extracted_markdown(tmp_path, monkeypatch):

@@ -13,7 +13,6 @@ from pathlib import Path
 import tools.fs._shared as _s
 from tools._base import tool
 
-
 # ---------------------------------------------------------------------------
 # pwd
 # ---------------------------------------------------------------------------
@@ -77,7 +76,7 @@ def ls(state, path=".") -> str:
 
     except PermissionError:
         return f"Error: Permission denied: {directory}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Return a tool error to the caller.
         return f"Error: Failed to list directory '{directory}': {e}"
 
 
@@ -105,7 +104,7 @@ def cd(state, path: str) -> str:
 
     except PermissionError:
         return f"Error: Permission denied: {directory}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Return a tool error to the caller.
         return f"Error: Failed to change directory to '{directory}': {e}"
 
 
@@ -141,12 +140,12 @@ def _import_pdf_dependencies():
     Returns (pymupdf4llm, fitz, error).
     """
     try:
-        import pymupdf4llm
+        import pymupdf4llm  # type: ignore[import-untyped]
     except ImportError:
         return None, None, _pdf_dependency_error()
 
     try:
-        import fitz
+        import fitz  # type: ignore[import-untyped]
     except ImportError:
         try:
             import pymupdf as fitz
@@ -216,7 +215,7 @@ def _extract_pdf_markdown(file_path: Path) -> tuple[str | None, str | None]:
 
         markdown = "\n\n".join(page_chunks).strip()
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Convert third-party extraction errors.
         return None, _pdf_exception_error(file_path, e)
 
     if not markdown:
@@ -230,7 +229,7 @@ def _extract_pdf_markdown(file_path: Path) -> tuple[str | None, str | None]:
 
 
 def _slice_markdown_lines(
-    markdown: str,
+    lines: list[str],
     start_line: int,
     end_line: int | None,
     file_path: Path,
@@ -240,7 +239,6 @@ def _slice_markdown_lines(
 
     Returns (content, actual_end_line, total_lines, error).
     """
-    lines = markdown.splitlines(keepends=True)
     total_lines = len(lines)
 
     if start_line > total_lines:
@@ -279,13 +277,17 @@ def _slice_markdown_lines(
     ),
     params={
         "path": "File path to read. Relative and absolute paths are allowed.",
-        "start_line": "Optional 1-based start line.",
-        "end_line": "Optional 1-based inclusive end line.",
+        "start_line": {"type": "integer", "description": "1-based start line.", "default": None},
+        "end_line": {"type": "integer", "description": "1-based inclusive end line.", "default": None},
+        "show_line_numbers": {
+            "type": "boolean", "description": "Prefix each returned line with its 1-based number.",
+            "default": False,
+        },
     },
     requires_state=True,
     example={"action": "read_file", "input": {"path": "main.py"}},
 )
-def read_file(state, path: str, start_line=None, end_line=None) -> str:
+def read_file(state, path: str, start_line=None, end_line=None, show_line_numbers: bool = False) -> str:
     file_path = _s.resolve_path(state, path)
 
     try:
@@ -293,17 +295,23 @@ def read_file(state, path: str, start_line=None, end_line=None) -> str:
         if error:
             return error
 
-        start_line, end_line, complete = _s.normalize_line_range(start_line, end_line)
+        try:
+            show_line_numbers = _s.parse_bool(show_line_numbers)
+        except ValueError as e:
+            return f"Error: {e}"
+        first, last, complete = _s.normalize_line_range(start_line, end_line)
 
         if _is_pdf(file_path):
             if file_path.stat().st_size > _s.MAX_PDF_FILE_SIZE_BYTES:
                 return f"Error: PDF file is too large to read: {file_path}"
 
             markdown, pdf_error = _extract_pdf_markdown(file_path)
-            if pdf_error:
+            if pdf_error is not None:
                 return pdf_error
+            assert markdown is not None
 
-            total_lines = len(markdown.splitlines())
+            markdown_lines = markdown.splitlines(keepends=True)
+            total_lines = len(markdown_lines)
 
             if complete:
                 extracted_bytes = len(markdown.encode("utf-8"))
@@ -318,23 +326,25 @@ def read_file(state, path: str, start_line=None, end_line=None) -> str:
                     f"[PDF extracted as Markdown: {file_path.name}]",
                     f"[Total extracted Markdown lines: {total_lines}]",
                     "",
-                    markdown,
+                    _s.number_lines(markdown_lines) if show_line_numbers else markdown,
                 ])
 
+            assert first is not None
             content, actual_end, total_lines, range_error = _slice_markdown_lines(
-                markdown,
-                start_line,
-                end_line,
+                markdown_lines,
+                first,
+                last,
                 file_path,
             )
-            if range_error:
+            if range_error is not None:
                 return range_error
+            assert content is not None
 
             return "\n".join([
                 f"[PDF extracted as Markdown: {file_path.name}]",
-                f"[Showing extracted Markdown lines {start_line}-{actual_end} of {total_lines}]",
+                f"[Showing extracted Markdown lines {first}-{actual_end} of {total_lines}]",
                 "",
-                content,
+                _s.number_lines(content.splitlines(keepends=True), first) if show_line_numbers else content,
             ])
 
         if complete:
@@ -342,11 +352,15 @@ def read_file(state, path: str, start_line=None, end_line=None) -> str:
                 return f"Error: File is too large to read: {file_path}"
 
             with file_path.open("r", encoding="utf-8") as f:
-                return f.read()
+                return _s.number_lines(f) if show_line_numbers else f.read()
 
-        content, _actual_end, read_error = _s.read_line_range(file_path, start_line, end_line)
-        if read_error:
+        assert first is not None
+        content, _actual_end, read_error = _s.read_line_range(
+            file_path, first, last, show_line_numbers=show_line_numbers,
+        )
+        if read_error is not None:
             return read_error
+        assert content is not None
         return content
 
     except ValueError as e:
@@ -355,5 +369,5 @@ def read_file(state, path: str, start_line=None, end_line=None) -> str:
         return f"Error: File is not valid UTF-8: {file_path}"
     except PermissionError:
         return f"Error: Permission denied: {file_path}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - Return a tool error to the caller.
         return f"Error: Failed to read file '{file_path}': {e}"

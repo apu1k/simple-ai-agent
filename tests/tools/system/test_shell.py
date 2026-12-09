@@ -1,4 +1,7 @@
 import os
+import subprocess
+
+import pytest
 
 from core.tool_registry import registry
 from llm.schema import tool_spec_to_openai_function
@@ -12,12 +15,16 @@ class _State:
 
 def test_shell_native_schema_uses_array_args_and_integer_timeout():
     spec = registry.get("run_shell_command")
+    assert spec is not None
     tool = tool_spec_to_openai_function(spec)
     properties = tool["function"]["parameters"]["properties"]
 
     assert properties["args"]["type"] == "array"
     assert properties["args"]["items"] == {"type": "string"}
     assert properties["timeout"]["type"] == "integer"
+    assert properties["timeout"]["default"] == 30
+    assert properties["timeout"]["maximum"] == 120
+    assert "1-120 seconds" in spec.description
 
 
 def test_shell_rejects_empty_command(tmp_path):
@@ -75,10 +82,11 @@ def test_shell_git_rejects_subcommand(tmp_path):
     assert out.startswith("Error: Subcommand 'clone' not allowed for 'git'.")
 
 
-def test_shell_rejects_invalid_timeout(tmp_path):
+@pytest.mark.parametrize("timeout", [0, 121])
+def test_shell_rejects_invalid_timeout(tmp_path, timeout):
     state = _State(tmp_path)
-    out = run_shell_command(state, "python", args=["-V"], timeout=0)
-    assert out == "Error: Timeout must be between 1 and 30 seconds."
+    out = run_shell_command(state, "python", args=["-V"], timeout=timeout)
+    assert out == "Error: Timeout must be between 1 and 120 seconds."
 
 
 def test_shell_accepts_timeout_as_string_int(tmp_path):
@@ -133,3 +141,26 @@ def test_shell_windows_no_echo_in_whitelist_if_nt(tmp_path):
     else:
         # On non-Windows, echo is allowed in whitelist.
         assert "Command: echo hi" in out
+
+
+@pytest.mark.parametrize("command,args", [
+    ("rg", ["--version"]),
+    ("git", ["rev-parse", "HEAD"]),
+    ("git", ["ls-files"]),
+    ("git", ["grep", "needle"]),
+    ("git", ["merge-base", "HEAD", "main"]),
+])
+def test_shell_allows_new_read_commands_at_timeout_limit(tmp_path, monkeypatch, command, args):
+    monkeypatch.setattr("tools.system.shell.shutil.which", lambda name: name)
+
+    def fake_run(argv, *, shell, timeout, **kwargs):
+        expected_args = ["--no-pager", *args] if command == "git" else args
+        assert argv == [command, *expected_args]
+        assert shell is False
+        assert timeout == 120
+        return subprocess.CompletedProcess(argv, 0, b"ok", b"")
+
+    monkeypatch.setattr("tools.system.shell.subprocess.run", fake_run)
+    result = run_shell_command(_State(tmp_path), command, args, timeout=120)
+    assert "Return code: 0" in result
+    assert result.endswith("ok")

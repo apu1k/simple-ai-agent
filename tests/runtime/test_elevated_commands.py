@@ -92,7 +92,7 @@ def test_headless_call_does_not_wait_or_elevate():
 
 def test_15_minute_limit_independent_of_ordinary_tool_and_worker_denial():
     assert client.MAX_TIMEOUT == 900
-    assert ORDINARY_MAX_TIMEOUT == 30
+    assert ORDINARY_MAX_TIMEOUT == 120
     client.validate_script('exit 0', 1, 'fixture')
     client.validate_script('exit 0', 900, 'fixture')
     for timeout in (0, 901, True, '900', 1.5):
