@@ -6,17 +6,29 @@ Builds the LLM system prompt from an agent's explicit tool registry.
 After autodiscovery, a capability profile selects an independent subset of the
 source registry. build_system_prompt() describes only that selected subset.
 
-For native tool calling, the prompt omits JSON syntax instructions since
-tools are passed via the API instead.
+For native tool calling, the prompt lists tool names only: the API receives
+full schemas and does not need the JSON parser instructions.
 """
 
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
+
 from config import MAX_AGENT_STEPS, MAX_BATCH_TOOL_CALLS
 from core.tool_registry import ToolRegistry, registry
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from runtime.state import AgentState
+
+RUNTIME_CONTEXT_HEADER = "Current local agent runtime state:\n"
+RUNTIME_CONTEXT_GUIDANCE = (
+    "Important:\n"
+    "- You are controlling a local agent runtime through tools.\n"
+    "- If the user asks where you are in the filesystem, use the current working directory.\n"
+    "- If the user asks for the current path, directory, or location, call pwd().\n"
+    "- Do not answer such questions as if you were only a remote AI model.\n"
+)
 
 
 def _format_tool_signature(name: str, spec) -> str:
@@ -46,19 +58,24 @@ def _build_tools_section(tool_registry: ToolRegistry) -> str:
     return "\n".join(lines)
 
 
-def _runtime_context(state: "AgentState") -> str:
-    """Build runtime context section of the system prompt."""
+def _runtime_context(state: AgentState) -> str:
+    """Build a state snapshot for standalone prompt consumers."""
     return (
-        "Current local agent runtime state:\n"
+        f"{RUNTIME_CONTEXT_HEADER}"
         f"- current working directory: {state.cwd}\n"
         f"- selected provider: {state.model_config.provider_label}\n"
         f"- selected model: {state.model_config.model}\n\n"
-        "Important:\n"
-        "- You are controlling a local agent runtime through tools.\n"
-        "- If the user asks where you are in the filesystem, use the current working directory.\n"
-        "- If the user asks for the current path, directory, or location, call pwd().\n"
-        "- Do not answer such questions as if you were only a remote AI model.\n"
+        f"{RUNTIME_CONTEXT_GUIDANCE}"
     )
+
+
+def without_runtime_snapshot(prompt: str) -> str:
+    """Remove the leading snapshot from build_system_prompt, not custom instructions."""
+    if prompt.startswith(RUNTIME_CONTEXT_HEADER):
+        _, boundary, rest = prompt.partition(f"\n\n{RUNTIME_CONTEXT_GUIDANCE}\n\n")
+        if boundary:
+            return rest
+    return prompt
 
 
 def _tool_syntax_instructions() -> str:
@@ -136,34 +153,34 @@ Tool calling rules:
 
 
 def build_system_prompt(
-    state: "AgentState | None" = None,
+    state: AgentState | None = None,
     use_native_tools: bool = False,
     tool_registry: ToolRegistry | None = None,
 ) -> str:
     """Build a system prompt describing only the agent's available tools.
 
     Args:
-        state: Runtime state for context injection (optional).
-        use_native_tools: If True, omit JSON syntax instructions.
+        state: Optional standalone snapshot; Agent supplies live state instead.
+        use_native_tools: If True, list only tool names and omit JSON syntax.
         tool_registry: Explicit registry assigned to this agent. The global
             source registry remains the compatibility default for direct callers.
     """
     active_registry = tool_registry if tool_registry is not None else registry
-    tools_section = _build_tools_section(active_registry)
-    
     parts = []
-    
-    # Runtime context (if state provided)
     if state is not None:
         parts.append(_runtime_context(state))
-    
-    # Tool syntax instructions ONLY for JSON parser mode
-    if not use_native_tools:
+
+    if use_native_tools:
+        tools_section = "\n".join(
+            f"- {name}" if spec.parameters else f"- {name}()"
+            for name, spec in active_registry.all().items()
+        )
+    else:
         parts.append(_tool_syntax_instructions())
-    
-    # Available tools section (always include)
+        tools_section = _build_tools_section(active_registry)
+
     parts.append(f"Available tools:\n\n{tools_section}")
-    
+
     # Common instructions (always include)
     parts.append(f"""
 Filesystem behavior:

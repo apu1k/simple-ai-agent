@@ -15,9 +15,10 @@ The IO adapter is injected by runtime/loop.py.
 from __future__ import annotations
 
 import json
-
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
 from config import (
@@ -41,21 +42,36 @@ from core.context_compaction import (
     tool_result_summary,
     usage_input_tokens,
 )
-from core.tool_registry import registry
 from core.tool_progress import tool_progress_listener
+from core.tool_registry import registry
 from llm.anthropic_transcript import plain_messages
-from llm.base import LLMResponse, NativeToolCall, NativeToolOutput, request_retry_diagnostic
+from llm.base import (
+    LLMResponse,
+    NativeToolCall,
+    NativeToolOutput,
+    request_retry_diagnostic,
+)
 from llm.request_progress import request_progress_listener
 from llm.responses_transcript import (
-    EXECUTION_REFS_KEY, RESULT_STATUSES_KEY, SEQUENCE_KEY,
-    directive_text, entry, execution_output, portable_messages,
+    EXECUTION_REFS_KEY,
+    RESULT_STATUSES_KEY,
+    SEQUENCE_KEY,
+    directive_text,
+    entry,
+    execution_output,
+    portable_messages,
 )
 from night_shifts.models import ToolCallRecord, ToolCallStatus
+from runtime.prompt import (
+    RUNTIME_CONTEXT_GUIDANCE,
+    RUNTIME_CONTEXT_HEADER,
+    without_runtime_snapshot,
+)
 
 if TYPE_CHECKING:
+    from core.tool_registry import ToolRegistry
     from llm.base import LLMClient
     from runtime.state import AgentState
-    from core.tool_registry import ToolRegistry
 
 
 # Maximum steps before giving up (prevents infinite loops)
@@ -63,6 +79,13 @@ MAX_STEPS = MAX_AGENT_STEPS
 MAX_RETRIES = 2
 MAX_EMPTY_RETRIES = 2
 FAIL_FAST_BATCH = True
+PARALLEL_READ_ONLY_TOOLS = frozenset({
+    "pwd", "ls", "file_info", "read_file", "find_files", "search_text",
+    "analyze_python_file", "analyze_python_files", "sandbox_status",
+    "sandbox_preview", "sandbox_review",
+})
+
+ToolOutcome = tuple[Literal["success", "failed"], str, str | None]
 
 
 class _LocalResponsesClient(Protocol):
@@ -107,7 +130,7 @@ class Agent:
         on_tool: Callable[[str], None] | None = None,
         on_raw: Callable[[str], None] | None = None,
         on_error: Callable[[str], None] | None = None,
-        tool_registry: "ToolRegistry | None" = None,
+        tool_registry: ToolRegistry | None = None,
         agent_profile: str = "head",
         job_id: str | None = None,
         on_execution: Callable[[str, dict], None] | None = None,
@@ -133,6 +156,8 @@ class Agent:
         self.on_execution = on_execution
         self.on_transcript: Callable[[dict], int] | None = None
         self.on_compaction: Callable[[list[dict]], None] | None = None
+        # Standalone prompts may contain a snapshot, but this Agent provides live state.
+        system_prompt = without_runtime_snapshot(system_prompt)
         self.messages: list[dict] = [{"role": "system", "content": system_prompt}]
         self.compaction_settings: CompactionSettings | None = (
             default_compaction_settings()
@@ -210,7 +235,7 @@ class Agent:
                 f"{api}={len(tools)}" for api, tools in self._tools_by_api_type.items()
             ))
 
-    def set_llm(self, llm: "LLMClient", system_prompt: str | None = None) -> None:
+    def set_llm(self, llm: LLMClient, system_prompt: str | None = None) -> None:
         """Swap LLM client and refresh all llm-dependent runtime caches.
 
         If the provider/model switch changes native-tool capability, callers
@@ -222,6 +247,7 @@ class Agent:
         self._configure_llm_runtime()
 
         if system_prompt is not None:
+            system_prompt = without_runtime_snapshot(system_prompt)
             if self.messages and self.messages[0].get("role") == "system":
                 self.messages[0]["content"] = system_prompt
             else:
@@ -243,7 +269,7 @@ class Agent:
             diff_setting = "disabled (proposal tools do not return diffs)"
 
         return (
-            "Current local agent runtime state:\n"
+            f"{RUNTIME_CONTEXT_HEADER}"
             f"- current working directory: {self.state.cwd}\n"
             f"- selected provider: {self.state.model_config.provider_label}\n"
             f"- selected model: {self.state.model_config.model}\n"
@@ -254,11 +280,7 @@ class Agent:
             "- Only run_elevated_shell_command is exposed for elevation; it accepts inline PowerShell or a reviewed .ps1 snapshot.\n"
             "- Do not re-propose rejected commands, reset claims, repair permissions, or retry unknown outcomes without separate user authorization.\n"
             "- Process completion is not effects verification; timeout is not rollback or proof a VM/service stopped.\n\n"
-            "Important:\n"
-            "- You are controlling a local agent runtime through tools.\n"
-            "- If the user asks where you are in the filesystem, use the current working directory.\n"
-            "- If the user asks for the current path, directory, or location, call pwd().\n"
-            "- Do not answer such questions as if you were only a remote AI model.\n"
+            f"{RUNTIME_CONTEXT_GUIDANCE}"
         )
 
     def _messages_with_context(self) -> list[dict]:
@@ -551,59 +573,93 @@ class Agent:
         except Exception as exc:
             self._debug(f"TOOL AUDIT COMPLETION FAILED: {exc}")
 
-    def _execute_one_tool_call(
-        self, action: str, tool_input: dict, *, identity: str | None = None,
-    ) -> tuple[Literal["success", "failed"], str, str | None]:
-        identity = identity or uuid4().hex
-        record = {"id": identity, "tool": action, "arguments": tool_input}
+    def _start_tool_execution(self, record: dict) -> str | None:
         if self.on_execution is not None:
             # Unlike the best-effort audit, a failed durable intent aborts dispatch.
-            self.on_execution("tool_started", dict(record, status="running"))
-        result = self._execute_one_tool_call_impl(action, tool_input)
+            self.on_execution("tool_started", {**record, "status": "running"})
+        return self._start_tool_audit(record["tool"], record["arguments"])
+
+    def _finish_tool_execution(self, record: dict, audit_id: str | None, result: ToolOutcome) -> None:
+        status, observation, error = result
+        if error is not None:
+            self._error(error)
+        audit_status = ToolCallStatus.SUCCESS if status == "success" else ToolCallStatus.FAILED
+        self._complete_tool_audit(audit_id, audit_status, observation, error)
         if self.on_execution is not None:
-            status, observation, error = result
-            self.on_execution("tool_finished", dict(
-                record, status=status, observation=observation, error=error,
-            ))
+            self.on_execution("tool_finished", {
+                **record, "status": status, "observation": observation, "error": error,
+            })
+
+    def _execute_one_tool_call(
+        self, action: str, tool_input: dict, *, identity: str | None = None,
+    ) -> ToolOutcome:
+        record = {"id": identity or uuid4().hex, "tool": action, "arguments": tool_input}
+        audit_id = self._start_tool_execution(record)
+        result = self._invoke_tool(action, tool_input, self._tool)
+        self._finish_tool_execution(record, audit_id, result)
         return result
 
-    def _execute_one_tool_call_impl(self, action: str, tool_input: dict) -> tuple[Literal["success", "failed"], str, str | None]:
-        """Execute one tool call and return status, observation, and error."""
-        audit_id = self._start_tool_audit(action, tool_input)
-        if action not in self.registry:
+    def _invoke_tool(self, action: str, tool_input: dict, on_progress: Callable[[str], None]) -> ToolOutcome:
+        """Dispatch without audit or shared callbacks; the caller publishes the outcome."""
+        spec = self.registry.get(action)
+        if spec is None:
             error = (
                 f"Error: Tool '{action}' does not exist. "
                 f"Available tools: {', '.join(self.registry.names())}"
             )
-            self._error(error)
-            self._complete_tool_audit(audit_id, ToolCallStatus.FAILED, error, error)
             return "failed", error, error
 
-        spec = self.registry.get(action)
-
         try:
-            with tool_progress_listener(self._tool):
+            with tool_progress_listener(on_progress):
                 if spec.requires_state:
                     raw_result = spec.function(self.state, **tool_input)
                 else:
                     raw_result = spec.function(**tool_input)
-
-            observation = str(raw_result)
-            self._complete_tool_audit(audit_id, ToolCallStatus.SUCCESS, observation, None)
-            return "success", observation, None
-
+            return "success", str(raw_result), None
         except TypeError as e:
-            observation = f"Error: Invalid arguments for tool '{action}': {e}"
-            self._error(observation)
-            self._complete_tool_audit(audit_id, ToolCallStatus.FAILED, observation, observation)
-            return "failed", observation, observation
-        except Exception as e:
-            observation = f"Error: Tool execution failed for '{action}': {e}"
-            self._error(observation)
-            self._complete_tool_audit(audit_id, ToolCallStatus.FAILED, observation, observation)
-            return "failed", observation, observation
+            error = f"Error: Invalid arguments for tool '{action}': {e}"
+        except Exception as e:  # Tool functions may raise arbitrary exceptions.
+            error = f"Error: Tool execution failed for '{action}': {e}"
+        return "failed", error, error
 
-    def _execute_tool_batch(self, calls: list[protocol.ToolCall]) -> list[BatchToolRecord]:
+    def _can_parallelize_batch(self, calls: Sequence[protocol.ToolCall | BatchToolRecord]) -> bool:
+        return (
+            len(calls) > 1
+            and not self.uses_local_responses_replay
+            and all(call.action in PARALLEL_READ_ONLY_TOOLS for call in calls)
+        )
+
+    def _execute_parallel_read_only_batch(self, calls: list[protocol.ToolCall]) -> list[BatchToolRecord]:
+        # Record intents before dispatch. Only invocations run in the pool; audit,
+        # execution and UI callbacks all run on the agent thread, in call order.
+        intents = [{"id": uuid4().hex, "tool": c.action, "arguments": c.tool_input} for c in calls]
+        audit_ids = [self._start_tool_execution(intent) for intent in intents]
+        progress: list[list[str]] = [[] for _ in calls]
+        records: list[BatchToolRecord] = []
+        with ThreadPoolExecutor(max_workers=min(len(calls), 8)) as executor:
+            futures = [
+                executor.submit(self._invoke_tool, call.action, call.tool_input, messages.append)
+                for call, messages in zip(calls, progress, strict=True)
+            ]
+            for i, (call, future) in enumerate(zip(calls, futures, strict=True)):
+                result = future.result()
+                for message in progress[i]:
+                    self._tool(message)
+                self._finish_tool_execution(intents[i], audit_ids[i], result)
+                status, observation, error = result
+                records.append(BatchToolRecord(
+                    index=i + 1, total=len(calls), action=call.action, tool_input=call.tool_input,
+                    status=status, observation=observation, error=error,
+                ))
+        return records
+
+    def _execute_tool_batch(
+        self, calls: list[protocol.ToolCall], *, allow_parallel: bool = True,
+    ) -> list[BatchToolRecord]:
+        if allow_parallel and self._can_parallelize_batch(calls):
+            # These independent reads need not be skipped when another read fails.
+            return self._execute_parallel_read_only_batch(calls)
+
         records: list[BatchToolRecord] = []
         total = len(calls)
         aborted = False
@@ -647,7 +703,8 @@ class Agent:
         success = sum(1 for r in records if r.status == "success")
         failed = sum(1 for r in records if r.status == "failed")
         skipped = sum(1 for r in records if r.status == "skipped")
-        lines = [f"Tool batch execution report (fail-fast={str(FAIL_FAST_BATCH).lower()}):"]
+        fail_fast = FAIL_FAST_BATCH and not self._can_parallelize_batch(records)
+        lines = [f"Tool batch execution report (fail-fast={str(fail_fast).lower()}):"]
 
         for r in records:
             header = f"[{r.index}/{r.total}] {r.action}({r.tool_input})"
@@ -1006,7 +1063,11 @@ class Agent:
                         f"executing {len(calls)} and skipping {len(excess_calls)} excess call(s)."
                     )
 
-                records = self._execute_tool_batch(calls)
+                records = self._execute_tool_batch(
+                    calls,
+                    # A mixed request stays sequential even if its non-read calls exceed the cap.
+                    allow_parallel=all(call.action in PARALLEL_READ_ONLY_TOOLS for call in excess_calls),
+                )
 
                 if excess_calls:
                     for record in records:
@@ -1079,9 +1140,9 @@ class Agent:
                     if self._api_type == "anthropic_messages":
                         # Later turns replay these results from local history;
                         # never carry a failed continuation into a new turn.
-                        if native_transcript:
-                            self.messages.append(self.llm.transcript_tool_result_message(
-                                self._native_tool_outputs(pending_native_tool_calls)))
+                        transcript_result = getattr(self.llm, "transcript_tool_result_message", None)
+                        if native_transcript and callable(transcript_result):
+                            self.messages.append(transcript_result(self._native_tool_outputs(pending_native_tool_calls)))
                         else:
                             self._append_tool_records_for_local_memory(records)
                     else:
@@ -1094,7 +1155,7 @@ class Agent:
                 continue
 
             # ---- Final answer --------------------------------------------
-            if parsed.kind == "final":
+            if parsed.kind == "final" and parsed.final is not None:
                 self._pending_native_tool_calls = None
                 if not local_responses:
                     self._append_message({"role": "assistant", "content": reply})
@@ -1109,7 +1170,7 @@ class Agent:
         gate = getattr(self.state, "privileged_turn", None)
         if gate is not None:
             gate.revoke()
-        self.messages = [{"role": "system", "content": system_prompt}]
+        self.messages = [{"role": "system", "content": without_runtime_snapshot(system_prompt)}]
         self._pending_native_tool_calls = None
         self._compacted_usage = None
         self._compaction_pending = False
