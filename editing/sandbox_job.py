@@ -8,15 +8,16 @@ import sqlite3
 import subprocess
 import sys
 import unicodedata
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from editing.model import EditStatus, SandboxJobPlan
 from night_shifts.gate_b_files import open_directory
+from night_shifts.gate_b_git import open_git
 from night_shifts.gate_b_preview import build_preview, canonical
-from night_shifts.gate_b_profile import PreviewError, Profile, parse_profile
+from night_shifts.gate_b_profile import PreviewError, Profile, Source, parse_profile
 from night_shifts.gate_c_live import _reject_elevated_host
 from night_shifts.sandbox_broker_client import SandboxBrokerClient
 from night_shifts.sandbox_broker_protocol import SandboxBrokerError
@@ -106,8 +107,22 @@ def _profile_json(profile: Profile) -> str:
     return raw.decode('ascii')
 
 
+def pin_git_revisions(profile: Profile) -> Profile:
+    """Resolve symbolic 'HEAD' Git sources to their immutable 40-char commit OID."""
+    changed = False
+    pinned: list[Source] = []
+    for source in profile.sources:
+        if source.kind == 'git' and source.revision == 'HEAD':
+            with open_git(source) as git:
+                pinned.append(replace(source, revision=git.revision))
+            changed = True
+        else:
+            pinned.append(source)
+    return replace(profile, sources=tuple(pinned)) if changed else profile
+
+
 def compute_preview(profile: Profile) -> dict[str, Any]:
-    preview = build_preview(profile)
+    preview = build_preview(pin_git_revisions(profile))
     sources = preview['sources']
     assert isinstance(sources, list)
     fields = ('name', 'kind', 'access', 'path', 'revision', 'files', 'bytes', 'sensitive_name_warnings')
@@ -170,6 +185,7 @@ def prepare_sandbox_job(
         dependency = SandboxQueue(db_path, read_only=True).get(depends_on_job_id) if db_path.is_file() else None
         if dependency is None or dependency.status in ('failed', 'cancelled'):
             raise ValueError('Prerequisite Sandbox job does not exist or did not complete')
+    profile = pin_git_revisions(profile)
     summary = compute_preview(profile)
     warnings = any(source['sensitive_name_warnings'] for source in summary['sources'])
     if warnings and not allow_sensitive_names:

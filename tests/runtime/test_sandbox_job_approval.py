@@ -84,9 +84,10 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
     rt, _ = make_runtime(tmp_path, persistence_path=tmp_path / 'state.sqlite3')
     try:
         before = (repo / 'calc.py').read_bytes()
+        head_oid = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, timeout=10).strip()
         exact = build_preview(parse_profile(canonical({'version': 1, 'sources': [{
-            'name': 'code', 'kind': 'git', 'path': str(repo), 'access': 'writable', 'allow_unpublished': True,
-            'exclude': DEFAULT_SENSITIVE_EXCLUDES,
+            'name': 'code', 'kind': 'git', 'path': str(repo), 'access': 'writable', 'revision': head_oid,
+            'allow_unpublished': True, 'exclude': DEFAULT_SENSITIVE_EXCLUDES,
         }]})))
         preview = json.loads(sandbox_preview(rt.state, repo_path=repo.name))
         assert preview['preview_sha256'] == exact['preview_sha256']
@@ -110,6 +111,8 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
     finally:
         rt.close()
     [job] = _listed(db)
+    frozen = parse_profile(job.request.profile_json.encode('ascii'))
+    assert frozen.sources[0].revision == head_oid
     assert job.request.preview_sha256 == exact['preview_sha256'] and job.request.limits.max_tool_calls == 321
     assert job.request.limits.compact_trigger_bytes == 0 and job.request.review_dir == runs / job.job_id / 'review'
     assert job.request.task_prompt == 'Fix add and run its tests.'
@@ -124,19 +127,52 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
 
 def test_drift_and_configured_secret_are_not_queued(tmp_path, workspace):
     repo, db, _ = workspace
+    folder = tmp_path / 'mutable-docs'
+    folder.mkdir()
+    (folder / 'notes.txt').write_text('reviewed version\n', encoding='utf-8')
+    profile = tmp_path / 'folder_profile.json'
+    profile.write_bytes(canonical({'version': 1, 'sources': [
+        {'name': 'docs', 'kind': 'folder', 'path': str(folder), 'access': 'read-only'},
+    ]}))
     rt, _ = make_runtime(tmp_path)
     try:
         response = propose_sandbox_job(rt.state, f'Use {_CONFIGURED_FIXTURE_KEY}', repo_path=str(repo))
         assert 'configured credential' in response and _CONFIGURED_FIXTURE_KEY not in response
         assert not rt.pending()
-        entry = _propose(rt, repo)
-        _commit(repo, 'new.txt', 'drift')
+        answer = propose_sandbox_job(rt.state, 'Review notes.', profile_path=str(profile))
+        assert 'Pending Sandbox job' in answer, answer
+        entry = _pending(rt)
+        (folder / 'notes.txt').write_text('drifted after review\n', encoding='utf-8')
         _accept(rt, entry)
     finally:
         rt.close()
     assert not db.exists()
     assert rt.state.edit_store.all()[entry['id']].status == 'rejected'
     assert any('workspace differs from the approved preview' in msg for _, msg in rt.snapshot().messages)
+
+
+def test_advancing_head_does_not_invalidate_pending_or_queued_git_job(tmp_path, workspace):
+    repo, db, _ = workspace
+    original_head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, timeout=10).strip()
+    rt, _ = make_runtime(tmp_path)
+    try:
+        queued_entry = _propose(rt, repo)
+        _accept(rt, queued_entry)
+        pending_entry = _propose(rt, repo)
+        # Advance HEAD with an unrelated commit while one job is queued and one is still pending.
+        _commit(repo, 'unrelated.txt', 'committed while another sandbox job was queued\n')
+        new_head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True, timeout=10).strip()
+        assert new_head != original_head
+        _accept(rt, pending_entry)
+    finally:
+        rt.close()
+    jobs = _listed(db)
+    assert len(jobs) == 2
+    for job in jobs:
+        frozen = parse_profile(job.request.profile_json.encode('ascii'))
+        assert frozen.sources[0].revision == original_head
+        verified = _verified_preview(frozen, job.request.preview_sha256)
+        assert verified['sources'][0]['revision'] == original_head
 
 
 def test_multi_source_sensitive_override_is_explicit_and_digest_bound(tmp_path, workspace, monkeypatch):

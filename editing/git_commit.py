@@ -181,6 +181,31 @@ def _chunk_paths(files: list[str], max_chars: int = 12_000, max_items: int = 100
         yield chunk
 
 
+def _tree_entries(repo: Path, rev: str, files: list[str],
+                  env: dict[str, str] | None = None) -> dict[str, str]:
+    entries = {name: '' for name in files}
+    for chunk in _chunk_paths(files):
+        raw = _git(repo, 'ls-tree', '-r', '-t', '-z', rev, '--', *chunk, env=env)
+        for record in raw.split(b'\0'):
+            if not record:
+                continue
+            header, _, raw_path = record.partition(b'\t')
+            path = os.fsdecode(raw_path)
+            if path in entries:
+                entries[path] = header.decode('ascii')
+    return entries
+
+
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    if ancestor == descendant:
+        return True
+    try:
+        _git(repo, 'merge-base', '--is-ancestor', ancestor, descendant)
+    except GitError:
+        return False
+    return True
+
+
 def _snapshot(repo: Path, base: str, files: list[str], env: dict[str, str]) -> str:
     _git(repo, 'read-tree', base, env=env)
     config = tuple(token for name in ('unspecified', 'unset', 'set') for token in (
@@ -292,8 +317,13 @@ def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path
         (objects / 'info' / 'alternates').write_bytes(os.fsencode(_path(repo, 'objects').as_posix()) + b'\n')
         env = {'GIT_INDEX_FILE': str(temp / 'index'), 'GIT_OBJECT_DIRECTORY': str(objects)}
         tree = _snapshot(repo, base, selected, env)
+        base_entries = _tree_entries(repo, base, selected, env=env)
+        reviewed_entries = _tree_entries(repo, tree, selected, env=env)
         summary, excerpt = _review_diff(repo, base, tree, selected, env)
-    plan = GitCommitPlan(selected, message, branch, remote, ref, hashlib.sha256(url.encode()).hexdigest(), base, tree)
+    plan = GitCommitPlan(
+        selected, message, branch, remote, ref, hashlib.sha256(url.encode()).hexdigest(),
+        base, tree, base_entries=base_entries, reviewed_entries=reviewed_entries,
+    )
     preview = (f'COMMIT AND PUSH — approval runs Git with the backend account’s credentials.\n'
                f'Local branch: {branch}\nPush to: {remote} → {ref}\nRemote: {_display_url(url)}\n'
                f'Base: {base}\nReviewed tree: {tree}\n\n{summary}'
@@ -310,6 +340,25 @@ def _target(repo: Path, plan: GitCommitPlan, local_tip: str) -> str:
     return url
 
 
+def _resolve_apply_base(repo: Path, plan: GitCommitPlan) -> tuple[str, str]:
+    branch, tip, remote, ref, _ = _branch(repo)
+    url = _push_url(repo, remote)
+    if ((branch, remote, ref) != (plan.branch, plan.remote, plan.remote_ref)
+            or hashlib.sha256(url.encode()).hexdigest() != plan.url_sha256):
+        raise GitError('Branch, HEAD or push destination changed after review')
+    if tip != plan.base:
+        # Allow applying on top of fast-forwarded disjoint commits on the same branch
+        # only when every selected file still has the exact reviewed base state.
+        if (not plan.base_entries or not plan.reviewed_entries
+                or set(plan.base_entries) != set(plan.files)
+                or set(plan.reviewed_entries) != set(plan.files)
+                or not _is_ancestor(repo, plan.base, tip)):
+            raise GitError('Branch, HEAD or push destination changed after review')
+        if _tree_entries(repo, tip, plan.files) != plan.base_entries:
+            raise GitError('Selected files changed on HEAD after review; propose again')
+    return tip, url
+
+
 def _changed_in_index(repo: Path, tree: str, files: list[str]) -> set[bytes]:
     changed: set[bytes] = set()
     for chunk in _chunk_paths(files):
@@ -318,11 +367,12 @@ def _changed_in_index(repo: Path, tree: str, files: list[str]) -> set[bytes]:
     return changed
 
 
-def _verify_commit(repo: Path, plan: GitCommitPlan, commit: str) -> None:
+def _verify_commit(repo: Path, plan: GitCommitPlan, commit: str, *,
+                   expected_tree: str, expected_parent: str) -> None:
     raw = _git(repo, 'cat-file', 'commit', commit)
     head, _, message = raw.partition(b'\n\n')
     fields = [row for row in head.splitlines() if row.startswith((b'tree ', b'parent '))]
-    if fields != [f'tree {plan.tree}'.encode(), f'parent {plan.base}'.encode()] or message != plan.message.encode():
+    if fields != [f'tree {expected_tree}'.encode(), f'parent {expected_parent}'.encode()] or message != plan.message.encode():
         raise GitError('Local commit does not match the reviewed tree, parent or message (possibly due to a Git hook)')
 
 
@@ -335,11 +385,11 @@ def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
         if _root(repo) != repo or _file_list(repo, plan.files) != plan.files:
             raise GitError('Repository or file paths changed after review')
         _repo_ready(repo)
-        url = _target(repo, plan, plan.base)
+        apply_base, url = _resolve_apply_base(repo, plan)
         remote_tip = _git(repo, 'ls-remote', '--refs', '--exit-code', '--', url, plan.remote_ref,
                           timeout=_NETWORK_TIMEOUT)
-        if remote_tip.splitlines() != [f'{plan.base}\t{plan.remote_ref}'.encode()]:
-            raise GitError('Remote branch does not match the reviewed base; fetch and review again')
+        if remote_tip.splitlines() != [f'{apply_base}\t{plan.remote_ref}'.encode()]:
+            raise GitError('Remote branch does not match current HEAD; fetch or synchronize and review again')
         index = _path(repo, 'index')
         lock = index.with_name('index.lock')
         try:
@@ -353,24 +403,27 @@ def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
             with TemporaryDirectory(prefix='agent-git-commit-', dir=index.parent) as tmp:
                 temp = Path(tmp)
                 env = {'GIT_INDEX_FILE': str(temp / 'review-index')}
-                tree = _snapshot(repo, plan.base, plan.files, env)
-                if tree != plan.tree:
+                tree = _snapshot(repo, apply_base, plan.files, env)
+                if apply_base == plan.base:
+                    if tree != plan.tree:
+                        raise GitError('Selected file content or modes changed after review; propose again')
+                elif _tree_entries(repo, tree, plan.files, env=env) != plan.reviewed_entries:
                     raise GitError('Selected file content or modes changed after review; propose again')
-                if _changed_in_index(repo, plan.base, plan.files) & _changed_in_index(repo, tree, plan.files):
+                if _changed_in_index(repo, apply_base, plan.files) & _changed_in_index(repo, tree, plan.files):
                     raise GitError('Selected files have different staged and working-tree changes; resolve partial staging first')
                 preserved = temp / 'real-index'
                 sync_env = {'GIT_INDEX_FILE': str(preserved)}
                 if index.exists():
                     shutil.copyfile(index, preserved)
                 else:
-                    _git(repo, 'read-tree', plan.base, env=sync_env)
+                    _git(repo, 'read-tree', apply_base, env=sync_env)
                 for chunk in _chunk_paths(plan.files):
                     _git(repo, 'reset', '-q', tree, '--', *chunk, env=sync_env)
-                _target(repo, plan, plan.base)
+                _target(repo, plan, apply_base)
                 commit_started = True
                 _git(repo, 'commit', '--file=-', '--cleanup=verbatim', env=env, data=plan.message.encode())
                 commit = _git(repo, 'rev-parse', '--verify', plan.branch).decode().strip()
-                _verify_commit(repo, plan, commit)
+                _verify_commit(repo, plan, commit, expected_tree=tree, expected_parent=apply_base)
                 shutil.copyfile(preserved, lock)
                 if index.exists():
                     shutil.copymode(index, lock)
@@ -381,11 +434,11 @@ def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
                 lock.unlink(missing_ok=True)
         _target(repo, plan, commit)
         push_started = True
-        # The lease demands the exact reviewed remote base; _verify_commit
+        # The lease demands the exact verified remote base; _verify_commit
         # proved that base is the new commit's sole parent, so this only allows
         # a fast-forward and never a history rewrite, even if the remote raced.
         _git(repo, 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
-             f'--force-with-lease={plan.remote_ref}:{plan.base}', '--', plan.remote, f'{commit}:{plan.remote_ref}',
+             f'--force-with-lease={plan.remote_ref}:{apply_base}', '--', plan.remote, f'{commit}:{plan.remote_ref}',
              timeout=_NETWORK_TIMEOUT, config=('-c', f'remote.{plan.remote}.mirror=false'))
         return 'applied', f'Committed {commit} and pushed it to {plan.remote}:{plan.remote_ref}.'
     except (OSError, ValueError) as exc:

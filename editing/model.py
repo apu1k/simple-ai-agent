@@ -33,6 +33,8 @@ class GitCommitPlan:
     url_sha256: str
     base: str
     tree: str
+    base_entries: dict[str, str] = field(default_factory=dict)
+    reviewed_entries: dict[str, str] = field(default_factory=dict)
 
 
 def validate_worker_model_settings(raw: object) -> dict[str, Any]:

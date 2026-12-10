@@ -320,3 +320,76 @@ def test_filter_and_partial_staging_checks_cover_later_path_chunks(repositories)
     assert status == 'rejected' and 'partial staging' in detail
     assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
     assert git(repo, 'show', ':selected.txt') == 'staged'
+
+
+def test_multiple_disjoint_commits_proposed_in_one_turn_apply_sequentially(tmp_path, repositories):
+    repo, remote = repositories
+    base = git(repo, 'rev-parse', 'HEAD')
+    (repo / 'selected.txt').write_bytes(b'commit one\n')
+    (repo / 'added_one.txt').write_bytes(b'new one\n')
+    (repo / 'other.txt').write_bytes(b'commit two\n')
+    (repo / 'deleted.txt').unlink()
+    (repo / 'staged_elsewhere.txt').write_bytes(b'unrelated staged\n')
+    git(repo, 'add', 'staged_elsewhere.txt')
+
+    rt, _ = make_runtime(tmp_path, persistence_path=tmp_path / 'state.sqlite3')
+    try:
+        assert 'Pending Git' in propose_git_commit(
+            rt.state, str(repo), ['selected.txt', 'added_one.txt'], 'Commit 1 of 2'
+        )
+        assert 'Pending Git' in propose_git_commit(
+            rt.state, str(repo), ['other.txt', 'deleted.txt'], 'Commit 2 of 2'
+        )
+        pending = public_frame(rt, 'server')['pending']
+        assert len(pending) == 2
+        # Approve Commit 2 first, then Commit 1 (order-independent for disjoint files).
+        rt.decide_file_pending(pending[1]['id'], accept=True, revision=pending[1]['revision'])
+        assert rt._git_worker is not None
+        rt._git_worker.join(timeout=15)
+        first_commit = git(repo, 'rev-parse', 'HEAD')
+        assert first_commit == git(remote, 'rev-parse', 'main')
+        assert git(repo, 'rev-parse', 'HEAD^') == base
+        rt.decide_file_pending(pending[0]['id'], accept=True, revision=pending[0]['revision'])
+        assert rt._git_worker is not None
+        rt._git_worker.join(timeout=15)
+        assert not rt.pending()
+    finally:
+        rt.close()
+
+    second_commit = git(repo, 'rev-parse', 'HEAD')
+    assert second_commit == git(remote, 'rev-parse', 'main')
+    assert git(repo, 'rev-parse', 'HEAD^') == first_commit
+    assert git(repo, 'show', 'HEAD:selected.txt') == 'commit one'
+    assert git(repo, 'show', 'HEAD:added_one.txt') == 'new one'
+    assert git(repo, 'show', 'HEAD:other.txt') == 'commit two'
+    assert 'deleted.txt' not in git(repo, 'ls-tree', '--name-only', 'HEAD').splitlines()
+    assert git(repo, 'diff', '--cached', '--name-only') == 'staged_elsewhere.txt'
+
+
+def test_batched_commits_reject_overlapping_files_tampering_or_non_ff_head(repositories):
+    repo, remote = repositories
+    (repo / 'selected.txt').write_bytes(b'overlap change\n')
+    (repo / 'other.txt').write_bytes(b'other change\n')
+    root, plan1, _ = prepare_commit(repo, ['selected.txt'], 'First commit')
+    _, plan_overlap, _ = prepare_commit(repo, ['selected.txt', 'other.txt'], 'Overlapping commit')
+    _, plan_tampered, _ = prepare_commit(repo, ['other.txt'], 'Tampered commit')
+
+    assert apply_commit(root, plan1)[0] == 'applied'
+
+    # Overlapping file changed on HEAD -> must reject.
+    status, detail = apply_commit(root, plan_overlap)
+    assert status == 'rejected' and 'changed on HEAD after review' in detail
+
+    # Disjoint file tampered in working tree after review -> must reject.
+    (repo / 'other.txt').write_bytes(b'tampered after review\n')
+    status, detail = apply_commit(root, plan_tampered)
+    assert status == 'rejected' and 'changed after review' in detail
+
+    # Restore reviewed bytes, but rewrite the reviewed base itself (non-fast-forward ancestry) -> must reject.
+    git(repo, 'reset', '--soft', plan_tampered.base)
+    git(repo, 'commit', '--amend', '--no-edit', '-m', 'Rewritten base')
+    (repo / 'other.txt').write_bytes(b'other change\n')
+    git(repo, 'push', '--force', 'origin', 'main')
+    status, detail = apply_commit(root, plan_tampered)
+    assert status == 'rejected' and 'HEAD or push destination changed' in detail
+    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
