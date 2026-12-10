@@ -7,8 +7,8 @@ from tools.knowledge.config import QdrantConfig, QdrantDataCollectionConfig
 from tools.knowledge.embeddings.hashing import HashingEmbeddingModel
 from tools.knowledge.indexes.chat_history import (
     build_chat_history_points,
-    chat_history_point_id,
     chat_history_payload,
+    chat_history_point_id,
     find_chat_history_turn,
     index_chat_history_collection,
     index_chat_history_turn,
@@ -292,5 +292,6 @@ def test_search_chat_history_collection_returns_evidence_items():
     assert item.confidence == 0.87
     assert item.metadata["session_id"] == "session-1"
     assert item.metadata["score"] == 0.87
+    assert client.last_query is not None
     assert client.last_query["collection_name"] == "agent_chat_history"
-    assert client.last_query["limit"] == 5
+    assert client.last_query["limit"] > 5  # Overfetch for recency reranking.

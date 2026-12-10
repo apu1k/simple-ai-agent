@@ -6,7 +6,6 @@ from core.tool_registry import registry
 from runtime.prompt import build_system_prompt
 from tools.knowledge.models import EvidenceBundle, EvidenceItem, KnowledgeSearchResult
 
-
 knowledge_tool_module = importlib.import_module("tools.knowledge.tool")
 
 
@@ -157,3 +156,25 @@ def test_synthesis_failure_falls_back_to_raw(monkeypatch, tmp_path):
     assert output["requested_response_mode"] == "synthesized"
     assert output["synthesis_error"] == "invalid structured response"
     assert output["evidence"][0]["content"] == "Raw evidence"
+
+
+def test_search_filters_have_typed_optional_schema_and_reach_engine(monkeypatch, tmp_path):
+    from llm.schema import tool_spec_to_responses_function
+
+    spec = registry.get("knowledge_search")
+    assert spec is not None
+    parameters = tool_spec_to_responses_function(spec)["parameters"]
+    assert parameters["properties"]["since_days"]["type"] == "integer"
+    assert parameters["properties"]["category"]["type"] == "string"
+    assert not {"since_days", "category"} & set(parameters["required"])
+
+    class FilterAssertingEngine(FakeEngine):
+        def search(self, request):
+            assert request.since_days == 14
+            assert request.category == "decision"
+            return super().search(request)
+
+    monkeypatch.setattr(knowledge_tool_module, "_ENGINE", FilterAssertingEngine())
+    knowledge_tool_module.knowledge_search(
+        _state(tmp_path), "test query", response_mode="raw", since_days=14, category="decision",
+    )

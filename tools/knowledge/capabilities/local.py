@@ -1,16 +1,32 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from tools.knowledge.config import QdrantConfig, load_knowledge_config
 from tools.knowledge.embeddings import create_embedding_model
 from tools.knowledge.embeddings.base import EmbeddingModel
-from tools.knowledge.indexes.chat_history import search_chat_history_collection
+from tools.knowledge.indexes.chat_history import (
+    iter_chat_file_records,
+    search_chat_history_collection,
+)
 from tools.knowledge.indexes.long_term_memory import search_long_term_memory_collection
-from tools.knowledge.models import EvidenceBundle, EvidenceItem, KnowledgeSearchRequest
-from tools.knowledge.stores.local import JsonChatStore, SimpleMemoryStore
-from tools.knowledge.stores.qdrant import create_qdrant_client
+from tools.knowledge.memory_store import is_active_memory, iter_memory_file, memory_path
+from tools.knowledge.models import (
+    EvidenceBundle,
+    EvidenceItem,
+    KnowledgeSearchRequest,
+    recency_boost,
+)
+from tools.knowledge.runtime import open_query_client
+from tools.knowledge.stores.local import (
+    _make_relevant_snippet,
+    _match_score,
+    _normalize_for_dedup,
+    _tokens,
+)
 
 
 class SearchRecentChatsCapability:
@@ -43,24 +59,25 @@ class SearchRecentChatsCapability:
 
     def _search_qdrant(self, request: KnowledgeSearchRequest) -> list[EvidenceItem]:
         try:
-            return search_chat_history_collection(
-                client=self._get_qdrant_client(),
-                config=self.qdrant_config,
-                query=request.query,
-                embedding_model=self._get_embedding_model(),
-                limit=int(request.max_results),
+            client_context = (
+                nullcontext(self._qdrant_client) if self._qdrant_client is not None
+                else open_query_client(self.qdrant_config)
             )
-        except Exception as exc:
+            with client_context as client:
+                return search_chat_history_collection(
+                    client=client,
+                    config=self.qdrant_config,
+                    query=request.query,
+                    embedding_model=self._get_embedding_model(),
+                    limit=int(request.max_results),
+                    since_days=request.since_days,
+                )
+        except Exception as exc:  # noqa: BLE001 - vector retrieval is best effort
             # The vector collection may not be indexed yet. Keep the capability
             # useful by falling back to the local keyword store.
             self._diagnostics["qdrant_error"] = str(exc)
             self._qdrant_failed = True
             return []
-
-    def _get_qdrant_client(self) -> Any:
-        if self._qdrant_client is None:
-            self._qdrant_client = create_qdrant_client(self.qdrant_config)
-        return self._qdrant_client
 
     def _get_embedding_model(self) -> EmbeddingModel:
         if self._embedding_model is None:
@@ -70,27 +87,34 @@ class SearchRecentChatsCapability:
 
 def _search_local_chat_history(request: KnowledgeSearchRequest) -> EvidenceBundle:
     root = Path(request.cwd) / ".agent_chat_history"
-    store = JsonChatStore(root)
-    hits = store.search(request.query, max_results=int(request.max_results))
-
-    items = [
-        EvidenceItem(
+    now = datetime.now(UTC)
+    query_tokens = _tokens(request.query)
+    ranked: dict[str, tuple[float, EvidenceItem]] = {}
+    for path, line, parsed in iter_chat_file_records(root):
+        metadata = parsed["metadata"]
+        boost = recency_boost(metadata, request.since_days, now)
+        if boost is None:
+            continue
+        score = _match_score(request.query, query_tokens, parsed["searchable_content"])
+        if score <= 0:
+            continue
+        content = _make_relevant_snippet(parsed["display_content"], request.query, query_tokens)
+        # Original/working streams can repeat a turn. Keep the best occurrence
+        # after filtering, so an old duplicate cannot hide the newer one.
+        key = _normalize_for_dedup(content)
+        rank = score + boost
+        previous = ranked.get(key)
+        if previous is not None and previous[0] >= rank:
+            continue
+        ranked[key] = (rank, EvidenceItem(
             type="chat_match",
             source="chat_history",
-            title=f"{hit['path']}:{hit['line']}",
-            content=hit["content"],
-            confidence=float(hit.get("score", 0.7)),
-            metadata={
-                "path": hit["path"],
-                "line": hit["line"],
-                "score": hit.get("score"),
-                **hit.get("metadata", {}),
-            },
-        )
-        for hit in hits
-    ]
-
-    return _bundle_chat_items(items)
+            title=f"{path}:{line}",
+            content=content,
+            confidence=score,
+            metadata={**metadata, "path": str(path), "line": line, "score": score},
+        ))
+    return _bundle_chat_items(_top_items(list(ranked.values()), request.max_results))
 
 
 def _bundle_chat_items(items: list[EvidenceItem]) -> EvidenceBundle:
@@ -113,12 +137,11 @@ class SearchLongTermMemoryCapability:
         self.qdrant_config = qdrant_config or load_knowledge_config().qdrant
         self._qdrant_client = qdrant_client
         self._embedding_model = embedding_model
-        self._qdrant_failed = False
         self._diagnostics: dict[str, Any] = _initial_diagnostics(self.qdrant_config.enabled)
 
     def search(self, request: KnowledgeSearchRequest) -> EvidenceBundle:
         self._diagnostics = _initial_diagnostics(self.qdrant_config.enabled)
-        if self.qdrant_config.enabled and not self._qdrant_failed:
+        if self.qdrant_config.enabled:
             self._diagnostics["qdrant_attempted"] = True
             items = self._search_qdrant(request)
             if items:
@@ -133,24 +156,26 @@ class SearchLongTermMemoryCapability:
 
     def _search_qdrant(self, request: KnowledgeSearchRequest) -> list[EvidenceItem]:
         try:
-            return search_long_term_memory_collection(
-                client=self._get_qdrant_client(),
-                config=self.qdrant_config,
-                query=request.query,
-                embedding_model=self._get_embedding_model(),
-                limit=int(request.max_results),
+            client_context = (
+                nullcontext(self._qdrant_client) if self._qdrant_client is not None
+                else open_query_client(self.qdrant_config)
             )
-        except Exception as exc:
+            with client_context as client:
+                return search_long_term_memory_collection(
+                    client=client,
+                    config=self.qdrant_config,
+                    query=request.query,
+                    embedding_model=self._get_embedding_model(),
+                    limit=int(request.max_results),
+                    since_days=request.since_days,
+                    category=request.category,
+                    path=memory_path(Path(request.cwd)),
+                )
+        except Exception as exc:  # noqa: BLE001 - vector retrieval is best effort
             # The vector collection may not be indexed yet. Keep the capability
             # useful by falling back to the local keyword store.
             self._diagnostics["qdrant_error"] = str(exc)
-            self._qdrant_failed = True
             return []
-
-    def _get_qdrant_client(self) -> Any:
-        if self._qdrant_client is None:
-            self._qdrant_client = create_qdrant_client(self.qdrant_config)
-        return self._qdrant_client
 
     def _get_embedding_model(self) -> EmbeddingModel:
         if self._embedding_model is None:
@@ -159,28 +184,35 @@ class SearchLongTermMemoryCapability:
 
 
 def _search_local_long_term_memory(request: KnowledgeSearchRequest) -> EvidenceBundle:
-    memory_path = Path(request.cwd) / "runtime" / "knowledge" / "memory.jsonl"
-    store = SimpleMemoryStore(memory_path)
-    hits = store.search(request.query, max_results=int(request.max_results))
-
-    items = [
-        EvidenceItem(
+    path = memory_path(Path(request.cwd))
+    now = datetime.now(UTC)
+    query_tokens = _tokens(request.query)
+    ranked: list[tuple[float, EvidenceItem]] = []
+    for line, content, metadata in iter_memory_file(path):
+        if not is_active_memory(metadata):
+            continue
+        if request.category is not None and metadata.get("category") != request.category:
+            continue
+        boost = recency_boost(metadata, request.since_days, now)
+        if boost is None:
+            continue
+        score = _match_score(request.query, query_tokens, content)
+        if score <= 0:
+            continue
+        ranked.append((score + boost, EvidenceItem(
             type="memory_match",
             source="long_term_memory",
-            title=f"{hit['path']}:{hit['line']}",
-            content=hit["content"],
-            confidence=float(hit.get("score", 0.75)),
-            metadata={
-                "path": hit["path"],
-                "line": hit["line"],
-                "score": hit.get("score"),
-                **hit.get("metadata", {}),
-            },
-        )
-        for hit in hits
-    ]
+            title=f"{path}:{line}",
+            content=content,
+            confidence=score,
+            metadata={**metadata, "path": str(path), "line": line, "score": score},
+        )))
+    return _bundle_memory_items(_top_items(ranked, request.max_results))
 
-    return _bundle_memory_items(items)
+
+def _top_items(ranked: list[tuple[float, EvidenceItem]], limit: int) -> list[EvidenceItem]:
+    ranked.sort(key=lambda hit: hit[0], reverse=True)
+    return [item for _, item in ranked[:int(limit)]]
 
 
 def _bundle_memory_items(items: list[EvidenceItem]) -> EvidenceBundle:

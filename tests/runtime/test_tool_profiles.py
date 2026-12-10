@@ -3,8 +3,8 @@
 import pytest
 
 from core.tool_registry import ToolRegistry, ToolSpec
-from runtime.prompt import build_system_prompt
 from night_shifts.worker_capabilities import RUN_COMMAND_TOOL, worker_tool_names
+from runtime.prompt import build_system_prompt
 from runtime.tool_profiles import (
     AgentProfile,
     build_profile_registry,
@@ -138,3 +138,31 @@ def test_unknown_profile_is_rejected():
         profile_tool_names("administrator")
     with pytest.raises(ValueError, match="Unknown worker profile"):
         worker_tool_names("administrator")
+
+
+def test_memory_tools_and_mutations_are_exclusive_to_head():
+    from core.tool_registry import registry
+    from llm.schema import build_tools_list
+    from tools.knowledge import memory_tools
+
+    memory_names = {"memory_save", "memory_update", "memory_forget", "memory_list"}
+    for name in memory_names:
+        spec = registry.get(name)
+        assert spec is not None and spec.function is getattr(memory_tools, name)
+        assert spec.requires_state
+    schemas = {
+        tool["name"]: tool["parameters"]
+        for tool in build_tools_list(registry.select(sorted(memory_names)), api_type="responses")
+    }
+    assert schemas["memory_save"]["required"] == ["content"]
+    assert schemas["memory_save"]["properties"]["tags"]["items"]["type"] == "string"
+    assert schemas["memory_update"]["required"] == ["memory_id"]
+    assert schemas["memory_update"]["properties"]["pinned"]["type"] == "boolean"
+    assert schemas["memory_forget"]["required"] == ["memory_id"]
+    assert schemas["memory_list"]["required"] == []
+    assert schemas["memory_list"]["properties"]["limit"]["type"] == "integer"
+
+    source = _source_registry()
+    for profile in AgentProfile:
+        selected = set(build_profile_registry(profile, source_registry=source).names())
+        assert selected & memory_names == (memory_names if profile is AgentProfile.HEAD else set())

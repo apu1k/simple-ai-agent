@@ -1,57 +1,57 @@
 from __future__ import annotations
 
-import json
 import re
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from tools.knowledge.config import QdrantConfig, QdrantDataCollectionConfig
 from tools.knowledge.embeddings.base import EmbeddingModel
+from tools.knowledge.embeddings.factory import create_embedding_model
 from tools.knowledge.indexes.chat_history import ensure_evidence_collection
-from tools.knowledge.models import EvidenceItem
+from tools.knowledge.memory_store import is_active_memory, iter_memory_file
+from tools.knowledge.models import EvidenceItem, recency_boost, rerank_candidate_limit
 from tools.knowledge.stores.qdrant import QdrantUnavailableError
 
 LONG_TERM_MEMORY_SCHEMA_VERSION = 1
 DEFAULT_MEMORY_SOURCE_KEY = "long_term_memory"
 BATCH_SIZE = 128
-CONTENT_KEYS = {"content", "text", "memory"}
 
 
-def iter_long_term_memory_records(path: Path) -> Iterable[dict[str, Any]]:
-    """Yield parsed long-term-memory records suitable for evidence indexing."""
-    if not path.exists() or not path.is_file():
-        return
-
+def iter_long_term_memory_records(
+    path: Path, *, include_inactive: bool = False,
+) -> Iterable[dict[str, Any]]:
+    """Yield memory records; only legacy records are deduplicated by content."""
     seen_content: set[str] = set()
-    try:
-        with path.open("r", encoding="utf-8", errors="replace") as handle:
-            for line_number, line in enumerate(handle, start=1):
-                record = _parse_memory_line(line)
-                content = record["content"].strip()
-                if not content:
-                    continue
-
-                dedupe_key = _normalize_for_dedup(content)
-                if dedupe_key in seen_content:
-                    continue
-                seen_content.add(dedupe_key)
-
-                yield {
-                    "path": str(path),
-                    "line": line_number,
-                    "title": f"{path}:{line_number}",
-                    "content": content,
-                    "embedding_text": content,
-                    "metadata": record["metadata"],
-                }
-    except OSError:
-        return
+    for line, content, metadata in iter_memory_file(path):
+        if not include_inactive and not is_active_memory(metadata):
+            continue
+        if not include_inactive and _memory_id(metadata) is None:
+            dedupe_key = re.sub(r"\s+", " ", content).strip().lower()
+            if dedupe_key in seen_content:
+                continue
+            seen_content.add(dedupe_key)
+        yield {
+            "path": str(path),
+            "line": line,
+            "title": f"{path}:{line}",
+            "content": content,
+            "embedding_text": content,
+            "metadata": metadata,
+        }
 
 
-def memory_point_id(path: str, line: int) -> str:
-    """Return a stable Qdrant-compatible UUID for one memory record."""
-    return str(uuid5(NAMESPACE_URL, f"ai-agent:knowledge:long-term-memory:{path}:{line}"))
+def _memory_id(metadata: dict[str, Any]) -> str | None:
+    value = metadata.get("id")
+    return value if isinstance(value, str) and value else None
+
+
+def memory_point_id(path: str, line: int, memory_id: str | None = None) -> str:
+    """Use stable structured IDs, retaining path:line for legacy points."""
+    key = f"id:{memory_id}" if memory_id else f"{path}:{line}"
+    return str(uuid5(NAMESPACE_URL, f"ai-agent:knowledge:long-term-memory:{key}"))
 
 
 def memory_payload(
@@ -81,13 +81,20 @@ def build_long_term_memory_points(
     embedding_model: EmbeddingModel,
 ) -> list[dict[str, Any]]:
     """Build vector points for the long-term-memory evidence collection."""
-    records = list(iter_long_term_memory_records(path))
+    return _build_points(list(iter_long_term_memory_records(path)), collection, embedding_model)
+
+
+def _build_points(
+    records: list[dict[str, Any]],
+    collection: QdrantDataCollectionConfig,
+    embedding_model: EmbeddingModel,
+) -> list[dict[str, Any]]:
     vectors = embedding_model.embed_texts(
         [str(record["embedding_text"]) for record in records]
     )
     return [
         {
-            "id": memory_point_id(record["path"], int(record["line"])),
+            "id": memory_point_id(record["path"], record["line"], _memory_id(record["metadata"])),
             "vector": vector,
             "payload": memory_payload(record, collection),
         }
@@ -126,6 +133,41 @@ def index_long_term_memory_collection(
     return len(points)
 
 
+def sync_long_term_memory_entry(
+    client: Any,
+    config: QdrantConfig,
+    path: Path,
+    memory_id: str,
+    embedding_model: EmbeddingModel | None = None,
+) -> int:
+    """Upsert one active memory or delete its point without loading an embedder."""
+    collection = config.data_collections.get(DEFAULT_MEMORY_SOURCE_KEY)
+    if not config.enabled or collection is None or not memory_id:
+        return 0
+
+    record = next((
+        record for record in iter_long_term_memory_records(path, include_inactive=True)
+        if _memory_id(record["metadata"]) == memory_id
+    ), None)
+    if record is None or not is_active_memory(record["metadata"]):
+        if not client.collection_exists(collection.collection):
+            return 0
+        client.delete(
+            collection_name=collection.collection,
+            points_selector=[memory_point_id("", 0, memory_id)],
+            wait=True,
+        )
+    else:
+        ensure_evidence_collection(client, collection.collection, config.vector_size, config.distance)
+        model = embedding_model or create_embedding_model(config)
+        client.upsert(
+            collection_name=collection.collection,
+            points=[_to_qdrant_point(point) for point in _build_points([record], collection, model)],
+            wait=True,
+        )
+    return 1
+
+
 def search_long_term_memory_collection(
     client: Any,
     config: QdrantConfig,
@@ -133,83 +175,109 @@ def search_long_term_memory_collection(
     embedding_model: EmbeddingModel,
     limit: int = 10,
     source_key: str = DEFAULT_MEMORY_SOURCE_KEY,
+    *,
+    since_days: int | None = None,
+    category: str | None = None,
+    path: Path | None = None,
 ) -> list[EvidenceItem]:
-    """Search the long-term-memory evidence collection and return evidence items."""
+    """Search the vector mirror, validating against durable memory when provided."""
     collection = config.data_collections.get(source_key)
     if collection is None:
         raise ValueError(f"Missing Qdrant data collection config: {source_key}")
 
+    limit = max(1, int(limit))
     raw_results = _query_points(
         client=client,
         collection_name=collection.collection,
         query_vector=embedding_model.embed_text(query),
-        limit=max(1, int(limit)),
+        limit=rerank_candidate_limit(limit),
     )
-
-    items: list[EvidenceItem] = []
+    snapshot = _MemorySnapshot(path) if path is not None else None
+    now = datetime.now(UTC)
+    score_direction = -1 if config.distance.strip().lower() in {"euclid", "euclidean"} else 1
+    ranked: list[tuple[float, EvidenceItem]] = []
+    seen_ids: set[str] = set()
     for point in raw_results:
         payload = _point_payload(point)
-        if payload.get("index_kind") != "evidence_collection":
-            continue
-        if payload.get("source_key") != source_key:
+        if payload.get("index_kind") != "evidence_collection" or payload.get("source_key") != source_key:
             continue
 
-        metadata = dict(payload.get("metadata", {}))
+        metadata = dict(payload.get("metadata") or {})
+        if not is_active_memory(metadata):
+            continue
+        if snapshot is not None:
+            current = snapshot.match(payload, metadata)
+            if current is None:
+                continue
+            metadata = current
+
+        if category is not None and metadata.get("category") != category:
+            continue
+        boost = recency_boost(metadata, since_days, now)
+        if boost is None:
+            continue
+        memory_id = _memory_id(metadata)
+        if memory_id is not None:
+            if memory_id in seen_ids:
+                continue
+            seen_ids.add(memory_id)
+
+        score = _point_score(point)
         metadata.update(
             {
                 "path": payload.get("path"),
                 "line": payload.get("line"),
-                "score": _point_score(point),
+                "score": score,
                 "source_key": payload.get("source_key"),
                 "source_type": payload.get("source_type"),
             }
         )
-        items.append(
-            EvidenceItem(
-                type=str(payload.get("type", "memory_match")),
-                source=str(payload.get("source", "long_term_memory")),
-                title=payload.get("title"),
-                content=str(payload.get("content", "")),
-                confidence=round(max(0.0, min(_point_score(point), 1.0)), 4),
-                metadata=metadata,
-            )
-        )
+        ranked.append((score_direction * score + boost, EvidenceItem(
+            type=str(payload.get("type", "memory_match")),
+            source=str(payload.get("source", "long_term_memory")),
+            title=payload.get("title"),
+            content=str(payload.get("content", "")),
+            confidence=round(max(0.0, min(score, 1.0)), 4),
+            metadata=metadata,
+        )))
 
-    return items
-
-
-def _parse_memory_line(line: str) -> dict[str, Any]:
-    stripped = line.strip()
-    if not stripped:
-        return {"content": "", "metadata": {}}
-
-    try:
-        parsed = json.loads(stripped)
-    except json.JSONDecodeError:
-        return {"content": stripped, "metadata": {"format": "text"}}
-
-    if not isinstance(parsed, dict):
-        return {"content": str(parsed), "metadata": {"format": "json"}}
-
-    content = ""
-    for key in CONTENT_KEYS:
-        value = parsed.get(key)
-        if value is not None:
-            content = _string_value(value)
-            if content:
-                break
-
-    metadata = {key: value for key, value in parsed.items() if key not in CONTENT_KEYS}
-    metadata.setdefault("format", "jsonl")
-    return {"content": content or stripped, "metadata": metadata}
+    ranked.sort(key=lambda hit: hit[0], reverse=True)
+    return [item for _, item in ranked[:limit]]
 
 
-def _string_value(value: Any) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, str):
-        return value.strip()
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+class _MemorySnapshot:
+    """Use the JSONL source of truth even while background sync is pending."""
+
+    def __init__(self, path: Path):
+        self.path = path.resolve()
+        self.exists = path.exists()
+        self.by_line = {line: (content, meta) for line, content, meta in iter_memory_file(path)}
+        self.by_id = {
+            meta["id"]: (content, meta) for content, meta in self.by_line.values()
+            if isinstance(meta.get("id"), str) and meta["id"]
+        }
+
+    def match(self, payload: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any] | None:
+        memory_id = metadata.get("id")
+        record = None
+        if isinstance(memory_id, str) and memory_id:
+            # Never serve structured data from a different root or a lost file.
+            record = self.by_id.get(memory_id)
+        elif self.exists or self.by_line:
+            path = payload.get("path")
+            line = payload.get("line")
+            if isinstance(path, str) and isinstance(line, int) and Path(path).resolve() == self.path:
+                record = self.by_line.get(line)
+        else:
+            # Backward compatibility for legacy collections used without a local file.
+            return metadata
+
+        if record is None:
+            return None
+        content, current = record
+        if not is_active_memory(current) or content != payload.get("content"):
+            return None
+        return dict(current)
 
 
 def _to_qdrant_point(point: dict[str, Any]) -> Any:
@@ -261,7 +329,3 @@ def _point_score(point: Any) -> float:
 def _batches(items: list[dict[str, Any]], batch_size: int) -> Iterable[list[dict[str, Any]]]:
     for index in range(0, len(items), batch_size):
         yield items[index : index + batch_size]
-
-
-def _normalize_for_dedup(content: str) -> str:
-    return re.sub(r"\s+", " ", content).strip().lower()

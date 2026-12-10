@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any
 from uuid import NAMESPACE_URL, uuid5
 
 from tools.knowledge.config import QdrantConfig, QdrantDataCollectionConfig
 from tools.knowledge.embeddings.base import EmbeddingModel
-from tools.knowledge.models import EvidenceItem
-from tools.knowledge.stores.local import _parse_chat_line
+from tools.knowledge.models import EvidenceItem, recency_boost, rerank_candidate_limit
+from tools.knowledge.stores.local import SEARCHABLE_SUFFIXES, _parse_chat_line
 from tools.knowledge.stores.qdrant import QdrantUnavailableError
 
 CHAT_HISTORY_SCHEMA_VERSION = 1
@@ -20,44 +22,44 @@ CHAT_TURN_FILE_SUFFIX = ".jsonl"
 
 def iter_chat_history_records(root: Path) -> Iterable[dict[str, Any]]:
     """Yield parsed chat-history records suitable for evidence indexing."""
-    if not root.exists() or not root.is_dir():
-        return
-
     seen_content: set[str] = set()
+    for path, line, parsed in iter_chat_file_records(root, turn_files_only=True):
+        if not _is_chat_turn_record(parsed):
+            continue
+        # Embed only readable dialogue, not metadata from the JSONL record.
+        content = str(parsed["display_content"]).strip()
+        dedupe_key = _normalize_for_dedup(content)
+        if not content or dedupe_key in seen_content:
+            continue
+        seen_content.add(dedupe_key)
+        yield {
+            "path": str(path),
+            "line": line,
+            "title": f"{path}:{line}",
+            "content": content,
+            "embedding_text": content,
+            "metadata": parsed["metadata"],
+        }
+
+
+def iter_chat_file_records(
+    root: Path, *, turn_files_only: bool = False,
+) -> Iterable[tuple[Path, int, dict[str, Any]]]:
+    """Scan existing chat files, without deduplicating before filters/ranking."""
+    if not root.is_dir():
+        return
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if not _is_chat_turn_file(path):
+        if turn_files_only:
+            if not _is_chat_turn_file(path):
+                continue
+        elif path.suffix.lower() not in SEARCHABLE_SUFFIXES:
             continue
-
         try:
             with path.open("r", encoding="utf-8", errors="replace") as handle:
                 for line_number, line in enumerate(handle, start=1):
-                    parsed = _parse_chat_line(line)
-                    if not _is_chat_turn_record(parsed):
-                        continue
-
-                    content = str(parsed["display_content"]).strip()
-                    # Embed only the readable conversation text, not the raw JSONL
-                    # record. The raw record contains metadata such as cwd/model/state
-                    # that is useful for provenance but harmful noise for semantic search.
-                    search_text = content
-                    if not content or not search_text:
-                        continue
-
-                    dedupe_key = _normalize_for_dedup(content)
-                    if dedupe_key in seen_content:
-                        continue
-                    seen_content.add(dedupe_key)
-
-                    yield {
-                        "path": str(path),
-                        "line": line_number,
-                        "title": f"{path}:{line_number}",
-                        "content": content,
-                        "embedding_text": search_text,
-                        "metadata": parsed["metadata"],
-                    }
+                    yield path, line_number, _parse_chat_line(line)
         except OSError:
             continue
 
@@ -175,7 +177,7 @@ def ensure_evidence_collection(
         try:
             client.get_collection(collection_name)
             return
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - older clients raise on missing collections
             pass
 
     client.create_collection(
@@ -269,20 +271,25 @@ def search_chat_history_collection(
     embedding_model: EmbeddingModel,
     limit: int = 10,
     source_key: str = DEFAULT_CHAT_HISTORY_SOURCE_KEY,
+    *,
+    since_days: int | None = None,
 ) -> list[EvidenceItem]:
     """Search the chat-history evidence collection and return evidence items."""
     collection = config.data_collections.get(source_key)
     if collection is None:
         raise ValueError(f"Missing Qdrant data collection config: {source_key}")
 
+    limit = max(1, int(limit))
     raw_results = _query_points(
         client=client,
         collection_name=collection.collection,
         query_vector=embedding_model.embed_text(query),
-        limit=max(1, int(limit)),
+        limit=rerank_candidate_limit(limit),
     )
 
-    items: list[EvidenceItem] = []
+    now = datetime.now(UTC)
+    score_direction = -1 if config.distance.strip().lower() in {"euclid", "euclidean"} else 1
+    ranked: list[tuple[float, EvidenceItem]] = []
     for point in raw_results:
         payload = _point_payload(point)
         if payload.get("index_kind") != "evidence_collection":
@@ -290,28 +297,31 @@ def search_chat_history_collection(
         if payload.get("source_key") != source_key:
             continue
 
-        metadata = dict(payload.get("metadata", {}))
+        metadata = dict(payload.get("metadata") or {})
+        boost = recency_boost(metadata, since_days, now)
+        if boost is None:
+            continue
+        score = _point_score(point)
         metadata.update(
             {
                 "path": payload.get("path"),
                 "line": payload.get("line"),
-                "score": _point_score(point),
+                "score": score,
                 "source_key": payload.get("source_key"),
                 "source_type": payload.get("source_type"),
             }
         )
-        items.append(
-            EvidenceItem(
-                type=str(payload.get("type", "chat_match")),
-                source=str(payload.get("source", "chat_history")),
-                title=payload.get("title"),
-                content=str(payload.get("content", "")),
-                confidence=round(max(0.0, min(_point_score(point), 1.0)), 4),
-                metadata=metadata,
-            )
-        )
+        ranked.append((score_direction * score + boost, EvidenceItem(
+            type=str(payload.get("type", "chat_match")),
+            source=str(payload.get("source", "chat_history")),
+            title=payload.get("title"),
+            content=str(payload.get("content", "")),
+            confidence=round(max(0.0, min(score, 1.0)), 4),
+            metadata=metadata,
+        )))
 
-    return items
+    ranked.sort(key=lambda hit: hit[0], reverse=True)
+    return [item for _, item in ranked[:limit]]
 
 
 def _qdrant_distance(models: Any, distance: str) -> Any:

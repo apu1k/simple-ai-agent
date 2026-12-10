@@ -1,16 +1,34 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from tools._base import tool
-from tools.knowledge.config import load_knowledge_config
+from tools.knowledge.config import QdrantConfig, load_knowledge_config
 from tools.knowledge.engine import KnowledgeEngine
+from tools.knowledge.memory_store import MEMORY_CATEGORIES, normalize_category
 from tools.knowledge.models import KnowledgeSearchRequest
+from tools.knowledge.registry import CapabilityRegistry
+from tools.knowledge.runtime import open_query_client
 from tools.knowledge.synthesizer import KnowledgeSynthesizer
 
 
-_ENGINE = KnowledgeEngine()
+class _EmbeddedRouterClient:
+    """Don't let the cached router hold an exclusive embedded Qdrant lock."""
+
+    def __init__(self, config: QdrantConfig):
+        self.config = config
+
+    def query_points(self, **kwargs: Any) -> Any:
+        with open_query_client(self.config) as client:
+            return client.query_points(**kwargs)
+
+
 _CONFIG = load_knowledge_config()
+_ENGINE = KnowledgeEngine(registry=CapabilityRegistry(
+    qdrant_config=_CONFIG.qdrant,
+    qdrant_client=_EmbeddedRouterClient(_CONFIG.qdrant) if _CONFIG.qdrant.mode == "local" else None,
+))
 _SYNTHESIZER = KnowledgeSynthesizer(_CONFIG.synthesis)
 
 
@@ -52,6 +70,18 @@ _SYNTHESIZER = KnowledgeSynthesizer(_CONFIG.synthesis)
             "description": "Whether network-backed capabilities may run.",
             "default": False,
         },
+        "since_days": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Only include chats/memories from the last N days when dated.",
+            "default": None,
+        },
+        "category": {
+            "type": "string",
+            "enum": list(MEMORY_CATEGORIES),
+            "description": "Optional category for durable memory matches; does not filter chats.",
+            "default": None,
+        },
         "response_mode": {
             "type": "string",
             "enum": ["synthesized", "raw", "both"],
@@ -85,7 +115,11 @@ def knowledge_search(
     include_trace=False,
     allow_network=False,
     response_mode="synthesized",
+    since_days: int | None = None,
+    category: str | None = None,
 ) -> str:
+    if since_days is not None and (type(since_days) is not int or since_days < 1):
+        raise ValueError("since_days must be a positive integer.")
     mode = _parse_response_mode(response_mode)
     request = KnowledgeSearchRequest(
         query=query,
@@ -95,6 +129,8 @@ def knowledge_search(
         include_trace=_parse_bool(include_trace, default=False),
         allow_network=_parse_bool(allow_network, default=False),
         cwd=str(state.cwd),
+        since_days=since_days,
+        category=normalize_category(category) if category is not None else None,
     )
 
     result = _ENGINE.search(request)

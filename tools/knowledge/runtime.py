@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Callable
+from typing import Any
 
 from tools.knowledge.config import QdrantConfig, load_knowledge_config
 from tools.knowledge.embeddings.factory import create_embedding_model
 from tools.knowledge.indexes.chat_history import index_chat_history_turn
+from tools.knowledge.indexes.long_term_memory import (
+    DEFAULT_MEMORY_SOURCE_KEY,
+    sync_long_term_memory_entry,
+)
 from tools.knowledge.stores.qdrant import create_qdrant_client
 
 _LOGGER = logging.getLogger(__name__)
@@ -72,6 +78,45 @@ def schedule_chat_turn_index(
         name=f"knowledge-chat-index-{session_id[:8]}-{turn_index}",
         action=lambda: index_persisted_chat_turn(path, session_id, turn_index),
     )
+
+
+@contextmanager
+def open_query_client(config: QdrantConfig) -> Iterator[Any]:
+    """Close embedded Qdrant before the next read or background write."""
+    with _KNOWLEDGE_WORK_LOCK if config.mode == "local" else nullcontext():
+        client = create_qdrant_client(config)
+        try:
+            yield client
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
+
+def schedule_memory_sync(path: Path, *memory_ids: str) -> threading.Thread:
+    """Mirror committed memories into Qdrant without blocking the caller."""
+    return _start_daemon(
+        name="knowledge-memory-sync",
+        action=lambda: _sync_persisted_memories(path, memory_ids),
+    )
+
+
+def _sync_persisted_memories(path: Path, memory_ids: tuple[str, ...]) -> None:
+    config = load_knowledge_config().qdrant
+    if not config.enabled or DEFAULT_MEMORY_SOURCE_KEY not in config.data_collections:
+        return
+
+    # Re-read the source under the indexing lock rather than enqueueing stale
+    # record snapshots. Even if jobs run out of order, the latest edit wins.
+    with _KNOWLEDGE_WORK_LOCK:
+        client = create_qdrant_client(config)
+        try:
+            for memory_id in memory_ids:
+                sync_long_term_memory_entry(client, config, path, memory_id)
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
 
 
 def _start_daemon(name: str, action: Callable[[], object]) -> threading.Thread:

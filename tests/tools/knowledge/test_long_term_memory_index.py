@@ -199,5 +199,6 @@ def test_search_long_term_memory_collection_returns_evidence_items():
     assert item.confidence == 0.91
     assert item.metadata["tags"] == ["privacy"]
     assert item.metadata["score"] == 0.91
+    assert client.last_query is not None
     assert client.last_query["collection_name"] == "agent_long_term_memory"
-    assert client.last_query["limit"] == 5
+    assert client.last_query["limit"] > 5  # Overfetch for recency reranking.
