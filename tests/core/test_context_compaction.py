@@ -1,21 +1,27 @@
 """
 tests/core/test_context_compaction.py
 
-Coverage for Layer 0 context compaction (core/context_compaction.py) and its
-between-turn hook in core/agent.py.
+Coverage for context compaction and in-turn protection in the agent loop.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
+
+import pytest
 
 from core.agent import Agent
 from core.context_compaction import (
+    COMPACTION_SUMMARY_HEADER,
+    COMPACTION_SUMMARY_KEY,
     CONTEXT_COMPACTION_PREFIX,
     INTERNAL_USER_KEY,
+    SUMMARY_SECTIONS,
     TOOL_RESULT_SUMMARY_KEY,
     CompactionSettings,
+    compact_history,
     estimate_tokens,
     find_cut_index,
     is_user_input,
@@ -25,8 +31,16 @@ from core.context_compaction import (
     tool_result_summary,
     usage_input_tokens,
 )
-from core.tool_registry import ToolRegistry
-from llm.responses_transcript import RESULT_OVERRIDES_KEY, RESULT_STATUSES_KEY, SEQUENCE_KEY, entry, for_responses
+from core.tool_registry import ToolRegistry, ToolSpec
+from llm.anthropic_transcript import NATIVE_KEY, replayable_native_indices
+from llm.base import LLMResponse, NativeToolCall
+from llm.responses_transcript import (
+    RESULT_OVERRIDES_KEY,
+    RESULT_STATUSES_KEY,
+    SEQUENCE_KEY,
+    entry,
+    for_responses,
+)
 
 BIG = "x" * 4_000  # ~1,000 estimated tokens
 SUMMARY = 'TOOL RESULT: read_file path="notes.txt" (returned)'
@@ -330,3 +344,293 @@ def test_agent_reset_clears_compaction_usage_marker():
     agent._compacted_usage = object()
     agent.reset("sys")
     assert agent._compacted_usage is None
+
+
+LAYER1 = replace(SETTINGS, layer1_trigger_tokens=500, layer1_min_turns=3, max_summary_chars=900)
+
+
+def _large_history() -> list[dict]:
+    messages = _history()
+    messages[1]["content"] = "Keep results offline.\nAPI_KEY=credential-fixture\n" + "a" * 1_000
+    messages[4]["content"] = "Reviewed notes. " + "b" * 1_000
+    messages[8]["content"] = "Still need a review. " + "c" * 1_000
+    return messages
+
+
+class _SummaryLLM(_RecordingLLM):
+    def __init__(self):
+        super().__init__()
+        self.summary_inputs = []
+        self.invalid = None
+
+    def chat(self, messages, tools=None, tool_choice=None):
+        if not messages[0]["content"].startswith("Build a compact conversation checkpoint"):
+            return super().chat(messages, tools, tool_choice)
+        assert tools is None and tool_choice is None
+        source = json.loads(messages[1]["content"])
+        self.summary_inputs.append(source)
+        if isinstance(self.invalid, Exception):
+            raise self.invalid
+        if self.invalid is not None:
+            return self.invalid
+        ids = {heading: [] for heading in SUMMARY_SECTIONS}
+        for key, value in source["evidence"].items():
+            for i, label in enumerate(("User:", "Tool record:", "Assistant (reported):", "File reference:")):
+                if value.startswith(label) and not ids[SUMMARY_SECTIONS[i]]:
+                    ids[SUMMARY_SECTIONS[i]].append(int(key))
+        return LLMResponse(content=json.dumps(ids))
+
+
+def test_layer1_runs_after_masking_and_sends_only_bounded_safe_evidence():
+    llm, log = _SummaryLLM(), []
+    agent = _agent(llm, LAYER1, log)
+    agent.messages[:] = _large_history()
+    agent.messages[5]["content"] = "Keep results offline.\nAPI_KEY=credential-fixture\n" + "a" * 1_000
+    before = list(agent.messages)
+    callbacks: list[list[dict]] = []
+    agent.on_compaction = callbacks.append
+
+    assert agent.step("new user request") == "done"
+
+    assert len(llm.summary_inputs) == len(llm.requests) == len(callbacks) == 1
+    evidence = repr(llm.summary_inputs[0])
+    assert "Keep results offline" in evidence and "credential-fixture" not in evidence
+    assert BIG not in evidence and "third" not in evidence and "new user request" not in evidence
+    assert agent.messages[0] is before[0] and agent.messages[2:6] == before[-4:]
+    assert agent.messages[1][COMPACTION_SUMMARY_KEY] and agent.messages[1][INTERNAL_USER_KEY]
+    assert not is_user_input(agent.messages[1])
+    sent = llm.requests[0][1]
+    assert set(sent) == {"role", "content"}
+    assert sent["content"].startswith(COMPACTION_SUMMARY_HEADER)
+    assert len(sent["content"]) <= LAYER1.max_summary_chars
+    assert all(heading in sent["content"] for heading in SUMMARY_SECTIONS)
+    assert any("Layer 0" in text and "Layer 1 summarized 8 messages" in text for text in log)
+
+
+@pytest.mark.parametrize("bad_output", ["", "not a JSON checkpoint", '{"invented result": [1]}', RuntimeError("private error")])
+def test_layer1_falls_back_and_keeps_constraints_and_tool_facts(bad_output):
+    llm, log = _SummaryLLM(), []
+    llm.invalid = bad_output
+    agent = _agent(llm, LAYER1, log)
+    agent.messages[:] = _large_history()
+    result = agent.compact_context()
+    assert result is not None and result.layer == 1 and result.used_fallback
+    assert result.summarized_messages == 8 and result.saved_tokens > 0
+    summary = result.messages[1]["content"]
+    assert "Keep results offline" in summary and "credential-fixture" not in summary
+    assert "read_file" in summary and "notes.txt" in summary and "returned" in summary
+    assert "Assistant (reported)" in summary and "private error" not in str(log)
+    assert "deterministic fallback" in log[0]
+
+
+def test_layer1_uses_post_mask_size_and_requires_enough_turns():
+    messages = _large_history()
+    assert estimate_tokens(messages) > 2_900
+    small = compact_history(messages, replace(LAYER1, layer1_trigger_tokens=2_900))
+    too_few = compact_history(messages, replace(LAYER1, layer1_min_turns=4))
+    assert small is not None and small.layer == 0
+    assert too_few is not None and too_few.layer == 0
+
+
+def test_manual_summary_rolls_previous_checkpoint_forward_even_if_model_omits_it():
+    llm = _SummaryLLM()
+    agent = _agent(llm, replace(SETTINGS, max_summary_chars=800), [])
+    agent.messages[:] = [{"role": "system", "content": "sys"},
+                        {"role": "user", "content": "Never write to the source. " + "x" * 1_500},
+                        {"role": "assistant", "content": "Read-only approach."},
+                        {"role": "user", "content": "Leave an audit trail. " + "y" * 1_500},
+                        {"role": "assistant", "content": "Audit pending."}]
+    first = agent.compact_context(force=True)
+    assert first is not None and first.layer == 1 and not first.used_fallback and first.masked_count == 0
+    assert "Never write to the source" in first.messages[1]["content"]
+    assert agent.compact_context(force=True) is None  # no older turns besides the checkpoint
+    agent.messages.extend(_turn("current"))
+
+    second = agent.compact_context(force=True)
+
+    assert second is not None and second.layer == 1 and not second.used_fallback
+    pinned = llm.summary_inputs[-1]["pinned"]
+    assert "Never write to the source" in repr(pinned)
+    summary = second.messages[1]["content"]
+    assert "Never write to the source" in summary and "Leave an audit trail" in summary
+    assert sum(bool(m.get(COMPACTION_SUMMARY_KEY)) for m in second.messages) == 1
+
+
+def test_layer1_skips_response_replay_but_applies_layer0():
+    results = entry("results", "scope", [{"type": "function_call_output", "call_id": "call", "output": BIG}])
+    messages = [
+        {"role": "user", "content": "first", SEQUENCE_KEY: 1},
+        {**entry("output", "scope", [{"type": "function_call", "call_id": "call", "name": "ls"}]), SEQUENCE_KEY: 2},
+        {**results, SEQUENCE_KEY: 3},
+        {"role": "user", "content": BIG, SEQUENCE_KEY: 4},
+    ]
+    result = compact_history(messages, LAYER1, force=True)
+    assert result is not None and result.layer == 0 and result.masked_count == 1
+    assert [m[SEQUENCE_KEY] for m in result.messages] == [1, 2, 3, 4]
+    assert result.messages[2]["content"] is results["content"]
+    assert for_responses(provider_messages(result.messages), "scope")[2]["output"] == "ls (result)"
+    assert compact_history(result.messages, LAYER1, force=True) is None
+
+
+@pytest.mark.parametrize("api_type", ["chat_completions", "anthropic_messages"])
+def test_mid_turn_masks_earlier_batches_and_preserves_latest_native_pair(api_type):
+    class NativeClient(_RecordingLLM):
+        supports_native_tools = True
+        supports_native_tool_outputs = api_type == "anthropic_messages"
+
+        def chat(self, messages, tools=None, tool_choice=None):
+            super().chat(messages, tools, tool_choice)
+            batch = len(self.requests)
+            if batch == 1 or (batch == 2 and api_type == "chat_completions"):
+                return self.call(batch)
+            return "done"
+
+        def call(self, number):
+            self.call_id = f"call-{number}"
+            return LLMResponse(None, [NativeToolCall(
+                self.call_id, "read_file", {"path": str(number)}, {"thought_signature": self.call_id},
+            )])
+
+        def transcript_tool_call_message(self):
+            return {"role": "assistant", NATIVE_KEY: "fake-model", "content": [
+                {"type": "thinking", "signature": self.call_id},
+                {"type": "tool_use", "id": self.call_id, "name": "read_file", "input": {"path": self.call_id}},
+            ]}
+
+        def transcript_tool_result_message(self, outputs):
+            [output] = outputs
+            return {"role": "user", NATIVE_KEY: "fake-model", "content": [
+                {"type": "tool_result", "tool_use_id": output.call_id, "content": output.output},
+            ]}
+
+        def submit_tool_outputs(self, outputs):
+            assert [o.output for o in outputs] == [BIG]
+            return self.call(2)
+
+    llm = NativeClient()
+    llm.api_type = api_type
+    log: list[str] = []
+    agent = _agent(llm, replace(SETTINGS, trigger_tokens=1_800), log)
+    agent.messages[:] = agent.messages[:1]
+    agent.state.model_config.api_type = api_type  # type: ignore[assignment]
+    agent.registry.register(ToolSpec("read_file", lambda path: BIG, "fixture tool", {}))
+
+    assert agent.step("Inspect the files") == "done"
+
+    assert sum(text.startswith(CONTEXT_COMPACTION_PREFIX) for text in log) == 1
+    assert agent._pending_native_tool_calls is None
+    # The next model request sees the masked first batch and the second intact.
+    first_call, first_result, latest_call, latest_result = llm.requests[-1][-4:]
+    if api_type == "chat_completions":
+        assert first_call["tool_calls"][0]["id"] == first_result["tool_call_id"] == "call-1"
+        assert latest_call["tool_calls"][0]["id"] == latest_result["tool_call_id"] == "call-2"
+        assert latest_call["tool_calls"][0]["extra_content"] == {"thought_signature": "call-2"}
+        assert "returned" in first_result["content"] and latest_result["content"] == BIG
+    else:
+        assert replayable_native_indices(llm.requests[-1][-4:], "fake-model") == {0, 1, 2, 3}
+        assert first_call["content"][0]["signature"] == "call-1"
+        assert latest_call["content"][0]["signature"] == "call-2"
+        assert "returned" in first_result["content"][0]["content"]
+        assert latest_result["content"][0]["content"] == BIG
+
+
+@pytest.mark.parametrize("max_steps", [7, 32])
+def test_checkpoint_reminder_precedes_the_unchanged_final_notice(monkeypatch, max_steps):
+    monkeypatch.setattr("core.agent.MAX_STEPS", max_steps)
+
+    class LoopClient(_RecordingLLM):
+        def chat(self, messages, tools=None, tool_choice=None):
+            super().chat(messages, tools, tool_choice)
+            if len(self.requests) == max_steps:
+                return "done"
+            return '{"action":"read_file","input":{}}'
+
+    llm = LoopClient()
+    agent = _agent(llm, None, [])
+    agent.registry.register(ToolSpec("read_file", lambda: "result", "fixture tool", {}))
+    assert agent.step("Inspect the files") == "done"
+    gentle = [i for i, request in enumerate(llm.requests, 1)
+              if any(m["content"].startswith("CHECKPOINT REMINDER") for m in request)]
+    strict = [i for i, request in enumerate(llm.requests, 1)
+              if any(m["content"].startswith("IMPORTANT: You are on step") for m in request)]
+    assert gentle == (list(range(max_steps - 4, max_steps + 1)) if max_steps >= 8 else [])
+    if gentle:
+        assert "4 steps remain" in llm.requests[gentle[0] - 1][-1]["content"]
+    assert strict == [max_steps - 1, max_steps]
+    assert all(m[INTERNAL_USER_KEY] for m in agent.messages if m["content"].startswith((
+        "IMPORTANT: You are on step", "CHECKPOINT REMINDER",
+    )))
+
+
+def test_layer1_removes_complete_anthropic_turn_without_copying_native_payloads():
+    def batch(call_id):
+        return [
+            {"role": "assistant", NATIVE_KEY: "fake-model", "content": [
+                {"type": "thinking", "signature": "private-signature"},
+                {"type": "tool_use", "id": call_id, "name": "read_file",
+                 "input": {"path": "notes.txt", "unused": "private-argument"}},
+            ]},
+            {"role": "user", NATIVE_KEY: "fake-model", "content": [
+                {"type": "tool_result", "tool_use_id": call_id, "content": "private-output"},
+            ]},
+        ]
+
+    protected = [{"role": "user", "content": "Latest question"}, *batch("latest")]
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "Preserve the source. " + BIG},
+        *batch("older"),
+        {"role": "assistant", "content": "Done reading."},
+        *protected,
+    ]
+
+    result = compact_history(messages, LAYER1, force=True)
+
+    assert result is not None and result.layer == 1 and result.used_fallback
+    assert result.messages[2:] == protected
+    assert replayable_native_indices(result.messages, "fake-model") == {3, 4}
+    summary = result.messages[1]["content"]
+    assert 'read_file path="notes.txt" (returned)' in summary
+    assert "private-" not in summary
+
+
+def test_responses_local_replay_mid_turn_only_overrides_preceding_results():
+    class ReplayClient(_RecordingLLM):
+        api_type = "responses"
+        supports_native_tools = True
+        uses_local_replay = True
+        replay_scope = "scope"
+
+        def chat_replay(self, messages, *, tools, tool_choice, on_output):
+            self.requests.append(for_responses(messages, self.replay_scope))
+            batch = len(self.requests)
+            if batch == 3:
+                on_output(entry("output", self.replay_scope, []))
+                return "done"
+            call_id = f"call-{batch}"
+            on_output(entry("output", self.replay_scope, [{
+                "type": "function_call", "call_id": call_id, "name": "read_file", "arguments": "{}",
+            }]))
+            return LLMResponse(None, [NativeToolCall(call_id, "read_file", {})])
+
+    llm = ReplayClient()
+    agent = _agent(llm, replace(LAYER1, trigger_tokens=1_800), [])
+    agent.state.model_config.api_type = "responses"  # type: ignore[assignment]
+    agent.messages[:] = agent.messages[:1]
+    staged: list[dict] = []
+    masks: list[list[dict]] = []
+
+    def stage(message: dict) -> int:
+        staged.append(message)
+        return len(staged)
+
+    agent.on_transcript = stage
+    agent.on_compaction = masks.append
+    agent.registry.register(ToolSpec("read_file", lambda: BIG, "fixture tool", {}))
+    assert agent.step("Inspect the files") == "done"
+    assert len(masks) == 1
+    sent_outputs = [item["output"] for item in llm.requests[-1] if item.get("type") == "function_call_output"]
+    assert sent_outputs == ["read_file (returned)", BIG]
+    assert [m[SEQUENCE_KEY] for m in agent.messages[1:]] == list(range(1, len(staged) + 1))
+    assert all(RESULT_OVERRIDES_KEY not in m for m in staged)
+    assert not llm.requests[0][0].get(COMPACTION_SUMMARY_KEY)

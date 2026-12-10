@@ -47,6 +47,8 @@ def _on_compaction(self: AgentRuntime, messages: list[dict]) -> None:
 
     Only annotate references already in the safe checkpoint. Do not
     promote staged messages or change which run produced that context.
+    Layer 1 never rewrites replay rows. Its plain user checkpoint follows
+    normal context capture (a completed turn or the idle manual command).
     """
     overrides = {m[SEQUENCE_KEY]: m[RESULT_OVERRIDES_KEY] for m in messages
                  if SEQUENCE_KEY in m and RESULT_OVERRIDES_KEY in m}

@@ -317,12 +317,12 @@ class AgentRuntime:
             self._message("System", "Conversation context reset.")
 
     def compact_context(self) -> None:
-        """Manually mask old tool output now, regardless of the size threshold.
+        """Manually mask old tool output or summarize older turns.
 
-        Keeps the chat and proposals. A legacy provider-side chain is left
-        unchanged. Local Responses replay needs no API call. A successful compaction reports
-        itself through the agent's progress callback,
-        which _on_tool turns into a System message.
+        Keeps the chat and proposals. Provider-side chains are left unchanged;
+        local Responses replay only masks result bodies and needs no API call.
+        The agent's progress callback reports the layer, fallback (if used),
+        and estimated tokens freed as a System message.
         """
         with self._condition:
             self._require_idle()
@@ -341,8 +341,8 @@ class AgentRuntime:
             if result is None:
                 self._message(
                     "System",
-                    "Context compaction: nothing to elide. Tool results of the last "
-                    "turns and small results are always kept.",
+                    "Context compaction: nothing to elide. Recent turns are protected, "
+                    "and there was no eligible older context that could be made smaller.",
                 )
                 return
             self._capture_context(preserve_run_id=True)

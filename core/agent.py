@@ -37,7 +37,9 @@ from core.context_compaction import (
     TOOL_RESULT_SUMMARY_KEY,
     CompactionResult,
     CompactionSettings,
-    plan_compaction,
+    compact_history,
+    estimate_tokens,
+    mask_tool_results,
     provider_messages,
     tool_result_summary,
     usage_input_tokens,
@@ -145,8 +147,8 @@ class Agent:
             on_tool:        Optional callback for tool call log messages.
             on_raw:         Optional callback for raw LLM response strings.
             on_error:       Optional callback for error messages.
-            compaction_settings: Layer 0 context compaction thresholds;
-                            "default" uses config, None disables it.
+            compaction_settings: Context compaction thresholds;
+                            "default" uses config, None disables automatic compaction.
         """
         self.state = state
         self.llm = llm
@@ -330,14 +332,8 @@ class Agent:
             self._append_message({**entry("directive", scope, current), INTERNAL_USER_KEY: True})
 
     def compact_context(self, *, force: bool = False) -> CompactionResult | None:
-        """Layer 0: mask old tool output when the context has grown large.
-
-        Must only run between turns, never inside a tool loop. Message
-        structure is preserved; only large old tool-result bodies change.
-        force=True is the manual command: it ignores the size thresholds and
-        also works when automatic compaction is disabled.
-        """
-        if self.has_provider_managed_context:
+        """Between turns, mask old tool output and, if needed, summarize older turns."""
+        if self.has_provider_managed_context or self._pending_native_tool_calls:
             return None
         settings = self.compaction_settings
         if settings is None:
@@ -345,24 +341,51 @@ class Agent:
                 return None
             settings = default_compaction_settings() or CompactionSettings()
         usage = getattr(self.llm, "last_usage", None)
-        reported = None
-        if usage is not None and usage is not self._compacted_usage:
-            reported = usage_input_tokens(usage)
-        result = plan_compaction(self.messages, settings, reported, force=force)
-        if result is None:
-            return None
+        reported = self._compaction_input_tokens(usage)
+        result = compact_history(
+            self.messages, settings, reported, force=force,
+            allow_layer1=self.agent_profile == "head" and not self.uses_local_responses_replay,
+            # chat() on legacy Responses would start a new provider chain with
+            # the summary prompt instead of the agent's conversation.
+            summarize=self._request_compaction_summary if self._api_type != "responses" else None,
+        )
+        if result is not None:
+            self._apply_compaction(result)
+        return result
+
+    def _request_compaction_summary(self, messages: list[dict]) -> str | LLMResponse:
+        try:
+            return self.llm.chat(messages, tools=None, tool_choice=None)
+        finally:
+            # Usage from the isolated summary prompt doesn't describe the turn.
+            self._compacted_usage = getattr(self.llm, "last_usage", None)
+
+    def _compaction_input_tokens(self, usage: object | None) -> int | None:
+        return usage_input_tokens(usage) if usage is not self._compacted_usage else None
+
+    def _apply_compaction(self, result: CompactionResult) -> None:
         if self.on_compaction is not None:
             self.on_compaction(result.messages)
         # Mutate in place: callers may hold a reference to this list.
         self.messages[:] = result.messages
-        self._compacted_usage = usage
+        self._compacted_usage = getattr(self.llm, "last_usage", None)
         self._compaction_pending = True
-        self._tool(
-            f"{CONTEXT_COMPACTION_PREFIX}elided "
-            f"{result.masked_count} old tool result(s), ~{result.saved_tokens:,} tokens freed "
-            f"(local context now ~{result.context_tokens:,} tokens)."
-        )
-        return result
+        self._tool(f"{CONTEXT_COMPACTION_PREFIX}{result.notice()}")
+
+    def _compact_mid_turn(self, batch_start: int) -> None:
+        """Mask only completed, earlier batches. Never collapse an active turn."""
+        settings = self.compaction_settings
+        if settings is None or self.has_provider_managed_context or self._pending_native_tool_calls:
+            return
+        try:
+            reported = self._compaction_input_tokens(getattr(self.llm, "last_usage", None))
+            if max(estimate_tokens(self.messages), reported or 0) <= settings.trigger_tokens:
+                return
+            result = mask_tool_results(self.messages, batch_start, settings.min_result_chars)
+            if result.masked_count:
+                self._apply_compaction(result)
+        except Exception as error:  # noqa: BLE001 - best-effort compaction.
+            self._error(f"Mid-turn context compaction failed and was skipped: {type(error).__name__}")
 
     def _assert_tools_shape(self, api_type: str, tools: list[dict] | None) -> None:
         """Fail fast when tool payload shape does not match target API."""
@@ -429,9 +452,7 @@ class Agent:
         """
         if parsed.kind == "tool" and bool(parsed.tool_calls):
             return False
-        if parsed.kind == "final" and bool(parsed.final):
-            return False
-        return True
+        return not (parsed.kind == "final" and bool(parsed.final))
 
     def _append_tool_batch_result(self, result: str, records: list[BatchToolRecord] | None = None) -> None:
         summary = "TOOL RESULT (batch):"
@@ -552,7 +573,7 @@ class Agent:
                 job_id=self.job_id,
                 session_id=getattr(self.state, "chat_session_id", None),
             ))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - audit is best-effort.
             self._debug(f"TOOL AUDIT START FAILED: {exc}")
             return None
 
@@ -570,7 +591,7 @@ class Agent:
             return
         try:
             store.complete(call_id, status=status, result=result, error=error)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - audit is best-effort.
             self._debug(f"TOOL AUDIT COMPLETION FAILED: {exc}")
 
     def _start_tool_execution(self, record: dict) -> str | None:
@@ -618,7 +639,7 @@ class Agent:
             return "success", str(raw_result), None
         except TypeError as e:
             error = f"Error: Invalid arguments for tool '{action}': {e}"
-        except Exception as e:  # Tool functions may raise arbitrary exceptions.
+        except Exception as e:  # noqa: BLE001 - tools may raise arbitrary exceptions.
             error = f"Error: Tool execution failed for '{action}': {e}"
         return "failed", error, error
 
@@ -761,8 +782,8 @@ class Agent:
         self._debug(f"USER INPUT: {user_input}")
         try:
             self.compact_context()
-        except Exception as e:  # Compaction must never block a turn.
-            self._error(f"Context compaction failed and was skipped: {e}")
+        except Exception as error:  # noqa: BLE001 - best-effort compaction.
+            self._error(f"Context compaction failed and was skipped: {type(error).__name__}")
         responses_client = cast(_LocalResponsesClient, self.llm) if self.uses_local_responses_replay else None
         local_responses = responses_client is not None
         if responses_client is not None:
@@ -772,9 +793,23 @@ class Agent:
         retry_count = 0
         empty_retry_count = 0
         pending_native_tool_calls = self._pending_native_tool_calls
+        native_batch_replayable = False
 
         for step in range(1, MAX_STEPS + 1):
-            if step == MAX_STEPS - 1:
+            gentle_reminder = MAX_STEPS >= 8 and step == MAX_STEPS - 4
+            final_reminder = step == MAX_STEPS - 1
+            if gentle_reminder:
+                self._append_message({
+                    "role": "user",
+                    INTERNAL_USER_KEY: True,
+                    "content": (
+                        f"CHECKPOINT REMINDER: You are on step {step} out of {MAX_STEPS}; "
+                        f"{MAX_STEPS - step} steps remain after this one. "
+                        "Aim to wrap up now. If work remains, give a crisp checkpoint: what is done, "
+                        "what is verified, and what needs to happen next."
+                    ),
+                })
+            if final_reminder:
                 self._append_message({
                     "role": "user",
                     INTERNAL_USER_KEY: True,
@@ -823,6 +858,13 @@ class Agent:
                 )
                 self._debug(f"TOOLS FORMAT ({self._api_type}): {tools[:1] if tools else []}")
             
+            batch_start = len(self.messages)
+            # Anthropic normally continues its cached prefix. After masking or
+            # a step notice, replay the complete native pairs so the next request
+            # sees the rewritten history without changing pending tool outputs.
+            replay_native = native_batch_replayable and (
+                self._compaction_pending or gentle_reminder or final_reminder
+            )
             try:
                 # For stateful native tool APIs (e.g., Responses), continue with
                 # structured function_call_output submission instead of text replay.
@@ -834,15 +876,13 @@ class Agent:
                             tool_choice=tool_choice, on_output=self._append_message,
                         )
                 elif (
-                    pending_native_tool_calls
+                    pending_native_tool_calls and not replay_native
                     and getattr(self.llm, 'supports_native_tool_outputs', False)
                 ):
                     tool_outputs = self._native_tool_outputs(pending_native_tool_calls)
 
                     with request_progress_listener(self._tool):
                         reply = self.llm.submit_tool_outputs(tool_outputs)
-                    pending_native_tool_calls = None
-                    self._pending_native_tool_calls = None
                 else:
                     with request_progress_listener(self._tool):
                         reply = self.llm.chat(
@@ -850,7 +890,7 @@ class Agent:
                             tools=tools,
                             tool_choice=tool_choice
                         )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - provider clients can raise arbitrary exceptions.
                 status = getattr(e, "status_code", None)
                 if local_responses and type(status) is int:
                     # Provider error bodies may echo part of replayed input.
@@ -867,6 +907,10 @@ class Agent:
                 self._error(err)
                 return err
             
+            if pending_native_tool_calls is not None:
+                pending_native_tool_calls = None
+                self._pending_native_tool_calls = None
+            native_batch_replayable = False
             log_usage = getattr(self.llm, "log_request_usage", None)
             if callable(log_usage):
                 log_usage(compacted=self._compaction_pending)
@@ -1109,13 +1153,10 @@ class Agent:
                             f"{r.action}({r.tool_input}) -> SKIPPED"
                         )
 
-                # Chat Completions native tools continue through structured
-                # assistant.tool_calls + role='tool' transcript messages.
+                # Store the complete batch before compacting any earlier results.
                 if native_tool_calls and self._api_type == "chat_completions":
                     self._append_chat_completions_tool_results(records, native_tool_calls)
-                    continue
-
-                if responses_client is not None and native_tool_calls:
+                elif responses_client is not None and native_tool_calls:
                     outputs = self._native_tool_outputs(list(zip(records, native_tool_calls, strict=True)))
                     message = entry("results", responses_client.replay_scope, [
                         {"type": "function_call_output", "call_id": output.call_id, "output": output.output}
@@ -1126,10 +1167,8 @@ class Agent:
                         output.call_id: record.status for output, record in zip(outputs, records, strict=True)
                     }
                     self._append_message(message)
-                    continue
-
                 # Legacy stateful clients still use function_call_output submission.
-                if (
+                elif (
                     native_tool_calls
                     and getattr(self.llm, 'supports_native_tool_outputs', False)
                 ):
@@ -1143,15 +1182,14 @@ class Agent:
                         transcript_result = getattr(self.llm, "transcript_tool_result_message", None)
                         if native_transcript and callable(transcript_result):
                             self.messages.append(transcript_result(self._native_tool_outputs(pending_native_tool_calls)))
+                            native_batch_replayable = True
                         else:
                             self._append_tool_records_for_local_memory(records)
                     else:
                         self._pending_native_tool_calls = pending_native_tool_calls
-                    continue
-
-                # Backward compatibility: keep legacy per-tool TOOL RESULT shape
-                # for non-stateful tool continuation.
-                self._append_tool_records_for_local_memory(records)
+                else:
+                    self._append_tool_records_for_local_memory(records)
+                self._compact_mid_turn(batch_start)
                 continue
 
             # ---- Final answer --------------------------------------------
