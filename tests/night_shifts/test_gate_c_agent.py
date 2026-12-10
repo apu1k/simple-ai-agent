@@ -19,6 +19,7 @@ from night_shifts import gate_c_agent
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_c_agent import GateCError, GateCProgress, make_gate_c_session
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
+from night_shifts.sandbox_policy import SandboxPolicy
 
 Reply = str | LLMResponse
 
@@ -562,3 +563,72 @@ def test_increased_limit_upper_bounds_are_accepted() -> None:
 def test_invalid_session_limits_are_rejected(name: str, value: Any) -> None:
     with pytest.raises(ValueError, match=name):
         make_gate_c_session(client=ChatClient([]), task_prompt="inspect", **{name: value})
+
+
+def test_policy_blocks_edit_rpcs_and_denied_rules_win(tmp_path: Path) -> None:
+    client = StructuredClient([
+        _call('write_file', 'outside', source='code', path='outside.txt', content='fixture'),
+        _call('apply_patch', 'denied', source='code', path=' calc.py ', edits=[{'find': 'a - b', 'replace': 'a + b'}]),
+        _call('write_file', 'ok', source='code', path='notes.txt', content='fixture'),
+        'Done.',
+    ])
+    policy = SandboxPolicy(('calc.py', 'notes.txt'), ('**/calc.py',))
+    requests: list[dict[str, Any]] = []
+    with _guest(tmp_path, legacy=True, requests=requests) as (transport, hello):
+        output = make_gate_c_session(client=client, task_prompt='Check scope.', policy=policy)(transport, hello)
+    assert output['status'] == 'completed' and output['policy_violations'] == 2
+    assert [request['op'] for request in requests] == ['hello', 'write_file']
+    assert client.outputs[0][0].output == 'policy_violation: path is outside allowed_write_globs'
+    assert client.outputs[1][0].output == 'policy_violation: path matched denied_write_globs'
+
+
+def test_repeated_failure_stops_mid_batch_and_success_resets_streak(tmp_path: Path) -> None:
+    args = {'source': 'code', 'path': 'missing.txt'}
+    client = ChatClient([LLMResponse(None, [
+        NativeToolCall('failed-1', 'read_file', args),
+        NativeToolCall('success', 'read_file', {'source': 'code', 'path': 'calc.py'}),
+        NativeToolCall('failed-2', 'read_file', args),
+        NativeToolCall('failed-3', 'read_file', dict(reversed(list(args.items())))),
+        NativeToolCall('later', 'write_file', {'source': 'code', 'path': 'later.txt', 'content': 'fixture'}),
+    ])])
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(client=client, task_prompt='Check loop.',
+                                     policy=SandboxPolicy(max_repeated_failures=2))(transport, hello)
+    assert (output['status'], output['stop_reason'], output['tool_calls']) == ('policy_stopped', 'max_repeated_failures', 4)
+    assert not (tmp_path / 'guest/later.txt').exists()
+
+
+def test_same_file_edit_limit_stops_before_excess_write(tmp_path: Path) -> None:
+    client = ChatClient([
+        _call('write_file', 'first', source='code', path='calc.py', content='fixture'),
+        _call('apply_patch', 'second', source='code', path=' calc.py ', find='fixture', replace='changed'),
+    ])
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(client=client, task_prompt='Check edits.',
+                                     policy=SandboxPolicy(max_same_file_edits=1))(transport, hello)
+    assert (output['status'], output['stop_reason'], output['tool_calls']) == ('policy_stopped', 'max_same_file_edits', 2)
+    assert (tmp_path / 'guest/calc.py').read_text() == 'fixture'
+
+
+def test_token_budget_counts_cached_input_and_structured_continuations(tmp_path: Path) -> None:
+    class Metered(StructuredClient):
+        last_usage: object
+
+        def chat(self, messages: list[dict], tools: list[dict] | None = None,
+                 tool_choice: str | dict | None = None) -> Reply:
+            self.last_usage = {'input_tokens': 4, 'cache_read_input_tokens': 2, 'output_tokens': 1}
+            return super().chat(messages, tools=tools, tool_choice=tool_choice)
+
+        def submit_tool_outputs(self, tool_outputs: list[NativeToolOutput]) -> Reply:
+            self.last_usage = SimpleNamespace(prompt_tokens=2, completion_tokens=1)
+            return super().submit_tool_outputs(tool_outputs)
+
+    client = Metered([
+        _call('read_file', 'first', source='code', path='calc.py'),
+        _call('write_file', 'second', source='code', path='calc.py', content='fixture'),
+    ])
+    with _guest(tmp_path) as (transport, hello):
+        output = make_gate_c_session(client=client, task_prompt='Check tokens.',
+                                     policy=SandboxPolicy(max_total_tokens=10))(transport, hello)
+    assert (output['status'], output['stop_reason'], output['tool_calls']) == ('budget_exceeded', 'max_total_tokens', 1)
+    assert (tmp_path / 'guest/calc.py').read_text() == 'return a - b\n'

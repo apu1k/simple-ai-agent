@@ -19,6 +19,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from editing.model import validate_worker_model_settings
+from night_shifts.gate_b_profile import PreviewError, parse_profile
+from night_shifts.sandbox_policy import (
+    SandboxPolicy,
+    policies_may_overlap,
+    validate_sandbox_policy,
+)
 
 JobStatus = Literal["queued", "provisioning", "running", "completed", "failed", "cancelled"]
 CleanupStatus = Literal["pending", "cleaned", "cleanup_failed", "unknown"]
@@ -34,6 +40,7 @@ _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SESSION_STATUSES = frozenset({
     "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
+    "policy_stopped", "budget_exceeded",
 })
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sandbox_jobs (
@@ -51,6 +58,7 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     model_settings_json TEXT NOT NULL DEFAULT '{}',
+    policy_json TEXT NOT NULL DEFAULT '{}',
     task_prompt TEXT NOT NULL,
     limits_json TEXT NOT NULL,
     work_root TEXT NOT NULL,
@@ -80,6 +88,13 @@ class SandboxQueueError(RuntimeError):
 def _bounded_int(value: int, minimum: int, maximum: int, name: str) -> None:
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
+
+
+def _validate_capacity(max_concurrent: int, max_total_memory_mb: int, max_total_cpus: int) -> None:
+    for name, value in (("max_concurrent", max_concurrent), ("max_total_memory_mb", max_total_memory_mb),
+                        ("max_total_cpus", max_total_cpus)):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -126,6 +141,7 @@ class ApprovedSandboxJob:
     depends_on_job_id: str | None = None
     allow_sensitive_names: bool = False
     model_settings: dict[str, Any] = field(default_factory=dict)
+    policy: SandboxPolicy = field(default_factory=SandboxPolicy)
 
 
 @dataclass(frozen=True)
@@ -170,7 +186,7 @@ def _json_object(text: str, limit: int) -> str:
     try:
         value = json.loads(text, object_pairs_hook=_unique)
         if not isinstance(value, dict):
-            raise ValueError("expected a JSON object")
+            raise ValueError("expected a JSON object")  # noqa: TRY004 - invalid serialized input
         canonical = _json(value)
     except (ValueError, RecursionError):
         raise ValueError("invalid JSON snapshot") from None
@@ -182,6 +198,7 @@ def _json_object(text: str, limit: int) -> str:
 def _job(row: sqlite3.Row) -> SandboxJob:
     columns = row.keys()  # sqlite3.Row membership tests values, not column names.
     settings = json.loads(row["model_settings_json"], object_pairs_hook=_unique) if "model_settings_json" in columns else {}
+    policy = json.loads(row["policy_json"], object_pairs_hook=_unique) if "policy_json" in columns else {}
     return SandboxJob(
         job_id=row["job_id"], request=ApprovedSandboxJob(
             profile_json=row["profile_json"], preview_sha256=row["preview_sha256"], provider=row["provider"],
@@ -189,7 +206,7 @@ def _job(row: sqlite3.Row) -> SandboxJob:
             review_dir=Path(row["review_dir"]), limits=SandboxLimits(**json.loads(row["limits_json"])),
             preview_summary_json=row["preview_summary_json"], depends_on_job_id=row["depends_on_job_id"],
             allow_sensitive_names=("allow_sensitive_names" in columns and bool(row["allow_sensitive_names"])),
-            model_settings=validate_worker_model_settings(settings),
+            model_settings=validate_worker_model_settings(settings), policy=validate_sandbox_policy(policy),
         ), status=row["status"], cleanup_status=row["cleanup_status"], created_at=row["created_at"],
         updated_at=row["updated_at"], started_at=row["started_at"], finished_at=row["finished_at"],
         cancellation_requested=bool(row["cancellation_requested"]), runner_id=row["runner_id"],
@@ -200,7 +217,7 @@ def _job(row: sqlite3.Row) -> SandboxJob:
 
 
 class SandboxQueue:
-    """One active job per queue; all state transitions use an immediate transaction."""
+    """Resource- and scope-aware admissions serialized by immediate transactions."""
 
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self.path = path.resolve()
@@ -218,6 +235,8 @@ class SandboxQueue:
                            'INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1))')
             if 'model_settings_json' not in columns:
                 db.execute("ALTER TABLE sandbox_jobs ADD COLUMN model_settings_json TEXT NOT NULL DEFAULT '{}'")
+            if 'policy_json' not in columns:
+                db.execute("ALTER TABLE sandbox_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
 
     def _connect(self) -> sqlite3.Connection:
         location = self.path.as_uri() + '?mode=ro' if self.read_only else str(self.path)
@@ -263,6 +282,7 @@ class SandboxQueue:
         profile = _json_object(request.profile_json, 256 * 1024)
         summary = _json_object(request.preview_summary_json, 64 * 1024)
         model_settings = _json(validate_worker_model_settings(request.model_settings))
+        policy = _json(asdict(validate_sandbox_policy(request.policy)))
         if type(request.allow_sensitive_names) is not bool:
             raise ValueError("allow_sensitive_names must be a boolean")
         job_id = f"sbx-{uuid.uuid4().hex}" if job_id is None else job_id
@@ -276,11 +296,11 @@ class SandboxQueue:
             db.execute(
                 """INSERT INTO sandbox_jobs (job_id, created_at, updated_at, status, cleanup_status,
                    depends_on_job_id, profile_json, preview_sha256, preview_summary_json, provider, model,
-                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names, model_settings_json)
-                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names, model_settings_json, policy_json)
+                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, now, now, dependency, profile, request.preview_sha256, summary, request.provider,
                  request.model, request.task_prompt, _json(asdict(request.limits)), str(request.work_root),
-                 str(request.review_dir), int(request.allow_sensitive_names), model_settings),
+                 str(request.review_dir), int(request.allow_sensitive_names), model_settings, policy),
             )
             return self._required(db, job_id)
 
@@ -323,33 +343,74 @@ class SandboxQueue:
         with self._write() as db:
             return self._resolve_dependencies(db, time.time())
 
-    def claim_next_job(self, runner_id: str, *, lease_seconds: int = 120) -> SandboxJob | None:
+    def claim_next_job(
+        self, runner_id: str, *, lease_seconds: int = 120, max_concurrent: int = 1,
+        max_total_memory_mb: int = 16384, max_total_cpus: int = 8,
+    ) -> SandboxJob | None:
         if not _RUNNER.fullmatch(runner_id):
             raise ValueError("invalid runner ID")
         _bounded_int(lease_seconds, 1, 3600, "lease_seconds")
+        _validate_capacity(max_concurrent, max_total_memory_mb, max_total_cpus)
         with self._write() as db:
-            now = time.time()
-            self._resolve_dependencies(db, now)
-            # Unknown cleanup consumes the only slot until explicitly verified.
             if db.execute(
-                """SELECT 1 FROM sandbox_jobs WHERE status IN ('provisioning','running')
-                   OR cleanup_status IN ('cleanup_failed','unknown') LIMIT 1""",
+                "SELECT 1 FROM sandbox_jobs WHERE cleanup_status IN ('cleanup_failed','unknown') LIMIT 1",
             ).fetchone() is not None:
                 return None
-            row = db.execute(
-                """SELECT j.job_id FROM sandbox_jobs AS j LEFT JOIN sandbox_jobs AS d
+            now = time.time()
+            self._resolve_dependencies(db, now)
+            rows = db.execute("SELECT * FROM sandbox_jobs WHERE status IN ('provisioning','running')").fetchall()
+            if len(rows) >= max_concurrent:
+                return None
+            # Expired leases still count until recovery/verified cleanup.
+            active = [_job(row).request for row in rows]
+            memory = max_total_memory_mb - sum(job.limits.memory_mb for job in active)
+            cpus = max_total_cpus - sum(job.limits.cpus for job in active)
+            try:
+                scopes = [(job.policy, parse_profile(job.profile_json.encode('ascii')).sources) for job in active]
+            except (PreviewError, ValueError):
+                return None  # An invalid active snapshot cannot prove disjointness.
+            eligible = db.execute(
+                """SELECT j.* FROM sandbox_jobs AS j LEFT JOIN sandbox_jobs AS d
                    ON j.depends_on_job_id=d.job_id WHERE j.status='queued' AND j.cancellation_requested=0
                    AND (j.depends_on_job_id IS NULL OR (d.status='completed' AND d.cleanup_status='cleaned'))
-                   ORDER BY j.created_at, j.rowid LIMIT 1""",
-            ).fetchone()
-            if row is None:
-                return None
-            job_id = row["job_id"]
-            db.execute(
-                """UPDATE sandbox_jobs SET status='provisioning', runner_id=?, started_at=?, updated_at=?,
-                   last_heartbeat_at=?, lease_expires_at=? WHERE job_id=?""",
-                (runner_id, now, now, now, now + lease_seconds, job_id),
+                   ORDER BY j.created_at, j.rowid""",
             )
+            for row in eligible:
+                job = _job(row)
+                request = job.request
+                if request.limits.memory_mb > memory or request.limits.cpus > cpus:
+                    continue
+                if scopes:
+                    try:
+                        sources = parse_profile(request.profile_json.encode('ascii')).sources
+                    except (PreviewError, ValueError):
+                        continue  # Let the runner handle invalid profiles when idle.
+                    if any(policies_may_overlap(request.policy, sources, policy, other) for policy, other in scopes):
+                        continue
+                db.execute(
+                    """UPDATE sandbox_jobs SET status='provisioning', runner_id=?, started_at=?, updated_at=?,
+                       last_heartbeat_at=?, lease_expires_at=? WHERE job_id=?""",
+                    (runner_id, now, now, now, now + lease_seconds, job.job_id),
+                )
+                return self._required(db, job.job_id)
+            return None
+
+    def requeue_busy_job(self, job_id: str, runner_id: str) -> SandboxJob:
+        """Retry only a leased start the broker explicitly rejected without creating a VM."""
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET
+                   status=CASE cancellation_requested WHEN 1 THEN 'cancelled' ELSE 'queued' END,
+                   cleanup_status=CASE cancellation_requested WHEN 1 THEN 'cleaned' ELSE 'pending' END,
+                   finished_at=CASE cancellation_requested WHEN 1 THEN ? ELSE NULL END,
+                   updated_at=?, started_at=NULL, runner_id=NULL, last_heartbeat_at=NULL, lease_expires_at=NULL,
+                   steps=0, tool_calls=0, compactions=0, error_code=NULL, session_status=NULL
+                   WHERE job_id=? AND runner_id=? AND status='provisioning' AND cleanup_status='pending'
+                   AND lease_expires_at>? AND sandbox_id IS NULL AND vm_id IS NULL""",
+                (now, now, job_id, runner_id, now),
+            ))
+            self._resolve_dependencies(db, now)
             return self._required(db, job_id)
 
     def renew_lease(self, job_id: str, runner_id: str, *, lease_seconds: int = 120, steps: int | None = None,

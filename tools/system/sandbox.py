@@ -19,6 +19,7 @@ from editing.sandbox_job import (
 from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST
 from night_shifts.gate_b_profile import PreviewError
 from night_shifts.sandbox_excludes import DEFAULT_EXCLUDES, _DefaultExcludes
+from night_shifts.sandbox_policy import MAX_WRITE_GLOBS
 from night_shifts.sandbox_queue import SandboxLimits, SandboxQueue, SandboxQueueError
 from night_shifts.sandbox_review import safe_review
 from night_shifts.sandbox_runner import _status, default_queue_db_path
@@ -127,6 +128,10 @@ def _worker_settings(state: AgentState, provider: str, *, openai_flex: bool | No
           'keep_recent_steps': _opt('integer', 'Recent turns exempt from compaction.', 4, minimum=1, maximum=20),
           'memory_mb': _opt('integer', 'VM memory in MiB.', 4096, minimum=1024, maximum=16384),
           'cpus': _opt('integer', 'Number of virtual CPUs.', 2, minimum=1, maximum=8),
+          'allowed_write_globs': _opt('array', 'Allowed source-relative file-edit globs (supports **); empty allows all.',
+                                      items={'type': 'string'}, maxItems=MAX_WRITE_GLOBS),
+          'denied_write_globs': _opt('array', 'Denied source-relative file-edit globs; override allowed globs.',
+                                     items={'type': 'string'}, maxItems=MAX_WRITE_GLOBS),
           'openai_flex': _opt('boolean', 'OpenAI Flex override; defaults to the current setting.'),
           'reasoning_effort': _opt('string', 'OpenAI or Anthropic reasoning effort; defaults to the current setting.'),
           'thinking_level': _opt('string', 'Gemini thinking level; defaults to the current setting.'),
@@ -140,6 +145,7 @@ def propose_sandbox_job(
     keep_recent_steps: int = 4, memory_mb: int = 4096, cpus: int = 2, allow_sensitive_names: bool = False,
     include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES, openai_flex: bool | None = None,
     reasoning_effort: str | None = None, thinking_level: str | None = None,
+    allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
 ) -> str:
     try:
         if type(compact_trigger_kb) is not int or not 0 <= compact_trigger_kb < 2048:
@@ -159,7 +165,9 @@ def propose_sandbox_job(
                                                include_default_excludes=include_default_excludes)
         path, plan, preview = prepare_sandbox_job(path, profile, provider=target, model=model, task_prompt=task_prompt,
                                                   limits=limits, depends_on_job_id=depends_on_job_id or None,
-                                                  allow_sensitive_names=allow_sensitive_names, model_settings=settings)
+                                                  allow_sensitive_names=allow_sensitive_names, model_settings=settings,
+                                                  allowed_write_globs=allowed_write_globs,
+                                                  denied_write_globs=denied_write_globs)
         pending, _ = state.edit_store.propose_sandbox_job(path, plan, preview)
         return (f'Pending Sandbox job #{pending.id} ({plan.provider}/{plan.model}, preview={plan.preview_sha256[:12]}). '
                 'Review and approve or reject it in Pending (F9). Nothing has been queued or started.')

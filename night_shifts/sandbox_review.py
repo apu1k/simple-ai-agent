@@ -8,6 +8,7 @@ from typing import Any
 
 from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_profile import PreviewError, parse_profile, portable
+from night_shifts.sandbox_policy import MAX_INSPECT_PATCH_BYTES, inspect_review_changes
 from night_shifts.sandbox_queue import SandboxJob
 
 _MAX_SUMMARY_BYTES = 2 * 1024 * 1024
@@ -18,7 +19,7 @@ _MAX_FINAL_BYTES = 32 * 1024
 
 def _bounded_paths(paths: object, remaining: int) -> tuple[list[str], int, bool]:
     if not isinstance(paths, list):
-        raise ValueError('Invalid exported file list')
+        raise ValueError('Invalid exported file list')  # noqa: TRY004 - invalid serialized input
     excerpt: list[str] = []
     for value in paths:
         if not isinstance(value, str) or any(part.casefold() == '.git' for part in value.split('/')):
@@ -41,6 +42,7 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
     profile = parse_profile(job.request.profile_json.encode('ascii'))
     expected = {source.name: source.kind for source in profile.sources if source.access == 'writable'}
     patch_budget, paths_budget = max_patch_chars, _MAX_PATH_LIST_BYTES
+    inspection_budget = MAX_INSPECT_PATCH_BYTES
     with open_directory(review_dir) as directory:
         with directory.file('summary.json') as stream:
             raw = stream.read(_MAX_SUMMARY_BYTES + 1)
@@ -55,14 +57,16 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
         if not isinstance(records, list) or len(records) != len(expected):
             raise ValueError('Review summary does not match the approved writable sources')
         sources = []
+        inspected_sources: list[dict[str, Any]] = []
         keys: tuple[str, ...]
         for item in records:
             if not isinstance(item, dict) or not isinstance(item.get('source'), str):
-                raise ValueError('Invalid exported source')
+                raise ValueError('Invalid exported source')  # noqa: TRY004 - invalid serialized input
             name, kind = item['source'], item.get('kind')
             if name not in expected or kind != expected.pop(name):
                 raise ValueError('Review summary does not match the approved writable sources')
             excerpt: dict[str, Any] = {'source': name, 'kind': kind}
+            inspected: dict[str, Any] = {'source': name}
             if kind == 'git':
                 patch = f'sources/{name}/changes.patch'
                 if item.get('patch_file') != patch:
@@ -70,7 +74,10 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
                 with (directory.child('sources') as files, files.child(name) as source_dir,
                       source_dir.file('changes.patch') as stream):
                     limit = min(patch_budget, _MAX_PATCH_BYTES)
-                    data = stream.read(limit + 1)
+                    data = stream.read(max(inspection_budget, limit) + 1)
+                inspected.update(patch=data[:inspection_budget].decode('utf-8', errors='replace'),
+                                 patch_truncated=len(data) > inspection_budget)
+                inspection_budget -= min(len(data), inspection_budget)
                 excerpt.update(patch_file=patch, patch_excerpt=data[:limit].decode('utf-8', errors='replace'),
                                patch_truncated=len(data) > limit)
                 patch_budget -= min(len(data), limit)
@@ -80,9 +87,11 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
             for key in keys:
                 names, paths_budget, truncated = _bounded_paths(item.get(key), paths_budget)
                 excerpt[key] = names
+                inspected[key] = item[key]
                 if truncated:
                     excerpt[key + '_truncated'] = True
             sources.append(excerpt)
+            inspected_sources.append(inspected)
     session = summary.get('session_output')
     final = session.get('final_response') if isinstance(session, dict) else None
     if isinstance(final, str):
@@ -94,6 +103,7 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
     return {
         'review_available': True, 'final_response': final, 'final_response_truncated': final_truncated,
         'sources': sources,
+        'policy_findings': inspect_review_changes({'sources': inspected_sources}, job.request.policy),
     }
 
 

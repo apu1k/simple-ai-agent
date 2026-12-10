@@ -1,4 +1,4 @@
-"""Unelevated sequential supervisor for previously approved sandbox jobs."""
+"""Unelevated supervisor for previously approved sandbox jobs."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 from editing.model import validate_worker_model_settings
 from llm.base import LLMClient
@@ -41,6 +43,7 @@ from night_shifts.sandbox_queue import (
     SandboxQueueError,
     TerminalCleanup,
     TerminalStatus,
+    _validate_capacity,
 )
 from night_shifts.sandbox_retention import MIN_KEEP_FINISHED, prune_finished_runs
 from runtime.state import ModelSettings
@@ -119,7 +122,7 @@ class _Lease:
         self.lost = threading.Event()
         self.thread = threading.Thread(target=self._heartbeat, name="sandbox-lease", daemon=True)
 
-    def __enter__(self) -> _Lease:
+    def __enter__(self) -> Self:
         self.thread.start()
         return self
 
@@ -131,7 +134,7 @@ class _Lease:
         while not self.stop.wait(min(5.0, self.seconds / 3)):
             try:
                 self.queue.renew_lease(self.job.job_id, self.runner_id, lease_seconds=self.seconds)
-            except Exception:
+            except Exception:  # noqa: BLE001 - any failed heartbeat stops new work
                 self.lost.set()
                 return
 
@@ -150,9 +153,16 @@ class _Lease:
 class SandboxRunner:
     def __init__(self, queue: SandboxQueue, *, broker: RunnerBroker, client_factory: ClientFactory = _provider_client,
                  transport_factory: TransportFactory | None = None,
-                 poll_interval: float = 2.0, lease_seconds: int = 120, runner_id: str | None = None) -> None:
+                 poll_interval: float = 2.0, lease_seconds: int = 120, runner_id: str | None = None,
+                 max_concurrent: int = 1, max_total_memory_mb: int = 16384, max_total_cpus: int = 8) -> None:
         if not 0 < poll_interval <= 60 or type(lease_seconds) is not int or not 3 <= lease_seconds <= 3600:
             raise ValueError("invalid poll interval or supervisor lease")
+        _validate_capacity(max_concurrent, max_total_memory_mb, max_total_cpus)
+        self.max_concurrent = max_concurrent
+        self.max_total_memory_mb, self.max_total_cpus = max_total_memory_mb, max_total_cpus
+        self._claim_lock = threading.Lock()
+        self._retention_lock = threading.Lock()
+        self._retry_after = 0.0
         self.queue, self.broker = queue, broker
         self.client_factory, self.transport_factory = client_factory, transport_factory
         self.poll_interval, self.lease_seconds = poll_interval, lease_seconds
@@ -194,7 +204,7 @@ class SandboxRunner:
                     max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
                     deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
                     keep_recent_steps=limits.keep_recent_steps, cancellation_requested=lease.cancellation_requested,
-                    on_progress=lease.progress,
+                    on_progress=lease.progress, policy=request.policy,
                 )
                 if lease.cancellation_requested():
                     return "cancelled", "cleaned", None, None
@@ -224,7 +234,7 @@ class SandboxRunner:
                     status, error_code = "cancelled", None
                 else:
                     error_code = "model_session_incomplete"
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             # Neither provider exceptions nor guest-derived error text belong in SQLite.
             pass
         finally:
@@ -234,21 +244,29 @@ class SandboxRunner:
                     cleanup = "cleaned"
                 except BrokerOutcomeUnknown:
                     cleanup, error_code = "unknown", "vm_cleanup_unconfirmed"
-                except Exception:
+                except Exception:  # noqa: BLE001 - any unverified cleanup places a hold
                     cleanup, error_code = "cleanup_failed", "vm_cleanup_failed"
         if cleanup != "cleaned" and status == "completed":
             status = "failed"
         return status, cleanup, session_status, error_code
 
-    def _run_once(self) -> SandboxJob | None:
-        # Also runs while idle so expired rows become visible even if the process
-        # restarted before the old lease could expire. No automatic VM retries.
-        self.queue.recover_interrupted_jobs()
-        job = self.queue.claim_next_job(self.runner_id, lease_seconds=self.lease_seconds)
-        if job is None:
-            return None
+    def _claim(self) -> SandboxJob | None:
+        with self._claim_lock:
+            if time.monotonic() < self._retry_after:
+                return None
+            return self.queue.claim_next_job(
+                self.runner_id, lease_seconds=self.lease_seconds, max_concurrent=self.max_concurrent,
+                max_total_memory_mb=self.max_total_memory_mb, max_total_cpus=self.max_total_cpus,
+            )
+
+    def _execute(self, job: SandboxJob) -> SandboxJob:
         with _Lease(self.queue, job, self.runner_id, self.lease_seconds) as lease:
             status, cleanup, session_status, code = self._run_job(job, lease)
+        if self.max_concurrent > 1 and code == "broker_busy" and cleanup == "cleaned":
+            with self._claim_lock:
+                # Prevent a hot retry loop against the legacy single-slot broker.
+                self._retry_after = time.monotonic() + self.poll_interval
+                return self.queue.requeue_busy_job(job.job_id, self.runner_id)
         completed = self.queue.complete_job(job.job_id, self.runner_id, status=status, cleanup_status=cleanup,
                                             session_status=session_status, error_code=code)
         try:
@@ -258,12 +276,19 @@ class SandboxRunner:
             ):
                 runs_root = review.parent.parent
                 if runs_root.is_dir():
-                    prune_finished_runs(db_path=self.queue.path, runs_root=runs_root,
-                                        keep_finished=MIN_KEEP_FINISHED, dry_run=False)
+                    with self._retention_lock:
+                        prune_finished_runs(db_path=self.queue.path, runs_root=runs_root,
+                                            keep_finished=MIN_KEEP_FINISHED, dry_run=False)
         except Exception:  # noqa: BLE001, S110
             # Retention is housekeeping; the terminal queue record is already committed.
             pass
         return completed
+
+    def _run_once(self) -> SandboxJob | None:
+        # Expired rows become visible even when the supervisor is idle.
+        self.queue.recover_interrupted_jobs()
+        job = self._claim()
+        return self._execute(job) if job is not None else None
 
     def run_once(self) -> SandboxJob | None:
         _reject_elevated_host()
@@ -274,11 +299,35 @@ class SandboxRunner:
         _reject_elevated_host()
         stop = stop_event or threading.Event()
         with _supervisor_lock(self.lock_file):
+            if self.max_concurrent > 1:
+                self._serve_parallel(stop, exit_on_cleanup_hold=exit_on_cleanup_hold)
+                return
             while not stop.is_set():
                 if self._run_once() is None:
                     if exit_on_cleanup_hold and self.queue.cleanup_hold_job_id() is not None:
                         return  # Release the lock so the operator can reconcile explicitly.
                     stop.wait(self.poll_interval)
+
+    def _serve_parallel(self, stop: threading.Event, *, exit_on_cleanup_hold: bool) -> None:
+        futures: set[Future[SandboxJob]] = set()
+        # This scope drains workers before releasing the process-level supervisor lock.
+        with ThreadPoolExecutor(max_workers=self.max_concurrent, thread_name_prefix="sandbox-job") as pool:
+            while not stop.is_set():
+                for future in tuple(futures):
+                    if future.done():
+                        future.result()  # Surface queue/lease errors rather than silently dropping a worker.
+                        futures.remove(future)
+                self.queue.recover_interrupted_jobs()
+                if exit_on_cleanup_hold and self.queue.cleanup_hold_job_id() is not None:
+                    break
+                while len(futures) < self.max_concurrent and not stop.is_set():
+                    job = self._claim()
+                    if job is None:
+                        break
+                    futures.add(pool.submit(self._execute, job))
+                stop.wait(self.poll_interval)
+        for future in futures:
+            future.result()
 
     def reconcile(self, job_id: str) -> SandboxJob:
         """Explicit operator action, only for one interrupted/uncertain queue job."""
@@ -345,6 +394,9 @@ def main(argv: list[str] | None = None) -> int:
     enqueue.add_argument("--memory-mb", type=int, default=defaults.memory_mb)
     serve = commands.add_parser("serve", help="run a supervisor independent of chat")
     serve.add_argument("--exit-on-cleanup-hold", action="store_true", help="leave the lock free for operator reconciliation")
+    serve.add_argument("--max-concurrent", type=int, default=1, help="maximum simultaneous jobs (opt-in parallelism)")
+    serve.add_argument("--max-total-memory-mb", type=int, default=16384)
+    serve.add_argument("--max-total-cpus", type=int, default=8)
     commands.add_parser("run-once")
     commands.add_parser("status").add_argument("--job-id")
     commands.add_parser("cancel").add_argument("--job-id", required=True)
@@ -374,10 +426,12 @@ def main(argv: list[str] | None = None) -> int:
             broker = SandboxBrokerClient()
             if not broker.is_installed():
                 raise SandboxQueueError("sandbox broker not installed; no job was started")
-            runner = SandboxRunner(queue, broker=broker)
             if args.command == "serve":
+                runner = SandboxRunner(queue, broker=broker, max_concurrent=args.max_concurrent,
+                                       max_total_memory_mb=args.max_total_memory_mb, max_total_cpus=args.max_total_cpus)
                 runner.serve_forever(exit_on_cleanup_hold=args.exit_on_cleanup_hold)
                 return 0
+            runner = SandboxRunner(queue, broker=broker)
             if args.command == "reconcile":
                 result = _status(runner.reconcile(args.job_id))
             else:
@@ -389,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except (SandboxQueueError, BrokerOutcomeUnknown, BrokerRejected) as exc:
         print(f"Sandbox supervisor: {exc}", file=sys.stderr)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report only safe diagnostics at the CLI boundary
         print(f"Sandbox supervisor failed ({type(exc).__name__}).", file=sys.stderr)
     return 1
 

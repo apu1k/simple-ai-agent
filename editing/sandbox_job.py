@@ -156,6 +156,7 @@ def prepare_sandbox_job(
     display_path: Path, profile: Profile, *, provider: str, model: str, task_prompt: str,
     limits: SandboxLimits, depends_on_job_id: str | None = None, allow_sensitive_names: bool = False,
     model_settings: dict[str, Any] | None = None,
+    allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
 ) -> tuple[Path, SandboxJobPlan, str]:
     model = _target(provider, model)
     _check_task(task_prompt)
@@ -179,6 +180,7 @@ def prepare_sandbox_job(
         preview_summary_json=canonical(summary).decode('ascii'), provider=provider, model=model, task_prompt=task_prompt,
         depends_on_job_id=depends_on_job_id, queue_db_path=str(db_path), runs_root=str(runs_root),
         allow_sensitive_names=allow_sensitive_names, model_settings={} if model_settings is None else model_settings,
+        allowed_write_globs=allowed_write_globs, denied_write_globs=denied_write_globs,
         **asdict(limits),
     )
     active_settings = ', '.join(f'{key}={value}' for key, value in plan.model_settings.items()
@@ -190,6 +192,12 @@ def prepare_sandbox_job(
              f'Preview SHA-256: {plan.preview_sha256}', f'Queue DB: {db_path}', f'Runs root: {runs_root}',
              f'Local Sandbox broker: {broker}', f'Prerequisite: {depends_on_job_id or "none"}',
              'Limits: ' + ', '.join(f'{key}={value}' for key, value in asdict(limits).items())]
+    policy = plan.policy
+    lines.extend((
+        'Allowed write globs: ' + (', '.join(map(ascii, policy.allowed_write_globs)) or 'unrestricted'),
+        'Denied write globs: ' + (', '.join(map(ascii, policy.denied_write_globs)) or 'none'),
+        'Write scope applies to file-edit tools. Review also flags out-of-scope exported changes.',
+    ))
     if warnings:
         lines.append('WARNING: Credential-like filenames are included under the requested override. Verify every warning.')
     for source, spec in zip(summary['sources'], profile.sources, strict=True):
@@ -261,7 +269,7 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
             profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
             model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',
             limits=limits, preview_summary_json=plan.preview_summary_json, depends_on_job_id=plan.depends_on_job_id,
-            allow_sensitive_names=plan.allow_sensitive_names, model_settings=plan.model_settings,
+            allow_sensitive_names=plan.allow_sensitive_names, model_settings=plan.model_settings, policy=plan.policy,
         ), job_id=plan.job_id)
     except SandboxQueueError as exc:
         return 'rejected', f'Sandbox job was not queued: {exc}.'
@@ -271,6 +279,6 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
         return 'outcome_unknown', f'Queue outcome unknown for {plan.job_id}. Inspect sandbox_status before retrying.'
     try:
         runner = ensure_background_runner(Path(plan.queue_db_path))
-    except Exception:
+    except Exception:  # noqa: BLE001 - the queue write already committed
         runner = 'runner launch not confirmed; the job is queued'
     return 'applied', f'Queued Sandbox job {job.job_id} ({plan.provider}/{plan.model}). {runner}.'

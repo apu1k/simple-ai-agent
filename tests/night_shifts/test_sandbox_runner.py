@@ -6,19 +6,27 @@ import hashlib
 import json
 import socket
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
+from night_shifts import sandbox_runner
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import parse_profile
 from night_shifts.gate_c_live import _fixture
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
-from night_shifts.sandbox_broker_client import BrokerOutcomeUnknown
-from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
+from night_shifts.sandbox_broker_client import BrokerOutcomeUnknown, BrokerRejected
+from night_shifts.sandbox_policy import SandboxPolicy
+from night_shifts.sandbox_queue import (
+    ApprovedSandboxJob,
+    SandboxQueue,
+    SandboxQueueError,
+)
 from night_shifts.sandbox_runner import SandboxRunner
 
 _SBX = "2" * 32
@@ -29,6 +37,7 @@ class FakeBroker:
     def __init__(self) -> None:
         self.events: list[tuple[str, str]] = []
         self.start_unknown = False
+        self.busy = False
         self.destroy_unknown = False
         self.host: socket.socket | None = None
         self.guest: socket.socket | None = None
@@ -38,6 +47,8 @@ class FakeBroker:
     def start_vm(self, job_id: str, iso_path: Path, *, memory_mb: int, cpus: int, iso_sha256: str) -> dict[str, str]:
         assert (memory_mb, cpus) == (4096, 2) and hashlib.sha256(iso_path.read_bytes()).hexdigest() == iso_sha256
         self.events.append(("start", job_id))
+        if self.busy:
+            raise BrokerRejected("broker_busy")
         if self.start_unknown:
             raise BrokerOutcomeUnknown("4" * 32)
         if self.ready is not None:
@@ -109,7 +120,7 @@ class ChatClient:
         return "The patch was written."
 
 
-def _enqueue(root: Path, queue: SandboxQueue, *, review: str = "review") -> tuple[str, Path, dict[str, Any]]:
+def _enqueue(root: Path, queue: SandboxQueue, *, review: str = "review", policy: SandboxPolicy | None = None) -> tuple[str, Path, dict[str, Any]]:
     repo = root / "fixture"
     if not repo.exists():
         _fixture(repo)
@@ -119,7 +130,7 @@ def _enqueue(root: Path, queue: SandboxQueue, *, review: str = "review") -> tupl
     preview = build_preview(parse_profile(profile))
     job = queue.enqueue(ApprovedSandboxJob(
         profile.decode("ascii"), str(preview["preview_sha256"]), "openai", "gpt-6.2-sol", "Fix add.",
-        root / "workspace", root / review,
+        root / "workspace", root / review, policy=policy or SandboxPolicy(),
     ))
     return job.job_id, repo, preview
 
@@ -171,3 +182,80 @@ def test_uncertain_start_holds_slot_and_reconciles_only_on_request(tmp_path: Pat
     assert broker.events[-1] == ("reconcile", first)
     result = runner.run_once()
     assert result is not None and result.job_id == second
+
+
+@pytest.mark.parametrize('concurrency', [1, 2])
+def test_busy_broker_requeues_only_when_parallel(tmp_path: Path, concurrency: int) -> None:
+    queue = SandboxQueue(tmp_path / 'queue.db')
+    job_id, _, _ = _enqueue(tmp_path, queue)
+    broker = FakeBroker()
+    broker.busy = True
+    runner = SandboxRunner(queue, broker=broker, client_factory=lambda *_: ChatClient(queue, job_id),
+                           max_concurrent=concurrency)
+    result = runner.run_once()
+    assert result is not None and result.job_id == job_id
+    assert broker.events == [('start', job_id)]
+    if concurrency == 1:
+        assert (result.status, result.cleanup_status, result.error_code) == ('failed', 'cleaned', 'broker_busy')
+    else:
+        assert (result.status, result.cleanup_status, result.error_code) == ('queued', 'pending', None)
+        assert runner.run_once() is None  # Back off before retrying the legacy broker.
+
+
+def test_parallel_runner_dispatches_disjoint_jobs_and_keeps_supervisor_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queue = SandboxQueue(tmp_path / 'queue.db')
+    first, _, _ = _enqueue(tmp_path, queue, policy=SandboxPolicy(('core/**',)))
+    second, _, _ = _enqueue(tmp_path, queue, review='review-2', policy=SandboxPolicy(('tests/**',)))
+    started = threading.Barrier(3, timeout=10)
+    stop, release = threading.Event(), threading.Event()
+
+    class BlockingBroker(FakeBroker):
+        def start_vm(self, job_id: str, iso_path: Path, *, memory_mb: int, cpus: int, iso_sha256: str) -> dict[str, str]:
+            result = super().start_vm(job_id, iso_path, memory_mb=memory_mb, cpus=cpus, iso_sha256=iso_sha256)
+            started.wait()
+            assert release.wait(10)
+            return result
+
+    def session(**kwargs: Any) -> SimpleNamespace:
+        del kwargs
+        return SimpleNamespace(session_output={'status': 'completed'})
+
+    monkeypatch.setattr(sandbox_runner, 'run_attached_workspace_session', session)
+    runner = SandboxRunner(queue, broker=BlockingBroker(), client_factory=lambda *_: ChatClient(queue, first),
+                           poll_interval=0.02, max_concurrent=2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        supervisor = pool.submit(runner.serve_forever, stop)
+        try:
+            started.wait()
+            assert {job.job_id for job in queue.list_jobs(status='provisioning')} == {first, second}
+            stop.set()
+            with pytest.raises(SandboxQueueError, match='active supervisor'):
+                runner.run_once()
+        finally:
+            stop.set()
+            release.set()
+        supervisor.result(timeout=10)
+    assert {job.job_id for job in queue.list_jobs(status='completed')} == {first, second}
+
+
+def test_runner_uses_approved_policy_in_gate_c_and_exports_stop_telemetry(tmp_path: Path) -> None:
+    queue = SandboxQueue(tmp_path / 'queue.db')
+    policy = SandboxPolicy(('tests/**',), max_repeated_failures=1)
+    job_id, _, _ = _enqueue(tmp_path, queue, policy=policy)
+    guest_repo = _fixture(tmp_path / 'guest')
+    broker = FakeBroker()
+    broker.ready = {'read_only_verified': True, 'sources': [
+        {'name': 'code', 'kind': 'git', 'access': 'writable', 'backing_path': str(guest_repo)},
+    ]}
+    runner = SandboxRunner(queue, broker=broker, client_factory=lambda *_: ChatClient(queue, job_id),
+                           transport_factory=broker.connect)
+    result = runner.run_once()
+    assert result is not None and (result.status, result.session_status, result.cleanup_status) == (
+        'failed', 'policy_stopped', 'cleaned',
+    )
+    summary = json.loads((result.request.review_dir / 'summary.json').read_bytes())
+    assert summary['session_output']['policy_violations'] == 1
+    assert summary['session_output']['stop_reason'] == 'max_repeated_failures'
+    assert (result.request.review_dir / 'sources/code/changes.patch').read_bytes() == b''

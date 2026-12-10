@@ -12,12 +12,14 @@ from functools import cached_property
 from hashlib import sha256
 from typing import Any, TypedDict
 
+from core.context_compaction import usage_input_tokens
 from core.tool_registry import ToolRegistry, ToolSpec
 from llm.base import LLMClient, LLMResponse, NativeToolCall, NativeToolOutput
 from llm.schema import build_tools_list
 from llm.worker_limits import WorkerRequestLimits
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_profile import PreviewError, portable
+from night_shifts.sandbox_policy import SandboxPolicy, write_scope_violation
 
 GateCSession = Callable[[FramedSocketTransport, dict[str, Any]], dict[str, Any]]
 
@@ -33,6 +35,7 @@ _MAX_REPLY_BYTES = 128 * 1024
 _MAX_TOOL_OUTPUT = 32 * 1024
 _LEGACY_READ_LIMIT = 256 * 1024  # Whole-file limit in the baked worker-v2 guest.
 _MAX_EDITS = 32
+_WRITE_TOOLS = {"apply_patch", "write_file"}
 DEFAULT_MAX_STEPS = 48
 DEFAULT_MAX_TOOL_CALLS = 200
 DEFAULT_DEADLINE_SECONDS = 900.0
@@ -296,10 +299,66 @@ def _legacy_search(
     return True, {"matches": filtered[:limit], "truncated": bool(payload.get("truncated")) or len(filtered) > limit}
 
 
+class _PolicyState:
+    def __init__(self, policy: SandboxPolicy) -> None:
+        self.policy = policy
+        self.violations = 0
+        self.edits: dict[tuple[str, str], int] = {}
+        self.last_failure: tuple[str, str] | None = None
+        self.failure_count = 0
+        self.tokens = 0
+        self.stop_reason: str | None = None
+
+    def check_write(self, source: str, path: str) -> str | None:
+        if reason := write_scope_violation(self.policy, path):
+            self.violations += 1
+            return f"policy_violation: {reason}"
+        if self.edits.get((source, path), 0) >= self.policy.max_same_file_edits:
+            self.stop_reason = "max_same_file_edits"
+            return "policy_violation: max_same_file_edits reached"
+        return None
+
+    def observe_output(self, call: NativeToolCall, output: NativeToolOutput) -> None:
+        failure = None
+        if output.is_error:
+            try:
+                args = json.dumps(call.arguments, sort_keys=True, allow_nan=False)
+                failure = (call.name, sha256(args.encode('ascii')).hexdigest())
+            except (TypeError, ValueError, RecursionError):
+                pass  # Invalid provider arguments have no canonical identity.
+        if failure is None:
+            self.failure_count = 0
+        elif failure == self.last_failure:
+            self.failure_count += 1
+        else:
+            self.failure_count = 1
+        self.last_failure = failure
+        if self.failure_count >= self.policy.max_repeated_failures and self.stop_reason is None:
+            self.stop_reason = "max_repeated_failures"
+
+    def observe_usage(self, client: LLMClient) -> bool:
+        budget = self.policy.max_total_tokens
+        if not budget:
+            return False
+        usage = getattr(client, "last_usage", None)
+        input_tokens = usage_input_tokens(usage)
+        for field in ("output_tokens", "completion_tokens"):
+            output_tokens = usage.get(field) if isinstance(usage, dict) else getattr(usage, field, None)
+            if type(output_tokens) is int and output_tokens >= 0:
+                break
+        else:
+            output_tokens = 0
+        self.tokens += max(0, input_tokens or 0) + output_tokens
+        if self.tokens >= budget:
+            self.stop_reason = "max_total_tokens"
+            return True
+        return False
+
+
 def _invoke(
     transport: FramedSocketTransport, registry: ToolRegistry, call: NativeToolCall,
     access: dict[str, str], deadline: float, capabilities: set[str],
-    cancellation_requested: Callable[[], bool] | None,
+    cancellation_requested: Callable[[], bool] | None, guard: _PolicyState | None,
 ) -> NativeToolOutput:
     spec = registry.get(call.name)
     if spec is None:
@@ -308,6 +367,13 @@ def _invoke(
         args = _arguments(spec, call.arguments, access)
     except (ValueError, TypeError, RecursionError) as exc:
         return NativeToolOutput(call.id, _clip(str(exc), 512), is_error=True)
+
+    edit: tuple[str, str] | None = None
+    if guard is not None and call.name in _WRITE_TOOLS:
+        # The guest strips surrounding whitespace before resolving paths.
+        edit = (args["source"], args["path"].strip())
+        if reason := guard.check_write(*edit):
+            return NativeToolOutput(call.id, reason, is_error=True)
 
     remaining = deadline - time.monotonic()
     timeout = min(30.0, remaining)
@@ -330,6 +396,8 @@ def _invoke(
         output = _clip(_json(payload), _MAX_TOOL_OUTPUT)
     except (TypeError, ValueError, RecursionError) as exc:
         raise GateCError("Guest returned tool data that is not valid JSON.") from exc
+    if succeeded and guard is not None and edit is not None:
+        guard.edits[edit] = guard.edits.get(edit, 0) + 1
     command_failed = call.name == "run_command" and (payload.get("exit_code") != 0 or payload.get("timed_out"))
     return NativeToolOutput(call.id, output, is_error=not succeeded or bool(command_failed))
 
@@ -461,6 +529,7 @@ def make_gate_c_session(
     keep_recent_steps: int = DEFAULT_KEEP_RECENT_STEPS,
     cancellation_requested: Callable[[], bool] | None = None,
     on_progress: Callable[[GateCProgress], None] | None = None,
+    policy: SandboxPolicy | None = None,
 ) -> GateCSession:
     """Bind a dedicated host client for one session; never use the head agent's client/state.
 
@@ -469,6 +538,8 @@ def make_gate_c_session(
     synchronous LLMClient API cannot hard-cancel an in-flight SDK call.
     Cancellation is cooperative between provider calls and guest RPCs. A
     cancellation check failure aborts the session; telemetry failures do not.
+    A token budget stops further calls/tools after reported usage reaches it;
+    it cannot meter unreported usage or preempt a request already in flight.
     """
     if not client.supports_native_tools:
         raise ValueError("Gate C requires a provider with native tools")
@@ -528,6 +599,7 @@ def make_gate_c_session(
         audit: list[dict[str, Any]] = []
         ids: set[str] = set()
         steps = 0
+        guard = _PolicyState(policy) if policy is not None else None
 
         last_progress: tuple[int, int, int] | None = None
 
@@ -540,14 +612,19 @@ def make_gate_c_session(
             try:
                 on_progress({"steps": steps, "tool_calls": len(audit), "compactions": compactions,
                              "last_tool": audit[-1]["tool"] if audit else None})
-            except Exception:
+            except Exception:  # noqa: BLE001, S110
                 # Telemetry must not cause a second model call or expose DB errors.
                 pass
 
         def finish(status: str, final_response: str = "") -> dict[str, Any]:
             report_progress()
-            return {"status": status, "steps": steps, "tool_calls": len(audit),
-                    "final_response": final_response, "transcript": audit, "compactions": compactions}
+            result = {"status": status, "steps": steps, "tool_calls": len(audit),
+                      "final_response": final_response, "transcript": audit, "compactions": compactions}
+            if guard is not None:
+                result["policy_violations"] = guard.violations
+                if guard.stop_reason is not None:
+                    result["stop_reason"] = guard.stop_reason
+            return result
 
         def compact(*, reserve: int = 0) -> None:
             nonlocal history_bytes, turns, needs_replay, compactions
@@ -585,7 +662,7 @@ def make_gate_c_session(
                         needs_replay = False
                     messages = [*initial, *(message for turn in turns for message in turn.messages(replay=structured))]
                     reply = client.chat(messages, tools=schema, tool_choice="auto")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - provider exceptions can contain sensitive data
                 if cancellation_requested is not None and cancellation_requested():
                     return finish("cancelled")
                 if time.monotonic() >= deadline:
@@ -598,6 +675,10 @@ def make_gate_c_session(
                 return finish("cancelled")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
+            # Usage is only known after a response; never dispatch its tools or
+            # make another request once the reported budget is exhausted.
+            if guard is not None and guard.observe_usage(client):
+                return finish("budget_exceeded")
             if not isinstance(reply, (str, LLMResponse)):
                 raise GateCError("Provider returned an invalid response.")
             text = reply if isinstance(reply, str) else reply.content or ""
@@ -637,11 +718,15 @@ def make_gate_c_session(
                 if time.monotonic() >= deadline:
                     return finish("timed_out")
                 started = time.monotonic()
-                output = _invoke(transport, registry, call, access, deadline, capabilities, cancellation_requested)
+                output = _invoke(transport, registry, call, access, deadline, capabilities, cancellation_requested, guard)
                 pending.append(output)
                 # No tool argument or result values in the audit log.
                 audit.append({"step": steps, "tool": call.name if call.name in registry else "unknown",
                               "ok": not output.is_error, "duration_ms": int((time.monotonic() - started) * 1000)})
+                if guard is not None:
+                    guard.observe_output(call, output)
+                    if guard.stop_reason is not None:
+                        return finish("policy_stopped")
             pairs = list(zip(calls, pending, strict=True))
             tool_messages = [{"role": "tool", "tool_call_id": call.id, "name": call.name,
                               "content": output.output} for call, output in pairs]

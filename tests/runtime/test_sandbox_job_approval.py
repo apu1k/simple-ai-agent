@@ -257,7 +257,7 @@ def test_worker_settings_inherit_by_target_and_allow_overrides(tmp_path, workspa
     assert job.request.model_settings == expected
 
 
-def test_legacy_pending_plan_without_model_settings(tmp_path, workspace):
+def test_legacy_pending_plan_without_model_settings_or_policy(tmp_path, workspace):
     repo, _, _ = workspace
     state_db = tmp_path / 'state.sqlite3'
     rt, _ = make_runtime(tmp_path, persistence_path=state_db)
@@ -268,12 +268,14 @@ def test_legacy_pending_plan_without_model_settings(tmp_path, workspace):
     with closing(sqlite3.connect(state_db)) as conn, conn:
         (payload,) = conn.execute('SELECT payload FROM proposals').fetchone()
         saved = json.loads(payload)
-        del saved['sandbox_job']['model_settings']
+        for key in ('model_settings', 'allowed_write_globs', 'denied_write_globs'):
+            del saved['sandbox_job'][key]
         conn.execute('UPDATE proposals SET payload = ?', (json.dumps(saved),))
     rt, _ = make_runtime(tmp_path, persistence_path=state_db)
     try:
         entry = _pending(rt)
-        assert rt.state.edit_store.all()[entry['id']].sandbox_job.model_settings == {}
+        plan = rt.state.edit_store.all()[entry['id']].sandbox_job
+        assert plan.model_settings == {} and plan.allowed_write_globs == plan.denied_write_globs == ()
     finally:
         rt.close()
 
@@ -426,3 +428,27 @@ def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     assert 'launch requested' in sandbox_job.ensure_background_runner(db)
     [(args, options)] = calls
     assert args[0][0] == str(pyw) and options['creationflags'] == no_window | group
+
+
+def test_write_scope_is_validated_reviewed_recovered_and_approved(tmp_path, workspace):
+    repo, db, _ = workspace
+    state_db = tmp_path / 'state.sqlite3'
+    rt, _ = make_runtime(tmp_path, persistence_path=state_db)
+    try:
+        rejected = propose_sandbox_job(rt.state, 'Fix add.', repo_path=repo.name, allowed_write_globs=['../**'])
+        assert rejected.startswith('Error:') and not rt.pending() and not db.exists()
+        entry = _propose(rt, repo, allowed_write_globs=['**/*.py'], denied_write_globs=['tests/**'])
+        assert "Allowed write globs: '**/*.py'" in entry['diff']
+        assert "Denied write globs: 'tests/**'" in entry['diff']
+    finally:
+        rt.close()
+    rt, _ = make_runtime(tmp_path, persistence_path=state_db)
+    try:
+        restored = _pending(rt)
+        assert restored['diff'] == entry['diff']
+        _accept(rt, restored)
+    finally:
+        rt.close()
+    [job] = _listed(db)
+    assert job.request.policy.allowed_write_globs == ('**/*.py',)
+    assert job.request.policy.denied_write_globs == ('tests/**',)

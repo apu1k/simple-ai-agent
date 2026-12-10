@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from night_shifts.sandbox_policy import SandboxPolicy, validate_sandbox_policy
+
 
 @dataclass(frozen=True)
 class FileEdit:
@@ -85,8 +87,21 @@ class SandboxJobPlan:
     allow_sensitive_names: bool = False
     model_settings: dict[str, Any] = field(default_factory=dict)
 
+    allowed_write_globs: tuple[str, ...] | list[str] | None = ()
+    denied_write_globs: tuple[str, ...] | list[str] | None = ()
+
+    @property
+    def policy(self) -> SandboxPolicy:
+        return validate_sandbox_policy({
+            "allowed_write_globs": () if self.allowed_write_globs is None else self.allowed_write_globs,
+            "denied_write_globs": () if self.denied_write_globs is None else self.denied_write_globs,
+        })
+
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_settings", validate_worker_model_settings(self.model_settings))
+        policy = self.policy  # Normalize JSON arrays recovered from stored proposals into immutable tuples.
+        object.__setattr__(self, "allowed_write_globs", policy.allowed_write_globs)
+        object.__setattr__(self, "denied_write_globs", policy.denied_write_globs)
 
 
 @dataclass(frozen=True)
