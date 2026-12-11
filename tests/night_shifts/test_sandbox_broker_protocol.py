@@ -68,6 +68,20 @@ def test_receipt_is_bound_to_request_and_has_no_arbitrary_diagnostics() -> None:
         read(receipt, request_id="e" * 32)
     with pytest.raises(SandboxBrokerError, match="fields"):
         read({**receipt, "diagnostics": "raw host output"})
+    multi_vm_receipt = {
+        **receipt,
+        "active_sandboxes": 3,
+        "max_active_sandboxes": 3,
+        "allocated_memory_mb": 12288,
+        "max_total_memory_mb": 12288,
+        "allocated_cpus": 6,
+        "max_total_cpus": 8,
+    }
+    assert read(multi_vm_receipt) == multi_vm_receipt
+    with pytest.raises(SandboxBrokerError, match="fields"):
+        read({**receipt, "max_active_sandboxes": 3})  # partial capacity block rejected
+    with pytest.raises(SandboxBrokerError, match="fields"):
+        read({**multi_vm_receipt, "active_sandboxes": 9})  # exceeds hard ceiling
     assert read({"request_id": _REQUEST_ID, "action": "status", "ok": False,
                  "error_code": "lifecycle_unknown"})["ok"] is False
 

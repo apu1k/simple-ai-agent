@@ -452,7 +452,8 @@ def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     assert 'launch requested' in sandbox_job.ensure_background_runner(db)
     [(args, options)] = calls
     assert args[0] == ['trusted-python', '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db),
-                       'serve', '--exit-on-cleanup-hold']
+                       'serve', '--max-concurrent', '3', '--max-total-memory-mb', '12288',
+                       '--max-total-cpus', '8', '--exit-on-cleanup-hold']
     assert options['creationflags'] == no_window | group and options['stdin'] == options['stderr'] == -3
 
     calls.clear()

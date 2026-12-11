@@ -19,6 +19,9 @@ MAX_REQUEST_BYTES = 16_384
 MAX_RECEIPT_BYTES = 65_536
 MIN_MEMORY_MB, MAX_MEMORY_MB = 1024, 16384
 MIN_CPUS, MAX_CPUS = 1, 8
+MAX_ACTIVE_SANDBOXES = 8
+MAX_TOTAL_MEMORY_MB = 32768
+MAX_TOTAL_CPUS = 16
 _SECTOR = 2048
 MIN_ISO_BYTES, MAX_ISO_BYTES = 18 * _SECTOR, 64 * 1024**3
 _PVD_OFFSET = 16 * _SECTOR
@@ -117,9 +120,32 @@ def validate_receipt(payload: object, *, expected_request_id: str, expected_acti
     elif expected_action in ("destroy_vm", "reconcile"):
         valid = set(payload) == base | {"already_absent"} and type(payload.get("already_absent")) is bool
     else:
-        valid = (set(payload) == base | {"worker_image_sha256", "active_sandboxes"}
-                 and payload.get("worker_image_sha256") == WORKER_IMAGE_SHA256
-                 and _integer(payload.get("active_sandboxes"), 0, 1))
+        required_status = base | {"worker_image_sha256", "active_sandboxes"}
+        capacity_keys = {
+            "max_active_sandboxes",
+            "allocated_memory_mb",
+            "max_total_memory_mb",
+            "allocated_cpus",
+            "max_total_cpus",
+        }
+        keys = set(payload)
+        base_ok = (
+            payload.get("worker_image_sha256") == WORKER_IMAGE_SHA256
+            and _integer(payload.get("active_sandboxes"), 0, MAX_ACTIVE_SANDBOXES)
+        )
+        if keys == required_status:
+            valid = base_ok
+        elif keys == required_status | capacity_keys:
+            valid = (
+                base_ok
+                and _integer(payload.get("max_active_sandboxes"), 1, MAX_ACTIVE_SANDBOXES)
+                and _integer(payload.get("allocated_memory_mb"), 0, MAX_TOTAL_MEMORY_MB)
+                and _integer(payload.get("max_total_memory_mb"), MIN_MEMORY_MB, MAX_TOTAL_MEMORY_MB)
+                and _integer(payload.get("allocated_cpus"), 0, MAX_TOTAL_CPUS)
+                and _integer(payload.get("max_total_cpus"), MIN_CPUS, MAX_TOTAL_CPUS)
+            )
+        else:
+            valid = False
     if not valid:
         raise SandboxBrokerError("invalid broker receipt fields")
     return dict(payload)

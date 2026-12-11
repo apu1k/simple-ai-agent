@@ -20,6 +20,7 @@ if os.name == "nt":
         "python", "python3",
         "pip", "pip3",
         "ruff", "mypy", "pytest", "rg",
+        "cargo", "rustc", "rustup",
         "where",
     ])
 else:
@@ -27,6 +28,7 @@ else:
         "python", "python3",
         "pip", "pip3",
         "ruff", "mypy", "pytest", "rg",
+        "cargo", "rustc", "rustup",
         "cat", "head", "tail", "wc", "which",
         "echo", "env", "date", "df", "free",
     ])

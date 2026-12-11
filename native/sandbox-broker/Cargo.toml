@@ -1,0 +1,35 @@
+[package]
+name = "ai-agent-sandbox-broker"
+version = "0.2.0"
+edition = "2021"
+description = "Fixed SYSTEM multi-VM Hyper-V lifecycle broker for ai_agent offline sandboxes"
+license = "MIT"
+
+[lib]
+name = "sandbox_broker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-agent-sandbox-broker"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tempfile = "3"

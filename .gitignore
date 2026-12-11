@@ -53,6 +53,7 @@ Caddyfile
 !/scripts/privileged_command_bootstrap.cs
 !/scripts/install_privileged_command_helper.ps1
 !/scripts/install_sandbox_broker_task.ps1
+!/scripts/upgrade_sandbox_broker_to_rust.ps1
 !/scripts/gate_b_disk_smoke.ps1
 !/scripts/validate_native_store_privileged_fixture.ps1
 !/scripts/validate_retained_store_ordinary_access.ps1
@@ -78,6 +79,11 @@ logs
 # temporary logs
 textual.log
 
-# Qdrant
+# Qdrant & Living Memory local state
 runtime/knowledge/qdrant/
 runtime/knowledge/qdrant_server/
+runtime/knowledge/memory.jsonl
+runtime/knowledge/profile.md
+
+# Rust / Cargo build outputs
+native/target/
