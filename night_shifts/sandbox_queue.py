@@ -243,6 +243,9 @@ class SandboxQueue:
         db = sqlite3.connect(location, uri=self.read_only, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA temp_store=MEMORY")
+        if not self.read_only:
+            db.execute("PRAGMA synchronous=NORMAL")
         return db
 
     @contextmanager

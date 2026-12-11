@@ -72,7 +72,10 @@ class RuntimeStore:
         try:
             self._db = sqlite3.connect(self.path, timeout=10, check_same_thread=False)
             self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=FULL")
+            # NORMAL is corruption-safe in WAL mode and avoids per-transaction SATA fsync stalls.
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._db.execute("PRAGMA temp_store=MEMORY")
+            self._db.execute("PRAGMA cache_size=-16000")
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1, 2, 3):
                 raise PersistenceError("Unsupported runtime database version; refusing to overwrite state")

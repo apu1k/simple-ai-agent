@@ -85,30 +85,36 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None,
     return stdout
 
 
-def _path(repo: Path, name: str) -> Path:
-    raw = _git(repo, 'rev-parse', '--path-format=absolute', '--git-path', name)
-    return Path(os.fsdecode(raw.rstrip(b'\r\n')))
-
-
-def _root(location: Path) -> Path:
-    value = _git(location.resolve(), 'rev-parse', '--show-toplevel').rstrip(b'\r\n')
-    return Path(os.fsdecode(value)).resolve(strict=True)
+def _repo_dirs(location: Path) -> tuple[Path, Path, Path]:
+    lines = _git(location.resolve(), 'rev-parse', '--path-format=absolute',
+                 '--show-toplevel', '--git-dir', '--git-common-dir').splitlines()
+    if len(lines) != 3:
+        raise GitError('Could not resolve Git repository directories')
+    return (
+        Path(os.fsdecode(lines[0])).resolve(strict=True),
+        Path(os.fsdecode(lines[1])),
+        Path(os.fsdecode(lines[2])),
+    )
 
 
 def _branch(repo: Path) -> tuple[str, str, str, str, str]:
     try:
         branch = _git(repo, 'symbolic-ref', '--quiet', 'HEAD').decode().strip()
-        base = _git(repo, 'rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
     except GitError as exc:
         raise GitError('Use a checked-out branch with an existing commit (not detached HEAD)') from exc
-    upstream = _git(repo, 'for-each-ref',
-                    '--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)', branch)
-    fields = upstream.decode().rstrip('\r\n').split('\0')
-    if (not branch.startswith('refs/heads/') or len(fields) != 3
-            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]*', fields[0])
-            or not fields[1].startswith('refs/heads/') or not fields[2].startswith('refs/remotes/')):
+    if not branch.startswith('refs/heads/'):
         raise GitError('Configure a remote upstream branch before proposing a commit')
-    return branch, base, fields[0], fields[1], fields[2]
+    raw = _git(repo, 'for-each-ref',
+               '--format=%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)',
+               branch).decode().rstrip('\r\n')
+    if not raw:
+        raise GitError('Use a checked-out branch with an existing commit (not detached HEAD)')
+    fields = raw.split('\0')
+    if (len(fields) != 4 or not fields[0]
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]*', fields[1])
+            or not fields[2].startswith('refs/heads/') or not fields[3].startswith('refs/remotes/')):
+        raise GitError('Configure a remote upstream branch before proposing a commit')
+    return branch, fields[0], fields[1], fields[2], fields[3]
 
 
 def _push_url(repo: Path, remote: str) -> str:
@@ -154,11 +160,13 @@ def _file_list(repo: Path, files: list[str]) -> list[str]:
     return result
 
 
-def _repo_ready(repo: Path) -> None:
+def _repo_ready(repo: Path, git_dir: Path, common_dir: Path) -> None:
     for marker in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply',
                    'sequencer', 'info/sparse-checkout'):
-        if _path(repo, marker).exists():
+        if (git_dir / marker).exists():
             raise GitError('Finish any merge/rebase/sequencer operation or leave sparse checkout first')
+    if common_dir != git_dir and (common_dir / 'info/sparse-checkout').exists():
+        raise GitError('Finish any merge/rebase/sequencer operation or leave sparse checkout first')
     if _git(repo, 'ls-files', '--unmerged'):
         raise GitError('Resolve index conflicts before proposing a commit')
 
@@ -303,9 +311,9 @@ def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path
             or any(c not in '\r\n\t' and not c.isprintable() for c in message)):
         raise GitError('Provide a nonempty commit message of at most 4000 characters')
     message = message.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n') + '\n'
-    repo = _root(location)
+    repo, git_dir, common_dir = _repo_dirs(location)
     selected = _file_list(repo, files)
-    _repo_ready(repo)
+    _repo_ready(repo, git_dir, common_dir)
     branch, base, remote, ref, upstream = _branch(repo)
     if _git(repo, 'rev-parse', '--verify', upstream).decode().strip() != base:
         raise GitError('Synchronize the local branch with its upstream first; other commits will not be pushed')
@@ -314,7 +322,7 @@ def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path
         temp = Path(tmp)
         objects = temp / 'objects'
         (objects / 'info').mkdir(parents=True)
-        (objects / 'info' / 'alternates').write_bytes(os.fsencode(_path(repo, 'objects').as_posix()) + b'\n')
+        (objects / 'info' / 'alternates').write_bytes(os.fsencode((common_dir / 'objects').as_posix()) + b'\n')
         env = {'GIT_INDEX_FILE': str(temp / 'index'), 'GIT_OBJECT_DIRECTORY': str(objects)}
         tree = _snapshot(repo, base, selected, env)
         base_entries = _tree_entries(repo, base, selected, env=env)
@@ -382,15 +390,16 @@ def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
     commit_started = False
     push_started = False
     try:
-        if _root(repo) != repo or _file_list(repo, plan.files) != plan.files:
+        resolved_root, git_dir, common_dir = _repo_dirs(repo)
+        if resolved_root != repo or _file_list(repo, plan.files) != plan.files:
             raise GitError('Repository or file paths changed after review')
-        _repo_ready(repo)
+        _repo_ready(repo, git_dir, common_dir)
         apply_base, url = _resolve_apply_base(repo, plan)
         remote_tip = _git(repo, 'ls-remote', '--refs', '--exit-code', '--', url, plan.remote_ref,
                           timeout=_NETWORK_TIMEOUT)
         if remote_tip.splitlines() != [f'{apply_base}\t{plan.remote_ref}'.encode()]:
             raise GitError('Remote branch does not match current HEAD; fetch or synchronize and review again')
-        index = _path(repo, 'index')
+        index = git_dir / 'index'
         lock = index.with_name('index.lock')
         try:
             # Honor the same exclusive lock as Git while preserving the actual
