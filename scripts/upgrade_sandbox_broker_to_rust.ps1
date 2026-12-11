@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory=$true)][ValidatePattern('^S-1-5-21-\d+-\d+-\d+-\d+$')][string]$OperatorSid,
     [ValidateRange(1, 8)][int]$MaxActiveSandboxes = 3,
     [ValidateRange(1024, 32768)][int]$MaxTotalMemoryMb = 12288,
-    [ValidateRange(1, 16)][int]$MaxTotalCpus = 8
+    [ValidateRange(1, 16)][int]$MaxTotalCpus = 8,
+    [string]$StorageRoot = ''
 )
 # Audited in-place upgrade of \AiAgentSandboxBroker from embeddable Python to
 # the compiled Rust static binary (ai-agent-sandbox-broker.exe).
@@ -27,8 +28,9 @@ $scriptsDir = Join-Path $root 'app\night_shifts\backends\hyperv_scripts'
 if (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'create.ps1'))) {
     throw 'Expected Hyper-V scripts missing under AiAgentSandbox\app'
 }
-$workerImage = Join-Path $root 'worker-v2.vhdx'
-if (-not (Test-Path -LiteralPath $workerImage)) {
+$expectedWorkerSha256 = 'b4c599b17b39741f7cf92f9880693fa5e265a373b27848195131f1f7219fa00e'
+$cWorkerImage = Join-Path $root 'worker-v2.vhdx'
+if (-not $StorageRoot -and -not (Test-Path -LiteralPath $cWorkerImage)) {
     throw 'Expected worker-v2.vhdx missing under AiAgentSandbox'
 }
 
@@ -80,16 +82,64 @@ $fileSd = New-Object Security.AccessControl.FileSecurity
 $fileSd.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
 Set-Acl -LiteralPath $destExe -AclObject $fileSd
 
-# Write protected multi-VM capacity config.
+# Optionally migrate heavy VM storage (worker-v2.vhdx, sandboxes\, media\) to a dedicated SSD.
+$effectiveStorage = $root
+if ($StorageRoot) {
+    if ($StorageRoot -notmatch '^[A-Za-z]:\\[^\\]' -or [IO.Path]::GetFullPath($StorageRoot) -cne $StorageRoot -or
+        $StorageRoot.Substring(2).Contains(':') -or $StorageRoot -match '[ .\\]$') {
+        throw 'StorageRoot must be a canonical local drive subdirectory (e.g. D:\AiAgentSandbox)'
+    }
+    $storageDrive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot($StorageRoot))
+    if ($storageDrive.DriveType -ne 'Fixed') {
+        throw 'StorageRoot must be on a local fixed drive'
+    }
+    $oldSandboxes = Join-Path $root 'sandboxes'
+    if ((Test-Path -LiteralPath $oldSandboxes) -and (@(Get-ChildItem -LiteralPath $oldSandboxes -Force).Count -gt 0)) {
+        throw 'Existing C:\Program Files\AiAgentSandbox\sandboxes is not empty; wait until all VMs are destroyed before moving storage'
+    }
+    foreach ($sub in @($StorageRoot, (Join-Path $StorageRoot 'sandboxes'), (Join-Path $StorageRoot 'media'))) {
+        if (-not (Test-Path -LiteralPath $sub)) {
+            [IO.Directory]::CreateDirectory($sub) | Out-Null
+        }
+        $item = Get-Item -LiteralPath $sub -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing non-directory or reparse StorageRoot entry: $sub"
+        }
+        Set-PrivateAcl $sub
+    }
+    $destWorkerImage = Join-Path $StorageRoot 'worker-v2.vhdx'
+    if (-not (Test-Path -LiteralPath $destWorkerImage)) {
+        if (-not (Test-Path -LiteralPath $cWorkerImage)) {
+            throw 'worker-v2.vhdx not found in C:\Program Files\AiAgentSandbox or StorageRoot'
+        }
+        Copy-Item -LiteralPath $cWorkerImage -Destination $destWorkerImage -Force
+    }
+    Set-Acl -LiteralPath $destWorkerImage -AclObject $fileSd
+    $workerHash = (Get-FileHash -LiteralPath $destWorkerImage -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($workerHash -cne $expectedWorkerSha256) {
+        throw "Migrated worker-v2.vhdx SHA-256 mismatch: expected $expectedWorkerSha256 got $workerHash"
+    }
+    $effectiveStorage = $StorageRoot
+}
+
+# Write protected multi-VM capacity (and optional storage_root) config.
 $configObj = [ordered]@{
     max_active_sandboxes = $MaxActiveSandboxes
     max_total_memory_mb  = $MaxTotalMemoryMb
     max_total_cpus       = $MaxTotalCpus
 }
+if ($StorageRoot) {
+    $configObj['storage_root'] = $StorageRoot
+}
 $configPath = Join-Path $root 'state\broker_config.json'
 $configJson = ($configObj | ConvertTo-Json -Compress)
 [IO.File]::WriteAllText($configPath, $configJson, [Text.UTF8Encoding]::new($false))
 Set-Acl -LiteralPath $configPath -AclObject $fileSd
+
+# Only remove the old 5 GB copy on C:\ after StorageRoot and broker_config.json are verified in place.
+if ($StorageRoot -and ($StorageRoot -ine $root) -and (Test-Path -LiteralPath $cWorkerImage)) {
+    Remove-Item -LiteralPath $cWorkerImage -Force
+}
 
 # Update only the ExecAction of \AiAgentSandboxBroker to invoke the Rust binary directly.
 $def = $task.Definition
@@ -105,4 +155,4 @@ $installedHash = (Get-FileHash -LiteralPath $destExe -Algorithm SHA256).Hash.ToL
 if ($installedHash -cne $BrokerExeSha256) {
     throw 'Installed binary digest verification failed'
 }
-Write-Output ("UPGRADED_TO_RUST_BROKER sha256={0} max_vms={1} max_ram_mb={2} max_cpus={3}" -f $installedHash, $MaxActiveSandboxes, $MaxTotalMemoryMb, $MaxTotalCpus)
+Write-Output ("UPGRADED_TO_RUST_BROKER sha256={0} max_vms={1} max_ram_mb={2} max_cpus={3} storage_root={4}" -f $installedHash, $MaxActiveSandboxes, $MaxTotalMemoryMb, $MaxTotalCpus, $effectiveStorage)

@@ -4,9 +4,10 @@
 //! 3 concurrent VMs, 12 GiB total RAM, and 8 total vCPUs, leaving ample
 //! headroom for Windows, desktop tools, and Qdrant.
 
+use crate::win_security::validate_storage_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_MAX_ACTIVE_SANDBOXES: u32 = 3;
 pub const DEFAULT_MAX_TOTAL_MEMORY_MB: u32 = 12_288;
@@ -25,6 +26,8 @@ pub struct BrokerConfig {
     pub max_total_memory_mb: u32,
     #[serde(default = "default_max_cpus")]
     pub max_total_cpus: u32,
+    #[serde(default)]
+    pub storage_root: Option<String>,
 }
 
 fn default_max_active() -> u32 {
@@ -43,8 +46,59 @@ impl Default for BrokerConfig {
             max_active_sandboxes: DEFAULT_MAX_ACTIVE_SANDBOXES,
             max_total_memory_mb: DEFAULT_MAX_TOTAL_MEMORY_MB,
             max_total_cpus: DEFAULT_MAX_TOTAL_CPUS,
+            storage_root: None,
         }
     }
+}
+
+fn validate_storage_root_syntax(raw: &str) -> Result<(), String> {
+    if raw.is_empty() || raw.len() > 240 {
+        return Err("storage_root must be 1..=240 characters".to_string());
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        return Err("storage_root contains control characters".to_string());
+    }
+    if raw.ends_with([' ', '.', '\\', '/']) {
+        return Err("storage_root must not have trailing spaces, dots, or separators".to_string());
+    }
+    #[cfg(windows)]
+    {
+        let bytes = raw.as_bytes();
+        if bytes.len() < 4
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
+            return Err("storage_root must be a canonical local drive subdirectory".to_string());
+        }
+        if raw.contains('/') || raw[2..].contains(':') || raw.contains("\\\\") {
+            return Err("storage_root must use canonical single backslashes with no ADS".to_string());
+        }
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err("storage_root must be an absolute path".to_string());
+    }
+    let mut normal_components = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {}
+            Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                if text.ends_with([' ', '.']) {
+                    return Err("storage_root component has trailing space or dot".to_string());
+                }
+                normal_components += 1;
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err("storage_root must not contain relative segments".to_string());
+            }
+        }
+    }
+    if normal_components == 0 {
+        return Err("storage_root must be a subdirectory, not a bare drive root".to_string());
+    }
+    Ok(())
 }
 
 impl BrokerConfig {
@@ -65,7 +119,27 @@ impl BrokerConfig {
                 "max_total_cpus must be in 1..={HARD_MAX_TOTAL_CPUS}"
             ));
         }
+        if let Some(ref storage) = self.storage_root {
+            validate_storage_root_syntax(storage)?;
+        }
         Ok(())
+    }
+
+    /// Resolve and validate the VM storage root (holding `worker-v2.vhdx`, `sandboxes/`,
+    /// and `media/`). Defaults to `<root>` when `storage_root` is omitted.
+    pub fn resolved_storage_root(&self, root: &Path) -> Result<PathBuf, String> {
+        let Some(ref configured) = self.storage_root else {
+            return Ok(root.to_path_buf());
+        };
+        validate_storage_root_syntax(configured)?;
+        let path = PathBuf::from(configured);
+        validate_storage_dir(&path)
+            .map_err(|e| format!("invalid storage_root directory: {e}"))?;
+        validate_storage_dir(&path.join("sandboxes"))
+            .map_err(|e| format!("invalid storage_root sandboxes directory: {e}"))?;
+        validate_storage_dir(&path.join("media"))
+            .map_err(|e| format!("invalid storage_root media directory: {e}"))?;
+        Ok(path)
     }
 
     /// Load `<root>/state/broker_config.json` if present; otherwise return defaults.
@@ -134,5 +208,49 @@ mod tests {
         )
         .unwrap();
         assert!(BrokerConfig::load_from_root(dir.path()).is_err());
+    }
+
+    #[test]
+    fn validates_and_resolves_separate_storage_root() {
+        let root = TempDir::new().unwrap();
+        let storage = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("state")).unwrap();
+        fs::create_dir_all(storage.path().join("sandboxes")).unwrap();
+        fs::create_dir_all(storage.path().join("media")).unwrap();
+
+        let storage_str = storage.path().to_string_lossy().to_string();
+        let payload = serde_json::json!({
+            "max_active_sandboxes": 3,
+            "max_total_memory_mb": 12288,
+            "max_total_cpus": 8,
+            "storage_root": storage_str,
+        });
+        fs::write(
+            root.path().join("state/broker_config.json"),
+            serde_json::to_string(&payload).unwrap(),
+        )
+        .unwrap();
+        let cfg = BrokerConfig::load_from_root(root.path()).unwrap();
+        assert_eq!(
+            cfg.resolved_storage_root(root.path()).unwrap(),
+            storage.path()
+        );
+
+        // Reject invalid storage_root forms fail-closed.
+        for bad in [
+            "",
+            "relative\\dir",
+            "D:\\",
+            "D:\\AiAgentSandbox\\",
+            "D:\\AiAgentSandbox\\..\\other",
+            "D:/AiAgentSandbox",
+            "D:\\AiAgentSandbox:ads",
+        ] {
+            let bad_cfg = BrokerConfig {
+                storage_root: Some(bad.to_string()),
+                ..BrokerConfig::default()
+            };
+            assert!(bad_cfg.validate().is_err(), "expected error for {bad:?}");
+        }
     }
 }

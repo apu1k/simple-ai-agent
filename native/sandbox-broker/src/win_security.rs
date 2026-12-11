@@ -26,12 +26,14 @@ mod platform {
         GetTokenInformation, IsWellKnownSid, TokenUser, WinLocalSystemSid, TOKEN_QUERY, TOKEN_USER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, GetDiskFreeSpaceExW, GetFileAttributesW, GetFileInformationByHandle,
-        LockFileEx, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
-        FILE_SHARE_READ, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
+        CreateFileW, GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW,
+        GetFileInformationByHandle, LockFileEx, BY_HANDLE_FILE_INFORMATION,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_SHARE_READ, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
         LOCKFILE_FAIL_IMMEDIATELY, OPEN_EXISTING,
     };
+
+    const DRIVE_FIXED: u32 = 3;
     use windows_sys::Win32::System::SystemInformation::{
         ComputerNameNetBIOS, GetComputerNameExW, GetSystemWindowsDirectoryW,
     };
@@ -118,6 +120,50 @@ mod platform {
             return Err(io::Error::last_os_error());
         }
         Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    }
+
+    /// Verify a configured storage directory exists on a local fixed drive and
+    /// neither the directory nor any ancestor is a reparse point.
+    pub fn validate_storage_dir(path: &Path) -> io::Result<()> {
+        let wide = wide_null(path.as_os_str());
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs == INVALID_FILE_ATTRIBUTES {
+            return Err(io::Error::last_os_error());
+        }
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "storage directory must be a real non-reparse directory",
+            ));
+        }
+        let mut root_drive: Option<PathBuf> = None;
+        for ancestor in path.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if ancestor.parent().is_none() {
+                root_drive = Some(ancestor.to_path_buf());
+                continue;
+            }
+            if is_reparse_point(ancestor)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing reparse point in storage root path",
+                ));
+            }
+        }
+        let drive = root_drive.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing storage drive root")
+        })?;
+        let drive_wide = wide_null(drive.as_os_str());
+        let drive_type = unsafe { GetDriveTypeW(drive_wide.as_ptr()) };
+        if drive_type != DRIVE_FIXED {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "storage root must be on a local fixed drive",
+            ));
+        }
+        Ok(())
     }
 
     /// Verify no ancestor directory is a reparse point, then open a regular file
@@ -267,6 +313,17 @@ mod platform {
         Ok(std::fs::symlink_metadata(path)?.file_type().is_symlink())
     }
 
+    pub fn validate_storage_dir(path: &Path) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "storage directory must be a real non-symlink directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn open_nofollow_readonly(dir: &Path, filename: &str) -> io::Result<(File, u64)> {
         if filename.contains(['\\', '/', ':']) || filename == "." || filename == ".." {
             return Err(io::Error::new(
@@ -307,5 +364,5 @@ mod platform {
 
 pub use platform::{
     acquire_broker_lock, free_disk_bytes, is_local_system, is_reparse_point,
-    open_nofollow_readonly, program_files, sanitize_environment,
+    open_nofollow_readonly, program_files, sanitize_environment, validate_storage_dir,
 };

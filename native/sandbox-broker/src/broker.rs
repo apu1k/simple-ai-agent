@@ -23,6 +23,7 @@ const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
 pub struct BrokerEngine<'a, L: Lifecycle> {
     root: PathBuf,
+    storage_root: PathBuf,
     config: BrokerConfig,
     controller: &'a L,
     store: &'a SandboxStore,
@@ -37,8 +38,20 @@ impl<'a, L: Lifecycle> BrokerEngine<'a, L> {
         store: &'a SandboxStore,
         db: &'a BrokerDb,
     ) -> Self {
+        Self::with_storage_root(root.clone(), root, config, controller, store, db)
+    }
+
+    pub fn with_storage_root(
+        root: PathBuf,
+        storage_root: PathBuf,
+        config: BrokerConfig,
+        controller: &'a L,
+        store: &'a SandboxStore,
+        db: &'a BrokerDb,
+    ) -> Self {
         Self {
             root,
+            storage_root,
             config,
             controller,
             store,
@@ -47,7 +60,9 @@ impl<'a, L: Lifecycle> BrokerEngine<'a, L> {
     }
 
     fn media_path(&self, request_id: &str) -> PathBuf {
-        self.root.join("media").join(format!("{request_id}.iso"))
+        self.storage_root
+            .join("media")
+            .join(format!("{request_id}.iso"))
     }
 
     fn close_job(&self, job_id: &str, start_id: Option<&str>) -> Result<(), String> {
@@ -475,6 +490,7 @@ mod tests {
             max_active_sandboxes: 3,
             max_total_memory_mb: 12_288,
             max_total_cpus: 8,
+            ..BrokerConfig::default()
         };
         let engine = BrokerEngine::new(root.path().to_path_buf(), cfg, &ctrl, &store, &db);
         let (iso, sha) = make_valid_iso();
@@ -562,6 +578,7 @@ mod tests {
             max_active_sandboxes: 4,
             max_total_memory_mb: 16_384,
             max_total_cpus: 6,
+            ..BrokerConfig::default()
         };
         let engine = BrokerEngine::new(root.path().to_path_buf(), cfg, &ctrl, &store, &db);
         let (iso, sha) = make_valid_iso();
@@ -621,5 +638,57 @@ mod tests {
         assert_eq!(read_receipt(root.path(), &req_id)["error_code"], "invalid_media");
         assert_eq!(db.active_usage().unwrap().active_sandboxes, 0);
         assert!(!root.path().join("media").join(format!("{req_id}.iso")).exists());
+    }
+
+    #[test]
+    fn stages_and_cleans_media_under_separate_storage_root() {
+        let root = setup_root();
+        let storage = TempDir::new().unwrap();
+        fs::create_dir_all(storage.path().join("media")).unwrap();
+        fs::create_dir_all(storage.path().join("sandboxes")).unwrap();
+
+        let db = BrokerDb::open(&root.path().join("state/broker.sqlite3")).unwrap();
+        let store = SandboxStore::open(&root.path().join("state/sandboxes.sqlite3")).unwrap();
+        let ctrl = FakeController::new();
+        let engine = BrokerEngine::with_storage_root(
+            root.path().to_path_buf(),
+            storage.path().to_path_buf(),
+            BrokerConfig::default(),
+            &ctrl,
+            &store,
+            &db,
+        );
+
+        let (iso, sha) = make_valid_iso();
+        let req_id = format!("{:032x}", 77);
+        fs::write(root.path().join("requests").join(format!("{req_id}.iso")), &iso).unwrap();
+        write_req(
+            root.path(),
+            &req_id,
+            &format!(
+                r#"{{"request_id":"{req_id}","action":"start_vm","job_id":"job-d","iso_sha256":"{sha}"}}"#
+            ),
+        );
+        engine.drain_inbox().unwrap();
+        let receipt = read_receipt(root.path(), &req_id);
+        assert_eq!(receipt["ok"], true);
+        let sandbox_id = receipt["sandbox_id"].as_str().unwrap().to_string();
+
+        // Media is staged under storage_root, not root.
+        assert!(storage.path().join("media").join(format!("{req_id}.iso")).is_file());
+        assert!(!root.path().join("media").join(format!("{req_id}.iso")).exists());
+
+        // Destroying cleans the staged ISO from storage_root.
+        let destroy_id = format!("{:032x}", 78);
+        write_req(
+            root.path(),
+            &destroy_id,
+            &format!(
+                r#"{{"request_id":"{destroy_id}","action":"destroy_vm","sandbox_id":"{sandbox_id}"}}"#
+            ),
+        );
+        engine.drain_inbox().unwrap();
+        assert_eq!(read_receipt(root.path(), &destroy_id)["ok"], true);
+        assert!(!storage.path().join("media").join(format!("{req_id}.iso")).exists());
     }
 }

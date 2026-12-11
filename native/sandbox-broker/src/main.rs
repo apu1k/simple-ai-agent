@@ -28,13 +28,14 @@ fn run() -> Result<(), i32> {
     let _lock = acquire_broker_lock(&root.join("state").join("broker.lock")).map_err(|_| 0)?;
 
     let config = BrokerConfig::load_from_root(&root).map_err(|_| 1)?;
+    let storage_root = config.resolved_storage_root(&root).map_err(|_| 1)?;
     let db = BrokerDb::open(&root.join("state").join("broker.sqlite3")).map_err(|_| 1)?;
     let store = SandboxStore::open(&root.join("state").join("sandboxes.sqlite3")).map_err(|_| 1)?;
 
     let controller = HyperVController::new(HyperVConfig {
-        base_image: root.join(WORKER_IMAGE_FILENAME),
+        base_image: storage_root.join(WORKER_IMAGE_FILENAME),
         base_image_sha256: WORKER_IMAGE_SHA256.to_string(),
-        workspace_root: root.join("sandboxes"),
+        workspace_root: storage_root.join("sandboxes"),
         scripts_dir: root
             .join("app")
             .join("night_shifts")
@@ -43,7 +44,8 @@ fn run() -> Result<(), i32> {
         powershell_exe,
     });
 
-    let engine = BrokerEngine::new(root, config, &controller, &store, &db);
+    let engine =
+        BrokerEngine::with_storage_root(root, storage_root, config, &controller, &store, &db);
     engine.drain_inbox().map_err(|_| 1)?;
     Ok(())
 }
