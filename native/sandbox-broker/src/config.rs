@@ -1,15 +1,16 @@
 //! Protected capacity configuration for the multi-VM sandbox broker.
 //!
 //! Defaults are calibrated for a 16-logical-core / 32 GiB Windows host:
-//! 3 concurrent VMs, 12 GiB total RAM, and 8 total vCPUs, leaving ample
-//! headroom for Windows, desktop tools, and Qdrant.
+//! 4 concurrent VMs (3 GiB / 2 vCPUs each by default), 12 GiB total RAM,
+//! and 8 total vCPUs, leaving ample headroom for Windows, desktop tools,
+//! and Qdrant.
 
 use crate::win_security::validate_storage_dir;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub const DEFAULT_MAX_ACTIVE_SANDBOXES: u32 = 3;
+pub const DEFAULT_MAX_ACTIVE_SANDBOXES: u32 = 4;
 pub const DEFAULT_MAX_TOTAL_MEMORY_MB: u32 = 12_288;
 pub const DEFAULT_MAX_TOTAL_CPUS: u32 = 8;
 
@@ -168,7 +169,7 @@ mod tests {
     #[test]
     fn defaults_are_valid_and_multi_vm() {
         let cfg = BrokerConfig::default();
-        assert_eq!(cfg.max_active_sandboxes, 3);
+        assert_eq!(cfg.max_active_sandboxes, 4);
         assert_eq!(cfg.max_total_memory_mb, 12_288);
         assert_eq!(cfg.max_total_cpus, 8);
         assert!(cfg.validate().is_ok());

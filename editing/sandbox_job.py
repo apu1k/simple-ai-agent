@@ -253,7 +253,7 @@ def ensure_background_runner(db_path: Path) -> str:
         # authoritative; a candidate started while another is active exits harmlessly.
         # Prefer pythonw.exe + CREATE_NO_WINDOW so the Windows venv launcher stub and
         # console child processes never allocate a visible command-prompt window.
-        max_concurrent = max(1, min(8, int(os.environ.get('AI_AGENT_SANDBOX_MAX_CONCURRENT', '3'))))
+        max_concurrent = max(1, min(8, int(os.environ.get('AI_AGENT_SANDBOX_MAX_CONCURRENT', '4'))))
         max_memory_mb = max(1024, min(32768, int(os.environ.get('AI_AGENT_SANDBOX_MAX_TOTAL_MEMORY_MB', '12288'))))
         max_cpus = max(1, min(16, int(os.environ.get('AI_AGENT_SANDBOX_MAX_TOTAL_CPUS', '8'))))
         subprocess.Popen(

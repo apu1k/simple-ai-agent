@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory=$true)][string]$BrokerExePath,
     [Parameter(Mandatory=$true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BrokerExeSha256,
     [Parameter(Mandatory=$true)][ValidatePattern('^S-1-5-21-\d+-\d+-\d+-\d+$')][string]$OperatorSid,
-    [ValidateRange(1, 8)][int]$MaxActiveSandboxes = 3,
+    [ValidateRange(1, 8)][int]$MaxActiveSandboxes = 4,
     [ValidateRange(1024, 32768)][int]$MaxTotalMemoryMb = 12288,
     [ValidateRange(1, 16)][int]$MaxTotalCpus = 8,
     [string]$StorageRoot = ''
