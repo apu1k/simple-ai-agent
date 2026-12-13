@@ -28,7 +28,7 @@ $scriptsDir = Join-Path $root 'app\night_shifts\backends\hyperv_scripts'
 if (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'create.ps1'))) {
     throw 'Expected Hyper-V scripts missing under AiAgentSandbox\app'
 }
-$expectedWorkerSha256 = 'b4c599b17b39741f7cf92f9880693fa5e265a373b27848195131f1f7219fa00e'
+$expectedWorkerSha256 = 'b4c599b19d72aff24e79ecabd2dd9517ed50be0b06467022c62bbd4ee394a00e'
 $cWorkerImage = Join-Path $root 'worker-v2.vhdx'
 if (-not $StorageRoot -and -not (Test-Path -LiteralPath $cWorkerImage)) {
     throw 'Expected worker-v2.vhdx missing under AiAgentSandbox'
