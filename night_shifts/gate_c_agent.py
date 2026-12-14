@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import time
 from collections.abc import Callable
@@ -52,8 +53,87 @@ _TRUNCATED = "\n[Gate C output truncated]"
 _TOOL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
+_MAX_TRANSIENT_RETRIES = 4
+_TRANSIENT_BASE_DELAY_SECONDS = 2.0
+_TRANSIENT_MAX_DELAY_SECONDS = 30.0
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 529})
+
+
+def _transient_retry_delay(exc: BaseException, attempt: int) -> float | None:
+    """Return a bounded retry delay for safe pre-execution transient provider errors."""
+    name = type(exc).__name__
+    # Never retry timeouts; the request may already have incurred charges.
+    if name in {"APITimeoutError", "TimeoutError", "ReadTimeout"} or isinstance(exc, TimeoutError):
+        return None
+    status_code = getattr(exc, "status_code", None)
+    is_transient = (
+        name in {"RateLimitError", "APIConnectionError", "InternalServerError", "ServiceUnavailableError"}
+        or isinstance(exc, ConnectionError)
+        or (isinstance(status_code, int) and status_code in _TRANSIENT_STATUS_CODES)
+    )
+    if not is_transient:
+        return None
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    server_delay: float | None = None
+    if headers is not None:
+        if str(headers.get("x-should-retry", "")).lower() == "false":
+            return None
+        for header_name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+            raw = headers.get(header_name)
+            if raw is None:
+                continue
+            try:
+                parsed = float(str(raw).strip()) * scale
+            except ValueError:
+                continue
+            if parsed >= 0:
+                server_delay = parsed
+                break
+    backoff = min(
+        _TRANSIENT_MAX_DELAY_SECONDS,
+        _TRANSIENT_BASE_DELAY_SECONDS * (2 ** attempt),
+    ) * random.uniform(0.8, 1.2)
+    delay = max(server_delay or 0.0, backoff)
+    return min(delay, _TRANSIENT_MAX_DELAY_SECONDS)
+
+
+def _sleep_cancelable(
+    seconds: float,
+    deadline: float,
+    cancellation_requested: Callable[[], bool] | None,
+) -> bool:
+    """Sleep in short slices, returning False if cancelled or deadline expired."""
+    until = min(time.monotonic() + max(0.0, seconds), deadline)
+    while True:
+        if cancellation_requested is not None and cancellation_requested():
+            return False
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return time.monotonic() < deadline
+        time.sleep(min(0.25, remaining))
+
+
 class GateCError(RuntimeError):
     """Gate C could not safely continue the current session."""
+
+    def __init__(self, message: str, *, error_code: str = "workspace_session_failed") -> None:
+        super().__init__(message)
+        self.error_code = error_code
+
+
+def _classify_provider_error(exc: BaseException) -> str:
+    name = type(exc).__name__
+    status_code = getattr(exc, "status_code", None)
+    if name == "RateLimitError" or status_code == 429:
+        return "provider_rate_limited"
+    if name in {"APITimeoutError", "TimeoutError", "ReadTimeout"} or isinstance(exc, TimeoutError):
+        return "provider_timeout"
+    if name == "APIConnectionError" or isinstance(exc, ConnectionError):
+        return "provider_connection_error"
+    if isinstance(status_code, int) and status_code >= 400:
+        return "provider_api_error"
+    return "workspace_session_failed"
 
 
 def _list_files(source: str, path: str = ".", max_entries: int = 200) -> None: ...
@@ -652,25 +732,37 @@ def make_gate_c_session(
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             steps = next_step
-            try:
-                if structured and pending and not needs_replay:
-                    reply = client.submit_tool_outputs(pending)
-                else:
-                    if needs_replay and callable(reset):
-                        reset()
-                        pending = []
-                        needs_replay = False
-                    messages = [*initial, *(message for turn in turns for message in turn.messages(replay=structured))]
-                    reply = client.chat(messages, tools=schema, tool_choice="auto")
-            except Exception as exc:  # noqa: BLE001 - provider exceptions can contain sensitive data
-                if cancellation_requested is not None and cancellation_requested():
-                    return finish("cancelled")
-                if time.monotonic() >= deadline:
-                    return finish("timed_out")
-                # Log exception type only; SDK errors may contain request bodies or credentials.
-                raise GateCError(
-                    f"Host model request failed ({type(exc).__name__}); no provider payload was logged."
-                ) from None
+            attempt = 0
+            while True:
+                try:
+                    if structured and pending and not needs_replay:
+                        reply = client.submit_tool_outputs(pending)
+                    else:
+                        if needs_replay and callable(reset):
+                            reset()
+                            pending = []
+                            needs_replay = False
+                        messages = [*initial, *(message for turn in turns for message in turn.messages(replay=structured))]
+                        reply = client.chat(messages, tools=schema, tool_choice="auto")
+                    break
+                except Exception as exc:  # noqa: BLE001 - provider exceptions can contain sensitive data
+                    if cancellation_requested is not None and cancellation_requested():
+                        return finish("cancelled")
+                    if time.monotonic() >= deadline:
+                        return finish("timed_out")
+                    delay = _transient_retry_delay(exc, attempt) if attempt < _MAX_TRANSIENT_RETRIES else None
+                    if delay is not None and time.monotonic() + delay + 5.0 < deadline:
+                        attempt += 1
+                        if _sleep_cancelable(delay, deadline, cancellation_requested):
+                            continue
+                        if cancellation_requested is not None and cancellation_requested():
+                            return finish("cancelled")
+                        return finish("timed_out")
+                    # Log exception type only; SDK errors may contain request bodies or credentials.
+                    raise GateCError(
+                        f"Host model request failed ({type(exc).__name__}); no provider payload was logged.",
+                        error_code=_classify_provider_error(exc),
+                    ) from None
             if cancellation_requested is not None and cancellation_requested():
                 return finish("cancelled")
             if time.monotonic() >= deadline:

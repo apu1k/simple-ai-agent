@@ -23,7 +23,7 @@ from night_shifts.gate_b_iso import build_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import Profile, parse_profile
 from night_shifts.gate_b_runner import TransportFactory, run_attached_workspace_session
-from night_shifts.gate_c_agent import GateCProgress, make_gate_c_session
+from night_shifts.gate_c_agent import GateCError, GateCProgress, make_gate_c_session
 from night_shifts.gate_c_live import (
     _check_output_paths,
     _reject_elevated_host,
@@ -234,6 +234,16 @@ class SandboxRunner:
                     status, error_code = "cancelled", None
                 else:
                     error_code = "model_session_incomplete"
+        except GateCError as exc:
+            # Record only fixed allowlisted error codes, never raw provider/guest payloads.
+            if exc.error_code in {
+                "provider_rate_limited",
+                "provider_timeout",
+                "provider_connection_error",
+                "provider_api_error",
+                "workspace_session_failed",
+            }:
+                error_code = exc.error_code
         except Exception:  # noqa: BLE001, S110
             # Neither provider exceptions nor guest-derived error text belong in SQLite.
             pass
