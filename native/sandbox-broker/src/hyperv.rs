@@ -170,6 +170,13 @@ impl HyperVController {
 }
 
 fn remove_empty_dir_tree(dir: &Path) -> Result<(), String> {
+    remove_vm_config_tree(dir, 0)
+}
+
+fn remove_vm_config_tree(dir: &Path, depth: usize) -> Result<(), String> {
+    if depth > 4 {
+        return Err("vm-config nesting too deep".to_string());
+    }
     if is_reparse_point(dir).unwrap_or(true) {
         return Err("refusing linked directory in vm-config".to_string());
     }
@@ -180,12 +187,13 @@ fn remove_empty_dir_tree(dir: &Path) -> Result<(), String> {
             return Err("refusing linked entry in vm-config".to_string());
         }
         if path.is_dir() {
-            remove_empty_dir_tree(&path)?;
+            remove_vm_config_tree(&path, depth + 1)?;
         } else {
-            return Err("unexpected file remaining in vm-config".to_string());
+            // Hyper-V can leave runtime state files (.vmrs/.vmgs/.vmcx) after concurrent teardown.
+            fs::remove_file(&path).map_err(|_| "failed removing leftover vm-config file".to_string())?;
         }
     }
-    fs::remove_dir(dir).map_err(|_| "failed removing empty vm-config dir".to_string())
+    fs::remove_dir(dir).map_err(|_| "failed removing vm-config dir".to_string())
 }
 
 pub fn hex_lower(bytes: &[u8]) -> String {

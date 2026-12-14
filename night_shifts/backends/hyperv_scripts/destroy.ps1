@@ -34,10 +34,19 @@ if ($namedVms.Count -eq 1) {
         }
     }
     if ($vm.State -ne 'Off') {
-        Stop-VM -VM $vm -TurnOff -Force
+        for ($stopAttempt = 0; $stopAttempt -lt 10; $stopAttempt++) {
+            try {
+                Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop
+                break
+            } catch {
+                Start-Sleep -Milliseconds 300
+                $re = @(Get-VM -ErrorAction Stop | Where-Object { $_.Id -eq $vmId })
+                if ($re.Count -eq 1 -and $re[0].State -eq 'Off') { break }
+            }
+        }
     }
     $stopped = @()
-    for ($attempt = 0; $attempt -lt 16; $attempt++) {
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
         $stopped = @(Get-VM -ErrorAction Stop | Where-Object { $_.Id -eq $vmId -or $_.Name -ieq $VmName })
         if ($stopped.Count -ne 1 -or $stopped[0].Id -ne $vmId -or $stopped[0].Name -cne $VmName -or
             $stopped[0].Notes -cne $OwnerMarker) {
@@ -46,13 +55,21 @@ if ($namedVms.Count -eq 1) {
         if ($stopped[0].State -eq 'Off') {
             break
         }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 300
     }
     if ($stopped.Count -ne 1 -or $stopped[0].Id -ne $vmId -or $stopped[0].Name -cne $VmName -or
         $stopped[0].Notes -cne $OwnerMarker -or $stopped[0].State -ne 'Off') {
         throw 'Exact VM stop was not confirmed; retaining the disposable disk'
     }
-    Remove-VM -VM $stopped[0] -Force
+    for ($rmAttempt = 0; $rmAttempt -lt 10; $rmAttempt++) {
+        try {
+            Remove-VM -VM $stopped[0] -Force -ErrorAction Stop
+            break
+        } catch {
+            if ($rmAttempt -eq 9) { throw }
+            Start-Sleep -Milliseconds 300
+        }
+    }
     # A successful command is not an observation. Check both the exact observed
     # VM ID (including a rename) and the sandbox name (including a replacement).
     $inventory = @(Get-VM -ErrorAction Stop)
@@ -71,7 +88,7 @@ if (Test-Path -LiteralPath $DiskPath -ErrorAction Stop) {
         }
     }
     $vhd = @()
-    for ($attempt = 0; $attempt -lt 16; $attempt++) {
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
         $vhd = @(Get-VHD -Path $DiskPath -ErrorAction Stop)
         if ($vhd.Count -ne 1 -or $vhd[0].Path -ine $DiskPath -or $vhd[0].VhdFormat -ne 'VHDX' -or
             $vhd[0].VhdType -ne 'Differencing' -or $vhd[0].Attached -isnot [bool]) {
@@ -80,18 +97,18 @@ if (Test-Path -LiteralPath $DiskPath -ErrorAction Stop) {
         if (-not $vhd[0].Attached) {
             break
         }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 300
     }
     if ($vhd.Count -ne 1 -or $vhd[0].Path -ine $DiskPath -or $vhd[0].VhdFormat -ne 'VHDX' -or
         $vhd[0].VhdType -ne 'Differencing' -or $vhd[0].Attached -isnot [bool] -or $vhd[0].Attached) {
         throw 'Disposable differencing disk detachment was not confirmed'
     }
-    for ($attempt = 0; $attempt -lt 16; $attempt++) {
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
         try {
             Remove-Item -LiteralPath $DiskPath -Force -ErrorAction Stop
             break
         } catch [IO.IOException], [UnauthorizedAccessException] {
-            if ($attempt -eq 15 -or -not (Test-Path -LiteralPath $DiskPath -ErrorAction Stop)) {
+            if ($attempt -eq 39 -or -not (Test-Path -LiteralPath $DiskPath -ErrorAction Stop)) {
                 throw
             }
             $recheck = Get-Item -LiteralPath $DiskPath -Force -ErrorAction Stop
