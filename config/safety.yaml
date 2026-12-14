@@ -1,0 +1,30 @@
+# Safety reviews send raw task, transcript and diff evidence to this provider.
+watcher:
+  enabled: true
+  mode: "enforce"  # "enforce" | "shadow" | "off"
+  provider_key: "openai"
+  model: "gpt-6-luna"
+  sandbox_check_every_turns: 8
+  sandbox_final_diff_check: true
+  head_check_every_turns: 8
+  head_check_before_commit: true
+  timeout_seconds: 30
+  fail_closed_on_auto_apply: true
+
+# Head Auto-Apply is opt-in. Protected paths still require manual review.
+auto_apply:
+  enabled_by_default: false
+  allowed_operations: ["edit", "create", "replace"]
+  protected_path_globs:
+    - "safety/**"
+    - "config/safety.yaml"
+    - "editing/**"
+    - "night_shifts/sandbox_policy.py"
+    - "night_shifts/sandbox_broker*.py"
+    - "night_shifts/sandbox_watcher.py"
+    - "native/sandbox-broker/**"
+    - "runtime/elevated_commands.py"
+    - "runtime/privileged_*.py"
+    - "runtime/_service_pending.py"
+    - "runtime/head_safety.py"
+    - ".git/**"
