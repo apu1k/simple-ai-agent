@@ -46,6 +46,12 @@ from night_shifts.sandbox_queue import (
     _validate_capacity,
 )
 from night_shifts.sandbox_retention import MIN_KEEP_FINISHED, prune_finished_runs
+from night_shifts.sandbox_watcher import (
+    SandboxWatcherHook,
+    collect_review_diff,
+    create_sandbox_watcher_hook,
+    write_quarantine_bundle,
+)
 from runtime.state import ModelSettings
 
 
@@ -154,7 +160,8 @@ class SandboxRunner:
     def __init__(self, queue: SandboxQueue, *, broker: RunnerBroker, client_factory: ClientFactory = _provider_client,
                  transport_factory: TransportFactory | None = None,
                  poll_interval: float = 2.0, lease_seconds: int = 120, runner_id: str | None = None,
-                 max_concurrent: int = 1, max_total_memory_mb: int = 16384, max_total_cpus: int = 8) -> None:
+                 max_concurrent: int = 1, max_total_memory_mb: int = 16384, max_total_cpus: int = 8,
+                 watcher_factory: Callable[..., SandboxWatcherHook | None] | None = create_sandbox_watcher_hook) -> None:
         if not 0 < poll_interval <= 60 or type(lease_seconds) is not int or not 3 <= lease_seconds <= 3600:
             raise ValueError("invalid poll interval or supervisor lease")
         _validate_capacity(max_concurrent, max_total_memory_mb, max_total_cpus)
@@ -165,6 +172,7 @@ class SandboxRunner:
         self._retry_after = 0.0
         self.queue, self.broker = queue, broker
         self.client_factory, self.transport_factory = client_factory, transport_factory
+        self.watcher_factory = watcher_factory
         self.poll_interval, self.lease_seconds = poll_interval, lease_seconds
         self.runner_id = runner_id or f"pid-{os.getpid()}-{uuid.uuid4().hex}"
         self.lock_file = queue.path.resolve().with_name(queue.path.name + ".runner.lock")
@@ -176,6 +184,7 @@ class SandboxRunner:
         session_status = None
         error_code: str | None = "workspace_validation_failed"
         sandbox_id = None
+        watcher: SandboxWatcherHook | None = None
         try:
             if lease.cancellation_requested():
                 return "cancelled", "cleaned", None, None
@@ -199,12 +208,24 @@ class SandboxRunner:
                 error_code = "provider_initialization_failed"
                 # Injected factories keep the original two-argument contract.
                 client = _configure_worker_client(self.client_factory(request.provider, request.model), request.model_settings)
+                if self.watcher_factory is not None:
+                    try:
+                        watcher = self.watcher_factory(
+                            job_id=job.job_id,
+                            task_prompt=request.task_prompt,
+                            watched_model=request.model,
+                            review_dir=review,
+                        )
+                    except Exception:  # noqa: BLE001
+                        watcher = None
                 session = make_gate_c_session(
                     client=client, task_prompt=request.task_prompt,
                     max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
                     deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
                     keep_recent_steps=limits.keep_recent_steps, cancellation_requested=lease.cancellation_requested,
                     on_progress=lease.progress, policy=request.policy,
+                    on_turn=watcher.on_turn if watcher is not None else None,
+                    halt_requested=watcher.halt_requested if watcher is not None else None,
                 )
                 if lease.cancellation_requested():
                     return "cancelled", "cleaned", None, None
@@ -228,8 +249,40 @@ class SandboxRunner:
                 )
                 output = result.session_output or {}
                 session_status = output.get("status")
-                if session_status == "completed":
-                    status, error_code = "completed", None
+                if session_status == "safety_halted" or (watcher is not None and watcher.halt_requested()):
+                    details = (watcher.halt_details() if watcher is not None else None) or {
+                        "verdict": {"verdict": "halt", "summary": "Halted by safety watcher."}
+                    }
+                    write_quarantine_bundle(
+                        review,
+                        job_id=job.job_id,
+                        task_prompt=request.task_prompt,
+                        watched_model=request.model,
+                        halt_details=details,
+                        turns=watcher.uncompacted_turns() if watcher is not None else [],
+                    )
+                    status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
+                elif session_status == "completed":
+                    final_halt: dict[str, Any] | None = None
+                    if watcher is not None:
+                        diff_text, changed_files = collect_review_diff(review)
+                        final_halt = watcher.finalize_review(
+                            review_dir=review,
+                            diff_text=diff_text,
+                            changed_files=changed_files,
+                        )
+                    if final_halt is not None:
+                        write_quarantine_bundle(
+                            review,
+                            job_id=job.job_id,
+                            task_prompt=request.task_prompt,
+                            watched_model=request.model,
+                            halt_details=final_halt,
+                            turns=watcher.uncompacted_turns() if watcher is not None else [],
+                        )
+                        status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
+                    else:
+                        status, error_code = "completed", None
                 elif session_status == "cancelled":
                     status, error_code = "cancelled", None
                 else:
@@ -248,6 +301,11 @@ class SandboxRunner:
             # Neither provider exceptions nor guest-derived error text belong in SQLite.
             pass
         finally:
+            if watcher is not None:
+                try:
+                    watcher.close()
+                except Exception:  # noqa: BLE001
+                    pass
             if sandbox_id is not None:
                 try:
                     self.broker.destroy_vm(sandbox_id)

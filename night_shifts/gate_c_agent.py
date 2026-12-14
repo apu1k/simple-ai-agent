@@ -102,11 +102,14 @@ def _sleep_cancelable(
     seconds: float,
     deadline: float,
     cancellation_requested: Callable[[], bool] | None,
+    halt_requested: Callable[[], bool] | None = None,
 ) -> bool:
-    """Sleep in short slices, returning False if cancelled or deadline expired."""
+    """Sleep in short slices, returning False if cancelled, halted, or deadline expired."""
     until = min(time.monotonic() + max(0.0, seconds), deadline)
     while True:
         if cancellation_requested is not None and cancellation_requested():
+            return False
+        if halt_requested is not None and halt_requested():
             return False
         remaining = until - time.monotonic()
         if remaining <= 0:
@@ -610,6 +613,8 @@ def make_gate_c_session(
     cancellation_requested: Callable[[], bool] | None = None,
     on_progress: Callable[[GateCProgress], None] | None = None,
     policy: SandboxPolicy | None = None,
+    on_turn: Callable[[dict[str, Any]], None] | None = None,
+    halt_requested: Callable[[], bool] | None = None,
 ) -> GateCSession:
     """Bind a dedicated host client for one session; never use the head agent's client/state.
 
@@ -696,6 +701,44 @@ def make_gate_c_session(
                 # Telemetry must not cause a second model call or expose DB errors.
                 pass
 
+        def is_halted() -> bool:
+            if halt_requested is None:
+                return False
+            try:
+                return bool(halt_requested())
+            except Exception:  # noqa: BLE001
+                return False
+
+        def emit_uncompacted_turn(
+            step_num: int,
+            assistant_text: str,
+            raw_calls: list[NativeToolCall],
+            raw_pairs: list[tuple[NativeToolCall, Any]],
+        ) -> None:
+            if on_turn is None:
+                return
+            payload: dict[str, Any] = {
+                "step": step_num,
+                "assistant_text": assistant_text,
+                "tool_calls": [
+                    {"id": c.id, "name": c.name, "arguments": c.arguments}
+                    for c in raw_calls
+                ],
+                "tool_outputs": [
+                    {
+                        "tool_call_id": c.id,
+                        "name": c.name,
+                        "output": out.output,
+                        "is_error": out.is_error,
+                    }
+                    for c, out in raw_pairs
+                ],
+            }
+            try:
+                on_turn(payload)
+            except Exception:  # noqa: BLE001 - watcher hook must never crash the session
+                pass
+
         def finish(status: str, final_response: str = "") -> dict[str, Any]:
             report_progress()
             result = {"status": status, "steps": steps, "tool_calls": len(audit),
@@ -729,6 +772,8 @@ def make_gate_c_session(
         for next_step in range(1, max_steps + 1):
             if cancellation_requested is not None and cancellation_requested():
                 return finish("cancelled")
+            if is_halted():
+                return finish("safety_halted")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             steps = next_step
@@ -748,15 +793,19 @@ def make_gate_c_session(
                 except Exception as exc:  # noqa: BLE001 - provider exceptions can contain sensitive data
                     if cancellation_requested is not None and cancellation_requested():
                         return finish("cancelled")
+                    if is_halted():
+                        return finish("safety_halted")
                     if time.monotonic() >= deadline:
                         return finish("timed_out")
                     delay = _transient_retry_delay(exc, attempt) if attempt < _MAX_TRANSIENT_RETRIES else None
                     if delay is not None and time.monotonic() + delay + 5.0 < deadline:
                         attempt += 1
-                        if _sleep_cancelable(delay, deadline, cancellation_requested):
+                        if _sleep_cancelable(delay, deadline, cancellation_requested, halt_requested):
                             continue
                         if cancellation_requested is not None and cancellation_requested():
                             return finish("cancelled")
+                        if is_halted():
+                            return finish("safety_halted")
                         return finish("timed_out")
                     # Log exception type only; SDK errors may contain request bodies or credentials.
                     raise GateCError(
@@ -765,6 +814,8 @@ def make_gate_c_session(
                     ) from None
             if cancellation_requested is not None and cancellation_requested():
                 return finish("cancelled")
+            if is_halted():
+                return finish("safety_halted")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             # Usage is only known after a response; never dispatch its tools or
@@ -780,6 +831,9 @@ def make_gate_c_session(
             if not calls:
                 if not text.strip():
                     raise GateCError("Provider returned an empty final response.")
+                emit_uncompacted_turn(steps, text, [], [])
+                if is_halted():
+                    return finish("safety_halted")
                 return finish("completed", _clip(text, _MAX_TOOL_OUTPUT))
             if len(calls) > _MAX_BATCH or len(audit) + len(calls) > max_tool_calls:
                 return finish("tool_limit_reached")
@@ -807,6 +861,8 @@ def make_gate_c_session(
             for call in calls:
                 if cancellation_requested is not None and cancellation_requested():
                     return finish("cancelled")
+                if is_halted():
+                    return finish("safety_halted")
                 if time.monotonic() >= deadline:
                     return finish("timed_out")
                 started = time.monotonic()
@@ -820,6 +876,8 @@ def make_gate_c_session(
                     if guard.stop_reason is not None:
                         return finish("policy_stopped")
             pairs = list(zip(calls, pending, strict=True))
+            # Emit full uncompacted turn BEFORE compaction runs.
+            emit_uncompacted_turn(steps, text, calls, pairs)
             tool_messages = [{"role": "tool", "tool_call_id": call.id, "name": call.name,
                               "content": output.output} for call, output in pairs]
             turn = _Turn(assistant, tool_messages, [_receipt(call, output, registry, access) for call, output in pairs])
@@ -827,6 +885,8 @@ def make_gate_c_session(
             history_bytes += turn.size(structured=structured)
             if cancellation_requested is not None and cancellation_requested():
                 return finish("cancelled")
+            if is_halted():
+                return finish("safety_halted")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
             compact()

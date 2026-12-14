@@ -40,7 +40,7 @@ _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SESSION_STATUSES = frozenset({
     "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
-    "policy_stopped", "budget_exceeded",
+    "policy_stopped", "budget_exceeded", "safety_halted",
 })
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS sandbox_jobs (

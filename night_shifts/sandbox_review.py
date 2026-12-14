@@ -10,6 +10,7 @@ from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_profile import PreviewError, parse_profile, portable
 from night_shifts.sandbox_policy import MAX_INSPECT_PATCH_BYTES, inspect_review_changes
 from night_shifts.sandbox_queue import SandboxJob
+from night_shifts.sandbox_watcher import read_quarantine_summary
 
 _MAX_SUMMARY_BYTES = 2 * 1024 * 1024
 _MAX_PATCH_BYTES = 32 * 1024
@@ -100,11 +101,15 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
         final_truncated = len(encoded) > _MAX_FINAL_BYTES
     else:
         final, final_truncated = None, False
-    return {
+    result: dict[str, Any] = {
         'review_available': True, 'final_response': final, 'final_response_truncated': final_truncated,
         'sources': sources,
         'policy_findings': inspect_review_changes({'sources': inspected_sources}, job.request.policy),
     }
+    quarantine = read_quarantine_summary(job.request.review_dir)
+    if quarantine is not None:
+        result['safety_quarantine'] = quarantine
+    return result
 
 
 def safe_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
