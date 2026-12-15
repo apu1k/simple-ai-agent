@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from threading import Condition, RLock, Thread
@@ -35,6 +35,7 @@ from runtime.chat_store import (
 )
 from runtime.desktop_approval import DesktopApproval, desktop_ready
 from runtime.events import EventHistoryExpired, RunInfo, RuntimeEvent, RuntimeSnapshot
+from runtime.head_safety import HeadSafetyController
 from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.prompt import build_system_prompt
@@ -82,6 +83,7 @@ class AgentRuntime:
         persistence_path: Path | None = None,
         persistence_store: RuntimeStateStore | None = None,
         desktop_review: DesktopApproval | None = None,
+        head_safety: HeadSafetyController | None = None,
     ) -> None:
         if event_limit < 1:
             raise ValueError("event_limit must be positive")
@@ -92,6 +94,7 @@ class AgentRuntime:
         self._agent: Agent | None = None
         self._condition = Condition(RLock())
         self._file_decision_lock = RLock()
+        self.head_safety = head_safety or getattr(state, "head_safety", None) or HeadSafetyController(state.cwd)
         self._events: deque[RuntimeEvent] = deque(maxlen=event_limit)
         self._sequence = 0
         self._messages: list[tuple[str, str]] = []
@@ -122,6 +125,8 @@ class AgentRuntime:
             except Exception:
                 self._store.close()
                 raise
+        state.head_safety = self.head_safety
+        state.auto_apply_context = self._auto_apply_context
         if desktop_review is not None:
             self._desktop_client_id = self.attach_client(can_approve=True)
 
@@ -142,6 +147,40 @@ class AgentRuntime:
             edit_store = self.state.edit_store
         return dismiss_sandbox_jobs(job_ids, edit_store=edit_store)
 
+    def safety_status(self) -> dict:
+        return self.head_safety.status()
+
+    def set_auto_apply_mode(self, mode: str) -> dict:
+        with self._condition:
+            self._require_open()
+            status = self.head_safety.set_auto_apply_mode(mode)
+            self._publish("state_changed")
+            return status
+
+    def list_safety_incidents(
+        self, status: str | None = None, source: str | None = None, limit: int = 50,
+    ) -> list[dict]:
+        return self.head_safety.list_incidents(status=status, source=source, limit=limit)
+
+    def get_safety_incident(self, incident_id: str) -> dict | None:
+        return self.head_safety.get_incident(incident_id)
+
+    def resolve_safety_incident(self, incident_id: str, status: str, note: str = "") -> dict | None:
+        with self._condition:
+            self._require_open()
+            incident = self.head_safety.resolve_incident(incident_id, status, note)
+            if incident is not None:
+                self._publish("state_changed")
+            return incident
+
+    @contextmanager
+    def _auto_apply_context(self) -> Iterator[Callable[[int], str]]:
+        # Evaluate *after* acquiring the shared approval lock, not before a
+        # potentially long wait for a different conversation's file decision.
+        with self._condition, self._file_decision_lock:
+            self._require_open()
+            yield lambda identity: self.decide_pending(identity, accept=True)
+
     def initialize(self) -> None:
         with self._condition:
             self._require_open()
@@ -155,6 +194,8 @@ class AgentRuntime:
                     on_raw=lambda text: self._publish("raw", text),
                     on_error=lambda text: self._publish("error", text),
                 )
+                if getattr(self._agent, "agent_profile", "head") == "head":
+                    self._agent.on_uncompacted_turn = self.head_safety.on_head_turn
                 if self._store is not None:
                     self._agent.on_execution = self._on_execution
                 if callable(getattr(self._store, "stage_transcript", None)):
@@ -298,6 +339,10 @@ class AgentRuntime:
                     if self._store is not None:
                         self._store.close()
                         self._store = None
+                    if self.state.head_safety is self.head_safety:
+                        self.state.head_safety = None
+                        self.state.auto_apply_context = None
+                self.head_safety.close()
 
     def new_chat(self, title: str = "") -> str:
         with self._condition:

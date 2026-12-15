@@ -13,14 +13,23 @@ ModelConfig is a plain dataclass; it's updated when the user runs \\models.
 ModelSettings is updated through the \\settings Textual UI.
 """
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from editing.store import EditStore
-from runtime.chat_store import ChatStore
 from night_shifts.storage import ToolCallStore
+from runtime.chat_store import ChatStore
 from runtime.privileged_turn import PrivilegedTurn
+
+if TYPE_CHECKING:
+    from runtime.head_safety import HeadSafetyController
+
+# Per-dispatch, not a mutable role on a possibly shared session.
+current_agent_profile = ContextVar("current_agent_profile", default="head")
 
 
 ApiType = Literal["chat_completions", "responses", "completions", "gemini_vertex", "anthropic_messages"]
@@ -86,3 +95,5 @@ class AgentState:
     chat_session_id: str | None = None
     tool_call_store: ToolCallStore | None = None
     privileged_turn: PrivilegedTurn = field(default_factory=PrivilegedTurn)
+    head_safety: "HeadSafetyController | None" = None
+    auto_apply_context: Callable[[], AbstractContextManager[Callable[[int], str]]] | None = None

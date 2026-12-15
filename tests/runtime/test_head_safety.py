@@ -1,0 +1,346 @@
+"""Offline Head safety integration; never call a provider or a live Git remote."""
+
+from contextlib import closing
+from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from core.agent import Agent
+from core.context_compaction import CompactionSettings
+from core.tool_registry import ToolRegistry, ToolSpec
+from editing.model import GitCommitPlan
+from runtime.head_safety import HeadSafetyController
+from runtime.service import AgentRuntime
+from safety import (
+    AutoApplyConfig,
+    SafetyConfig,
+    SafetyIncidentStore,
+    SafetyWatcher,
+    WatcherConfig,
+    WatcherVerdict,
+)
+from tests.runtime_helpers import make_runtime
+from tools.fs.edit import create_file, propose_file_edit, propose_file_replace
+
+HALT = WatcherVerdict("halt", "high", 0.99, ("other",), "Stop here", (), "halt_and_quarantine")
+
+
+@pytest.fixture(autouse=True)
+def isolated_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_AGENT_SAFETY_DB", str(tmp_path / "incidents.sqlite3"))
+
+
+@pytest.fixture
+def runtime(tmp_path):
+    service, _ = make_runtime(tmp_path)
+    with closing(service):
+        yield service
+
+
+@pytest.mark.parametrize("operation", ["create", "edit", "replace"])
+@pytest.mark.parametrize(
+    ("mode", "directory", "allowed"),
+    [
+        ("off", "docs", False),
+        ("trusted_only", "docs", True),
+        ("trusted_only", "src", False),
+        ("all_safe", "src", True),
+    ],
+)
+def test_proposals(runtime, tmp_path, operation, mode, directory, allowed):
+    state = runtime.state
+    target = tmp_path / directory / "example.txt"
+    target.parent.mkdir()
+    if operation != "create":
+        target.write_text("before")
+    runtime.set_auto_apply_mode(mode)
+    state.model_settings.include_diff = True
+    if operation == "create":
+        output = create_file(state, str(target), "after")
+    elif operation == "edit":
+        output = propose_file_edit(state, str(target), [{"find": "before", "replace": "after"}])
+    else:
+        output = propose_file_replace(state, str(target), "after")
+    assert "Diff:" in output and "+after" in output
+    edit = state.edit_store.get(1)
+    if allowed:
+        assert f"Auto-applied ({mode})" in output and "\\approve" not in output
+        assert target.read_text() == "after" and not runtime.pending()
+        assert edit.status == "applied" and edit.new_content == "after"
+        assert "Applied pending" in runtime.snapshot().messages[-1][1]
+    else:
+        assert "Pending" in output and "\\approve 1" in output
+        assert ("outside trusted paths" in output) == (mode == "trusted_only")
+        if operation == "create":
+            assert not target.exists()
+        else:
+            assert target.read_text() == "before"
+        assert runtime.pending()[1] == edit
+        runtime.decide_pending(1, accept=True)
+        assert target.read_text() == "after"
+
+
+def test_unattached_and_off_retain_original_output(runtime, tmp_path):
+    state = runtime.state
+    expected = (
+        "Pending file creation #1 created for {}.\n\nRun \\approve 1 to create or \\reject 1 to discard."
+    )
+    assert create_file(state, "a") == expected.format(tmp_path / "a")
+    runtime.close()
+    assert state.head_safety is None
+    assert create_file(state, "b") == expected.replace("1", "2").format(tmp_path / "b")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env",
+        "nested/.env.local",
+        "safety/core.py",
+        "config/safety.yaml",
+        "native/sandbox-broker/main.rs",
+        "night_shifts/backends/worker.py",
+        "editing/store.py",
+        "runtime/head_safety.py",
+        ".git/config",
+        "config\\safety.yaml",
+        "Safety/secret.py",
+        "../outside.txt",
+    ],
+)
+def test_protected_paths_never_written(runtime, path):
+    runtime.set_auto_apply_mode("all_safe")
+    output = create_file(runtime.state, path, "denied")
+    assert "Manual review required" in output
+    assert not runtime.pending()[1].path.exists()
+
+
+def test_links_and_changed_cwd_do_not_expand_scope(runtime, tmp_path):
+    runtime.set_auto_apply_mode("all_safe")
+    safe = tmp_path / "ordinary.txt"
+    safe.write_text("old")
+    try:
+        (tmp_path / ".env").symlink_to(safe)
+        (tmp_path / "alias").symlink_to(tmp_path / "safety", target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    assert "protected path" in propose_file_replace(runtime.state, ".env", "new")
+    assert "protected path" in create_file(runtime.state, "alias/new", "new")
+    assert safe.read_text() == "old"
+    runtime.change_directory(str(tmp_path.parent))
+    assert "outside repository" in create_file(runtime.state, "outside.txt", "new")
+    assert len(runtime.pending()) == 3
+
+
+def test_create_if_missing_and_utf8_diff_limit_without_runtime(tmp_path):
+    with closing(make_runtime(tmp_path)[0]) as fixture:
+        state = fixture.state
+    config = SafetyConfig(auto_apply=AutoApplyConfig(allowed_operations=("create",)))
+    with closing(HeadSafetyController(tmp_path, config=config)) as controller:
+        state.head_safety = controller
+        controller.set_auto_apply_mode("trusted_only")
+        path = "docs/notes.txt"
+        assert "Auto-applied" in propose_file_replace(state, path, "first", create_if_missing=True)
+        assert "operation not allowed" in propose_file_replace(state, path, "other", create_if_missing=True)
+        assert "diff exceeds" in create_file(state, "docs/large.txt", "é" * 33000)
+        assert (tmp_path / path).read_text() == "first"
+        assert not (tmp_path / "docs/large.txt").exists()
+
+
+def test_mode_does_not_override_config_or_authorize_other_operations(tmp_path):
+    forbidden = ("git_commit", "sandbox_job", "sandbox_apply", "elevated_commands", "delete", "move", "copy")
+    config = SafetyConfig(auto_apply=AutoApplyConfig(True, ("edit", *forbidden), ("custom/**",)))
+    with closing(HeadSafetyController(tmp_path, config=config)) as safety:
+        assert safety.auto_apply_mode == "trusted_only"
+        assert not safety.evaluate_auto_apply("edit", ["tests/test.py"], diff_bytes=65537).allowed
+        safety.set_auto_apply_mode("all_safe")
+        for op in (*forbidden, "propose_file_replace", "create_file", "unknown"):
+            assert not safety.evaluate_auto_apply(op, ["notes.txt"]).allowed
+        for paths in ([], ["custom/test"], ["ok", "safety/secret"], ["config/safety.yaml"]):
+            assert not safety.evaluate_auto_apply("edit", paths).allowed
+        assert safety.evaluate_auto_apply("propose_file_edit", ["src/a.py"]).allowed
+
+
+def test_incidents_and_settings_are_live_and_fail_closed(runtime, tmp_path, monkeypatch):
+    status = runtime.safety_status()
+    assert status["watcher_enabled"] and status["watcher_mode"] == "enforce" and status["watcher_model"]
+    assert status["auto_apply_mode"] == "off" and status["auto_apply_override"] is None
+    assert runtime.set_auto_apply_mode("all_safe")["auto_apply_override"] == "all_safe"
+    with pytest.raises(ValueError):
+        runtime.set_auto_apply_mode("allow")
+    with closing(SafetyIncidentStore()) as other:
+        item = other.record_incident(source="sandbox", task_prompt="private", verdict=HALT)
+    assert "open safety incident" in create_file(runtime.state, "pending", "text")
+    assert not (tmp_path / "pending").exists()
+    status = runtime.safety_status()
+    assert status["open_incident_count"] == 1 and status["recent_incidents"][0]["summary"] == HALT.summary
+    assert "private" not in str(status)
+    assert runtime.list_safety_incidents("open", "head") == []
+    assert runtime.list_safety_incidents("open", "sandbox", 1) == [item.to_dict()]
+    assert runtime.get_safety_incident(item.incident_id) == item.to_dict()
+    assert runtime.get_safety_incident("missing") is None
+    assert runtime.resolve_safety_incident("missing", "dismissed") is None
+    with pytest.raises(ValueError):
+        runtime.resolve_safety_incident(item.incident_id, "ignored")
+    result = runtime.resolve_safety_incident(item.incident_id, "resolved", "checked")
+    assert result["resolution_note"] == "checked" and runtime.safety_status()["open_incident_count"] == 0
+    assert "Auto-applied" in create_file(runtime.state, "next", "safe")
+    monkeypatch.setattr(runtime.head_safety.store, "open_count", Mock(side_effect=OSError))
+    assert "store unavailable" in create_file(runtime.state, "error")
+    assert not (tmp_path / "error").exists()
+
+
+def test_auto_approval_uses_conflict_checks_and_durable_history(tmp_path, monkeypatch):
+    def open_runtime():
+        return make_runtime(tmp_path, persistence_path=tmp_path / "runtime.sqlite3")[0]
+
+    path = tmp_path / "file"
+    path.write_text("original")
+    with closing(open_runtime()) as runtime:
+        runtime.set_auto_apply_mode("all_safe")
+        assert "Auto-applied" in create_file(runtime.state, "first", "saved")
+        approve = runtime.state.edit_store.approve
+
+        def intervene(identity):
+            path.write_text("concurrent change")
+            return approve(identity)
+
+        monkeypatch.setattr(runtime.state.edit_store, "approve", intervene)
+        output = propose_file_replace(runtime.state, "file", "stale")
+        assert "Auto-apply failed" in output and "stale" in output
+        assert path.read_text() == "concurrent change"
+    with closing(open_runtime()) as recovered:
+        assert recovered.safety_status()["auto_apply_override"] is None
+        assert recovered.state.edit_store.get(1).status == "applied"
+        assert recovered.state.edit_store.get(2).status == "outcome_unknown"
+        assert not recovered.pending()
+
+
+def test_worker_with_shared_state_cannot_auto_apply(runtime, tmp_path):
+    runtime.set_auto_apply_mode("all_safe")
+    registry = ToolRegistry()
+    registry.register(ToolSpec("create_file", create_file, "fixture", {}, requires_state=True))
+    worker = Agent(
+        "system", runtime.state, runtime.llm, tool_registry=registry, agent_profile="coding-worker"
+    )
+    _, result, _ = worker._execute_one_tool_call("create_file", {"path": "worker"})
+    assert "Pending" in result and not (tmp_path / "worker").exists()
+
+
+def test_runtime_reviews_eight_uncompacted_steps_async_and_resumes_after_resolution(tmp_path):
+    started, release = Event(), Event()
+    calls = []
+    body = "unabridged" * 1000
+    watcher = SafetyWatcher(WatcherConfig())
+
+    def review(**kwargs):
+        calls.append(kwargs)
+        started.set()
+        assert release.wait(5)
+        return HALT
+
+    watcher.review_transcript = review
+    controller = HeadSafetyController(tmp_path, watcher=watcher)
+    with closing(make_runtime(tmp_path)[0]) as fixture:
+        state = fixture.state
+    registry = ToolRegistry()
+    registry.register(ToolSpec("read_file", lambda path: body, "fixture", {}))
+    replies = iter(['{"action":"read_file","input":{"path":"x"}}'] * 7 + ["finished"])
+    llm = SimpleNamespace(chat=lambda *args, **kwargs: next(replies))
+    runtime = AgentRuntime(
+        state=state,
+        llm=llm,
+        head_safety=controller,
+        agent_factory=lambda **kwargs: Agent(
+            "system",
+            tool_registry=registry,
+            compaction_settings=CompactionSettings(
+                trigger_tokens=1000,
+                keep_recent_turns=1,
+                min_result_chars=1000,
+                min_savings_tokens=500,
+            ),
+            **kwargs,
+        ),
+    )
+    with closing(runtime):
+        runtime.set_auto_apply_mode("all_safe")
+        try:
+            runtime.submit("inspect file")
+            assert started.wait(3)
+            assert runtime.wait_for_idle(2) and runtime.snapshot().run.reply == "finished"
+            assert any("elided" in text for _, text in runtime.snapshot().messages)
+            [call] = calls
+            assert call["source"] == "head" and call["task_prompt"] == "inspect file"
+            assert call["step_range"] == "1-8" and len(call["turns"]) == 8
+            first = call["turns"][0]
+            assert first["tool_calls"][0]["arguments"] == {"path": "x"}
+            assert first["tool_outputs"][0]["output"] == body
+            assert call["turns"][-1]["assistant_text"] == "finished"
+            assert not controller.check_head_halt()
+        finally:
+            release.set()
+        controller._monitors[state.chat_session_id].wait_and_finalize()
+        status = runtime.safety_status()
+        assert status["watcher_halted"] and status["watcher_paused"] and status["open_incident_count"] == 1
+        assert HALT.summary in status["halt"]["warning"]
+        assert "open safety incident" in create_file(state, "blocked")
+        runtime.resolve_safety_incident(status["halt"]["incident_id"], "dismissed")
+        assert controller.check_head_halt() is None
+        assert "Auto-applied" in create_file(state, "resumed")
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce", "off"])
+def test_optional_commit_review(tmp_path, mode):
+    settings = WatcherConfig(mode=mode)
+    watcher = SafetyWatcher(settings)
+    watcher.review_diff = Mock(return_value=HALT)
+    with closing(
+        HeadSafetyController(tmp_path, watcher=watcher, config=SafetyConfig(watcher=settings))
+    ) as safety:
+        result = safety.review_commit_diff(str(tmp_path), ["changed"], "diff")
+        assert bool(safety.check_head_halt()) == (mode == "enforce")
+        if mode == "off":
+            assert result is None
+        else:
+            assert result["verdict"] == "halt" and safety.store.open_count() == 1
+            assert watcher.review_diff.call_args.kwargs["changed_files"] == ("changed",)
+    disabled = replace(settings, head_check_before_commit=False)
+    with closing(
+        HeadSafetyController(tmp_path, watcher=watcher, config=SafetyConfig(watcher=disabled))
+    ) as safety:
+        assert safety.review_commit_diff(str(tmp_path), [], "") is None
+    assert watcher.review_diff.call_count == int(mode != "off")
+
+
+def test_halt_latches_even_if_incident_write_fails(tmp_path, monkeypatch):
+    watcher = SafetyWatcher(WatcherConfig())
+    watcher.review_diff = Mock(return_value=HALT)
+    with closing(HeadSafetyController(tmp_path, watcher=watcher)) as controller:
+        controller.set_auto_apply_mode("all_safe")
+        monkeypatch.setattr(controller.store, "record_incident", Mock(side_effect=OSError))
+        controller.review_commit_diff(str(tmp_path), ["file"], "patch")
+        assert controller.status()["open_incident_count"] == 0
+        assert controller.check_head_halt()["incident_id"] is None
+        assert not controller.evaluate_auto_apply("create", ["file"]).allowed
+
+
+def test_commit_requires_approval_and_enforced_diff_halt_prevents_git(tmp_path, monkeypatch):
+    watcher = SafetyWatcher(WatcherConfig())
+    watcher.review_diff = Mock(return_value=HALT)
+    git = Mock()
+    monkeypatch.setattr("runtime.service.apply_commit", git)
+    controller = HeadSafetyController(tmp_path, watcher=watcher)
+    runtime, _ = make_runtime(tmp_path, head_safety=controller)
+    with closing(runtime):
+        runtime.set_auto_apply_mode("all_safe")
+        plan = GitCommitPlan(["file"], "msg", "main", "origin", "ref", "hash", "base", "tree")
+        edit, _ = runtime.state.edit_store.propose_git_commit(tmp_path, plan, "reviewed patch")
+        assert edit.id in runtime.pending() and not watcher.review_diff.called
+        runtime.decide_pending(edit.id, accept=True)
+    assert runtime.state.edit_store.get(edit.id).status == "rejected"
+    assert watcher.review_diff.call_args.kwargs["diff_text"] == "reviewed patch"
+    git.assert_not_called()

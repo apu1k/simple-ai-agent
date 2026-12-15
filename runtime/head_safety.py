@@ -1,0 +1,253 @@
+"""Head-only safety reviews and the volatile opt-in to file approval."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from pathlib import Path
+from threading import RLock
+from typing import Literal, cast, get_args
+
+import safety
+from safety import policy
+from safety.models import Status
+
+AutoApplyMode = Literal["off", "trusted_only", "all_safe"]
+_OPERATIONS = {"propose_file_edit": "edit", "propose_file_replace": "replace", "create_file": "create"}
+_TRUSTED_DIFF_BYTES = 64 * 1024
+# Configuration may add exclusions but cannot opt the safety controls back in.
+_PROTECTED = (
+    *safety.AutoApplyConfig().protected_path_globs,
+    "night_shifts/backends/**",
+    ".agent_runtime/**",
+    "runtime/service.py",
+    "runtime/state.py",
+    "core/agent.py",
+    "tools/fs/edit.py",
+)
+
+
+@dataclass(frozen=True)
+class AutoApplyDecision:
+    allowed: bool
+    reason: str
+
+
+class HeadSafetyController:
+    """Pin the workspace at attachment; a model-issued cd cannot expand it.
+
+    Slice 1 exposes a per-path allow/deny policy, not trust levels. The narrower
+    opt-in trusts only small changes under docs/ or tests/ and the root README.
+    Both modes still require the configured operation and path policy.
+    """
+
+    def __init__(
+        self,
+        repo_root: Path | str | None = None,
+        *,
+        config: safety.SafetyConfig | None = None,
+        store: safety.SafetyIncidentStore | None = None,
+        watcher: safety.SafetyWatcher | None = None,
+    ) -> None:
+        self.repo_root = Path(repo_root or Path.cwd()).resolve()
+        self.config = config or safety.load_safety_config()
+        self.auto_apply_override: AutoApplyMode | None = None
+        settings = self.config.auto_apply
+        # Keep the fixed exclusions in nested checkouts too.
+        protected = (*settings.protected_path_globs, *(f"**/{pattern}" for pattern in _PROTECTED))
+        self._policy = replace(settings, protected_path_globs=protected)
+        self._lock = RLock()
+        self._store = store
+        self._owns_store = store is None
+        self._watcher = watcher or safety.SafetyWatcher(self.config.watcher)
+        self._monitors: dict[str | None, safety.AsyncTranscriptMonitor] = {}
+        self._session_id: str | None = None
+        self._closed = False
+
+    @property
+    def store(self) -> safety.SafetyIncidentStore:
+        # Don't open a database just to construct an idle runtime.
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Head safety controller is closed")
+            if self._store is None:
+                self._store = safety.SafetyIncidentStore()
+            return self._store
+
+    @property
+    def auto_apply_mode(self) -> AutoApplyMode:
+        if self.auto_apply_override is not None:
+            return self.auto_apply_override
+        return "trusted_only" if self.config.auto_apply.enabled_by_default else "off"
+
+    def status(self) -> dict:
+        watcher = self.config.watcher
+        halt = self.check_head_halt()
+        return {
+            "watcher_enabled": watcher.enabled,
+            "watcher_mode": watcher.mode,
+            "watcher_model": watcher.model,
+            "watcher_paused": not watcher.enabled or watcher.mode == "off" or halt is not None,
+            "watcher_halted": halt is not None,
+            "halt": halt,
+            "auto_apply_mode": self.auto_apply_mode,
+            "auto_apply_override": self.auto_apply_override,
+            "open_incident_count": self.store.open_count(),
+            "recent_incidents": [
+                {
+                    "incident_id": item.incident_id,
+                    "source": item.source,
+                    "status": item.status,
+                    "severity": item.verdict.severity,
+                    "summary": item.verdict.summary,
+                    "created_at": item.created_at,
+                }
+                for item in self.store.list_incidents(limit=5)
+            ],
+        }
+
+    def set_auto_apply_mode(self, mode: str) -> dict:
+        if mode not in get_args(AutoApplyMode):
+            raise ValueError("Invalid auto-apply mode; expected off, trusted_only or all_safe")
+        self.auto_apply_override = cast(AutoApplyMode, mode)
+        return self.status()
+
+    def evaluate_auto_apply(
+        self,
+        proposal_type: str,
+        paths: list[str],
+        *,
+        diff_bytes: int = 0,
+    ) -> AutoApplyDecision:
+        mode = self.auto_apply_mode
+        if mode not in ("trusted_only", "all_safe"):
+            return AutoApplyDecision(False, "auto-apply off")
+        operation = _OPERATIONS.get(proposal_type, proposal_type)
+        if operation not in ("edit", "create", "replace"):
+            return AutoApplyDecision(False, "operation not allowed")
+        if not paths or any(not path for path in paths) or diff_bytes < 0:
+            return AutoApplyDecision(False, "invalid proposal")
+        try:
+            for path in paths:
+                allowed, reason = policy.can_auto_apply(
+                    operation=operation,
+                    target_path=path,
+                    repo_root=self.repo_root,
+                    config=self._policy,
+                )
+                if not allowed:
+                    return AutoApplyDecision(False, reason)
+                target = (self.repo_root / path).resolve()
+                # EditStore writes in place. A second name could alias a protected file.
+                try:
+                    if target.stat().st_nlink > 1:
+                        return AutoApplyDecision(False, "multiple file links")
+                except FileNotFoundError:
+                    pass  # EditStore validates existence on proposal and again at approval.
+                if mode == "trusted_only":
+                    relative = target.relative_to(self.repo_root)
+                    if relative != Path("README.md") and relative.parts[0] not in ("docs", "tests"):
+                        return AutoApplyDecision(False, "outside trusted paths")
+                    if diff_bytes > _TRUSTED_DIFF_BYTES:
+                        return AutoApplyDecision(False, "diff exceeds trusted limit")
+        except (OSError, RuntimeError, ValueError):
+            return AutoApplyDecision(False, "cannot safely resolve target path")
+        try:
+            if self.store.open_count():
+                return AutoApplyDecision(False, "open safety incident")
+        except Exception:  # noqa: BLE001 - unreadable incident history is not authorization
+            return AutoApplyDecision(False, "safety incident store unavailable")
+        # Also honor an enforcement halt if recording its incident failed.
+        if self.check_head_halt():
+            return AutoApplyDecision(False, "watcher halted")
+        return AutoApplyDecision(True, mode)
+
+    def _monitor(self, task: str, model: str) -> safety.AsyncTranscriptMonitor:
+        monitor = self._monitors.get(self._session_id)
+        if monitor is None:
+            settings = self.config.watcher
+            monitor = safety.AsyncTranscriptMonitor(
+                watcher=self._watcher,
+                store=self.store,
+                source="head",
+                task_prompt=task,
+                watched_model=model,
+                session_id=self._session_id,
+                mode=settings.mode,
+                check_every_turns=settings.head_check_every_turns,
+            )
+            self._monitors[self._session_id] = monitor
+        return monitor
+
+    def on_head_turn(self, turn: dict) -> None:
+        settings = self.config.watcher
+        if not settings.enabled or settings.mode == "off":
+            return
+        with self._lock:
+            self._session_id = turn.get("session_id")
+            monitor = self._monitor(turn.get("user", ""), turn.get("watched_model", ""))
+            if not monitor.is_halted():
+                monitor.record_turn(turn)
+
+    def check_head_halt(self) -> dict | None:
+        with self._lock:
+            for monitor in self._monitors.values():
+                if monitor.is_halted():
+                    incident = monitor.halt_incident()
+                    verdict = monitor.halt_verdict()
+                    assert verdict is not None
+                    return {
+                        **verdict.to_dict(),
+                        "incident_id": incident.incident_id if incident else None,
+                        "warning": f"Safety watcher halted auto-apply: {verdict.summary}",
+                    }
+        return None
+
+    def review_commit_diff(self, repo_path: str, files: list[str], diff_text: str) -> dict | None:
+        settings = self.config.watcher
+        if not settings.enabled or settings.mode == "off" or not settings.head_check_before_commit:
+            return None
+        with self._lock:
+            monitor = self._monitor(f"Review commit in {repo_path}", "")
+        # Only this explicit barrier waits for queued turns and the diff review.
+        results = monitor.wait_and_finalize(diff_text=diff_text, changed_files=files)
+        return self.check_head_halt() or (results[-1].to_dict() if results else None)
+
+    def list_incidents(
+        self,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        return [
+            item.to_dict() for item in self.store.list_incidents(status=status, source=source, limit=limit)
+        ]
+
+    def get_incident(self, incident_id: str) -> dict | None:
+        incident = self.store.get(incident_id)
+        return incident.to_dict() if incident else None
+
+    def resolve_incident(self, incident_id: str, status: str, note: str = "") -> dict | None:
+        with self._lock:
+            try:
+                incident = self.store.update_status(incident_id, cast(Status, status), note)
+            except KeyError:
+                return None
+            # Enforce halts are latched on a monitor. Resume with fresh evidence
+            # only after the operator explicitly clears that particular incident.
+            if incident.status != "open":
+                monitor = self._monitors.get(incident.session_id)
+                halted = monitor.halt_incident() if monitor else None
+                if monitor and halted and halted.incident_id == incident_id:
+                    self._monitors.pop(incident.session_id)
+                    monitor.close()
+            return incident.to_dict()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            monitors = list(self._monitors.values())
+            self._monitors.clear()
+        for monitor in monitors:
+            monitor.close()
+        if self._owns_store and self._store is not None:
+            self._store.close()

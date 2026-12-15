@@ -82,8 +82,18 @@ def _execute_git_approval(self: AgentRuntime, edit: PendingEdit) -> None:
 
     try:
         assert edit.git_commit is not None
-        with self._file_decision_lock:
-            status, result = service.apply_commit(edit.path, edit.git_commit)
+        # Git always requires human approval. In an auto-apply session also
+        # review the accepted preview before Git revalidates the exact tree.
+        # Don't hold either runtime lock while waiting for the provider.
+        safety = self.head_safety
+        review = None
+        if safety.auto_apply_mode != 'off':
+            review = safety.review_commit_diff(str(edit.path), edit.git_commit.files, edit.diff)
+        if review and review['verdict'] == 'halt' and safety.config.watcher.mode == 'enforce':
+            status, result = 'rejected', f"Safety watcher halted commit: {review['summary']}"
+        else:
+            with self._file_decision_lock:
+                status, result = service.apply_commit(edit.path, edit.git_commit)
     except Exception:  # noqa: BLE001
         status = 'outcome_unknown'
         result = 'Git outcome unknown. Inspect the local branch and remote before retrying.'

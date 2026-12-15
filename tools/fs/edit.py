@@ -1,22 +1,13 @@
-"""
-tools/fs/edit.py
-
-File edit tool: propose_file_edit.
-
-The bug in the original code:
-    resolved_path = resolve_path(state.cwd, path)
-                                 ^^^^^^^^^
-    resolve_path expects (state, path) — an object with a .cwd attribute.
-    Passing state.cwd (a raw Path) caused an AttributeError on state.cwd.cwd.
-
-Fixed here by passing `state` correctly.
-"""
+"""Propose head file changes, retaining manual review unless explicitly allowed."""
 
 import json
+from contextlib import nullcontext
+from pathlib import Path
 
+from editing.model import FileEdit, PendingEdit
+from runtime.state import current_agent_profile
 from tools._base import tool
 from tools.fs._shared import parse_bool, resolve_path
-from editing.model import FileEdit
 
 
 def _should_include_diff(state, requested: bool) -> bool:
@@ -31,11 +22,42 @@ def _should_include_diff(state, requested: bool) -> bool:
     return False
 
 
-def _proposal_result(message: str, diff: str, include_diff: bool, instruction: str) -> str:
-    parts = [message]
-    if include_diff:
+def _proposal_result(
+    state, path: str, edit: PendingEdit, operation: str, diff: str, include_diff: bool,
+) -> str:
+    verb = "create" if operation == "create" else "apply"
+    # replace(create_if_missing=True) is actually a create when the file was
+    # absent. Evaluate that operation but retain the original approval hint.
+    if edit.kind == "create":
+        operation = "create"
+    label = {"edit": "edit", "replace": "file replacement", "create": "file creation"}[operation]
+    parts = [f"Pending {label} #{edit.id} created for {edit.path}."]
+    instruction = f"Run \\approve {edit.id} to {verb} or \\reject {edit.id} to discard."
+    controller = getattr(state, "head_safety", None)
+    if controller is not None and current_agent_profile.get() == "head" and controller.auto_apply_mode != "off":
+        # resolve_path follows links. Keep the original name for policy too,
+        # otherwise e.g. a protected symlink to an ordinary file loses its name.
+        requested = state.cwd / Path(path).expanduser()
+        paths = [str(requested)]
+        if requested != edit.path:
+            paths.append(str(edit.path))
+        guard = getattr(state, "auto_apply_context", None)
+        try:
+            with guard() if guard else nullcontext(state.edit_store.approve) as approve:
+                decision = controller.evaluate_auto_apply(operation, paths, diff_bytes=len(diff.encode("utf-8")))
+                if decision.allowed:
+                    result = approve(edit.id)
+                    parts = [f"Auto-applied ({decision.reason}): {result}"]
+                    instruction = ""
+                else:
+                    parts.append(f"Manual review required: {decision.reason}.")
+        except (KeyError, ValueError, OSError) as error:
+            # The normal approval path owns conflicts and durable unknown outcomes.
+            return f"Error: Auto-apply failed for #{edit.id} (status: {edit.status}): {error}"
+    if _should_include_diff(state, include_diff):
         parts.append(f"Diff:\n{diff}")
-    parts.append(instruction)
+    if instruction:
+        parts.append(instruction)
     return "\n\n".join(parts)
 
 
@@ -95,7 +117,7 @@ def propose_file_edit(
             return "Error: 'edits' must be a non-empty list of edit objects."
         try:
             edits = json.loads(s)
-        except Exception as e:
+        except (ValueError, RecursionError) as e:
             return f"Error: 'edits' must be a list of edit objects (invalid JSON string): {e}"
 
     if isinstance(edits, dict):
@@ -107,7 +129,6 @@ def propose_file_edit(
     if not edits:
         return "Error: 'edits' list is empty. Must provide at least one edit."
 
-    # FIX: pass state (not state.cwd) so resolve_path can access state.cwd
     resolved_path = resolve_path(state, path)
 
     if not resolved_path.exists():
@@ -141,15 +162,10 @@ def propose_file_edit(
         pending_edit, diff = state.edit_store.propose(resolved_path, parsed_edits)
     except ValueError as e:
         return f"Error: {e}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose edit: {e}"
 
-    return _proposal_result(
-        f"Pending edit #{pending_edit.id} created for {resolved_path}.",
-        diff,
-        _should_include_diff(state, include_diff),
-        f"Run \\approve {pending_edit.id} to apply or \\reject {pending_edit.id} to discard.",
-    )
+    return _proposal_result(state, path, pending_edit, "edit", diff, include_diff)
 
 
 @tool(
@@ -217,17 +233,10 @@ def propose_file_replace(
         return f"Error: File is not valid UTF-8: {resolved_path}"
     except PermissionError:
         return f"Error: Permission denied: {resolved_path}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose file replacement: {e}"
 
-    action = "creation" if pending_edit.kind == "create" else "replacement"
-
-    return _proposal_result(
-        f"Pending file {action} #{pending_edit.id} created for {resolved_path}.",
-        diff,
-        _should_include_diff(state, include_diff),
-        f"Run \\approve {pending_edit.id} to apply or \\reject {pending_edit.id} to discard.",
-    )
+    return _proposal_result(state, path, pending_edit, "replace", diff, include_diff)
 
 
 @tool(
@@ -264,12 +273,7 @@ def create_file(
         pending_edit, diff = state.edit_store.propose_create(resolved_path, content)
     except ValueError as e:
         return f"Error: {e}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose file creation: {e}"
 
-    return _proposal_result(
-        f"Pending file creation #{pending_edit.id} created for {resolved_path}.",
-        diff,
-        _should_include_diff(state, include_diff),
-        f"Run \\approve {pending_edit.id} to create or \\reject {pending_edit.id} to discard.",
-    )
+    return _proposal_result(state, path, pending_edit, "create", diff, include_diff)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
@@ -69,6 +70,7 @@ from runtime.prompt import (
     RUNTIME_CONTEXT_HEADER,
     without_runtime_snapshot,
 )
+from runtime.state import current_agent_profile
 
 if TYPE_CHECKING:
     from core.tool_registry import ToolRegistry
@@ -137,6 +139,7 @@ class Agent:
         job_id: str | None = None,
         on_execution: Callable[[str, dict], None] | None = None,
         compaction_settings: CompactionSettings | None | Literal["default"] = "default",
+        on_uncompacted_turn: Callable[[dict], None] | None = None,
     ):
         """
         Args:
@@ -156,6 +159,7 @@ class Agent:
         self.agent_profile = agent_profile
         self.job_id = job_id
         self.on_execution = on_execution
+        self.on_uncompacted_turn = on_uncompacted_turn
         self.on_transcript: Callable[[dict], int] | None = None
         self.on_compaction: Callable[[list[dict]], None] | None = None
         # Standalone prompts may contain a snapshot, but this Agent provides live state.
@@ -630,6 +634,7 @@ class Agent:
             )
             return "failed", error, error
 
+        token = current_agent_profile.set(getattr(self, "agent_profile", ""))
         try:
             with tool_progress_listener(on_progress):
                 if spec.requires_state:
@@ -641,6 +646,8 @@ class Agent:
             error = f"Error: Invalid arguments for tool '{action}': {e}"
         except Exception as e:  # noqa: BLE001 - tools may raise arbitrary exceptions.
             error = f"Error: Tool execution failed for '{action}': {e}"
+        finally:
+            current_agent_profile.reset(token)
         return "failed", error, error
 
     def _can_parallelize_batch(self, calls: Sequence[protocol.ToolCall | BatchToolRecord]) -> bool:
@@ -771,6 +778,31 @@ class Agent:
             if boundary is not None and not completed:
                 # Keep staged SQLite evidence, but do not replay a partial turn.
                 del self.messages[boundary:]
+
+    def _emit_uncompacted_turn(
+        self, step: int, user: str, text: str, records: Sequence[BatchToolRecord] = (),
+        native_calls: Sequence[NativeToolCall] | None = None,
+    ) -> None:
+        """One model step, including raw results even for provider-managed history."""
+        if self.on_uncompacted_turn is None:
+            return
+        try:
+            calls, outputs = [], []
+            for index, record in enumerate(records):
+                native = native_calls[index] if native_calls else None
+                identity = native.id if native else record.execution_id or str(record.index)
+                calls.append({"id": identity, "name": record.action,
+                              "arguments": deepcopy(native.arguments if native else record.tool_input)})
+                outputs.append({"tool_call_id": identity, "name": record.action,
+                                "output": record.observation, "is_error": record.status != "success"})
+            self.on_uncompacted_turn({
+                "step": step, "user": user, "assistant_text": text,
+                "tool_calls": calls, "tool_outputs": outputs,
+                "session_id": getattr(self.state, "chat_session_id", None),
+                "watched_model": self.state.model_config.model,
+            })
+        except Exception as error:  # noqa: BLE001 - isolate the observer, never echo evidence
+            self._error(f"Safety turn capture failed ({type(error).__name__})")
 
     def _step(self, user_input: str) -> str:
         """
@@ -1189,6 +1221,7 @@ class Agent:
                         self._pending_native_tool_calls = pending_native_tool_calls
                 else:
                     self._append_tool_records_for_local_memory(records)
+                self._emit_uncompacted_turn(step, user_input, reply, records, native_tool_calls)
                 self._compact_mid_turn(batch_start)
                 continue
 
@@ -1197,6 +1230,7 @@ class Agent:
                 self._pending_native_tool_calls = None
                 if not local_responses:
                     self._append_message({"role": "assistant", "content": reply})
+                self._emit_uncompacted_turn(step, user_input, reply)
                 return parsed.final
 
             return "Error: Unexpected parser state."
