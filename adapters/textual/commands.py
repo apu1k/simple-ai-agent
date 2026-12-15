@@ -1,9 +1,13 @@
 """Textual command dispatch and input completion."""
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
+from textual import work
 from textual.widgets import Input
+
+from adapters.textual.safety_overlay import safety_summary
 
 if TYPE_CHECKING:
     from adapters.textual.app import AgentTextualApp
@@ -14,6 +18,8 @@ INPUT_COMMANDS = [
     "\\models",
     "\\settings",
     "\\pending",
+    "\\safety",
+    "\\autoapply",
     "\\sandbox_dismiss",
     "\\chats",
     "\\new_chat",
@@ -30,6 +36,28 @@ INPUT_COMMANDS = [
 ]
 
 
+@work(group="safety-command")
+async def _safety_command(self: AgentTextualApp, session_id: str | None, mode: str = "status") -> None:
+    async with self._safety_command_lock:
+        # Never apply a queued mode change to a newly selected chat.
+        if self.state.chat_session_id != session_id:
+            self._append_chat("Error", "Chat changed; safety command cancelled.")
+            return
+        try:
+            client = self.safety_client
+            if mode == "status":
+                status = await asyncio.to_thread(client.safety_status)
+                message = safety_summary(status)
+            else:
+                status = await asyncio.to_thread(client.set_auto_apply_mode, mode)
+                message = "Updated: " + safety_summary(status)
+        except Exception as exc:  # noqa: BLE001 - keep local and remote failures in chat
+            self._append_chat("Error", f"Safety: {exc}")
+        else:
+            if self.state.chat_session_id == session_id:
+                self._append_chat("System", message)
+
+
 def _handle_command(self: AgentTextualApp, text: str) -> None:
     command = text.strip().lower()
 
@@ -38,6 +66,8 @@ def _handle_command(self: AgentTextualApp, text: str) -> None:
             "System",
             "Supported Textual commands: \\help, \\models, \\settings, \\pending, \\chats, \\new_chat, "
             "\\history, \\reload_context, \\reload_runtime, \\compact, \\reset, \\pwd, \\cd, \\state, \\theme, \\quit\n"
+            "\\safety (F6): review incidents; \\safety status: show watcher, mode and open count.\n"
+            "\\autoapply [off|trusted_only|all_safe|status]: change or show Head Auto-Apply mode.\n"
             "\\reload_context: reload the last 32 saved turns without intermediate tool exchanges; "
             "start a fresh provider conversation on the next message.\n"
             "\\compact: elide large tool output older than the last 3 turns now; "
@@ -52,6 +82,23 @@ def _handle_command(self: AgentTextualApp, text: str) -> None:
         return
 
     parts = command.split()
+    if parts[:1] == ["\\safety"]:
+        if len(parts) == 1:
+            self.action_open_safety()
+        elif parts[1:] == ["status"]:
+            self._safety_command(self.state.chat_session_id)
+        else:
+            self._append_chat("System", "Usage: \\safety [status]")
+        return
+
+    if parts[:1] == ["\\autoapply"]:
+        mode = parts[1] if len(parts) > 1 else "status"
+        if len(parts) > 2 or mode not in {"off", "trusted_only", "all_safe", "status"}:
+            self._append_chat("System", "Usage: \\autoapply [off|trusted_only|all_safe|status]")
+        else:
+            self._safety_command(self.state.chat_session_id, mode)
+        return
+
     if parts[:1] == ["\\sandbox_dismiss"]:
         if len(parts) > 2:
             self._append_chat("System", "Usage: \\sandbox_dismiss [job_id]")

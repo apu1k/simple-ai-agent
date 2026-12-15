@@ -12,7 +12,7 @@ from threading import Event, RLock, Thread
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -157,6 +157,53 @@ class RemoteRuntimeClient:
 
     def dismiss_sandbox_workers(self, job_ids: list[str] | None = None) -> None:
         self._command("dismiss_sandbox_workers", job_ids=job_ids)
+
+    def _safety_request(self, path: str, *, body: dict | None = None, **params: Any) -> dict:
+        """Synchronous request/reply for safety UI workers. Never retry a decision."""
+        with self._lock:
+            if self._stop.is_set() or (self._clients and not self._connected):
+                raise RuntimeError("Server disconnected; reconnect before reviewing safety")
+            if self.supports_multi_chat:
+                if not self._selection_ready or not self._selected_session_id:
+                    raise RuntimeError("Wait for the selected chat to load")
+                params["session_id"] = self._selected_session_id
+        try:
+            response = httpx.request(
+                "POST" if body is not None else "GET", f"{self.url}/safety/{path}",
+                headers={"Authorization": f"Bearer {self._token}"}, json=body,
+                params={k: v for k, v in params.items() if v is not None},
+                timeout=10, trust_env=False,
+            )
+        except httpx.HTTPError as exc:
+            raise RuntimeError("Safety server unavailable; refresh before retrying") from exc
+        if response.status_code == 404 and path.startswith("incidents/") and body is None:
+            raise KeyError("Unknown safety incident")
+        if not response.is_success:
+            raise RuntimeError(f"Safety request failed (HTTP {response.status_code})")
+        data = response.json()
+        if not isinstance(data, dict):
+            raise TypeError("Invalid safety server response")
+        return data
+
+    def safety_status(self) -> dict:
+        return self._safety_request("status")
+
+    def set_auto_apply_mode(self, mode: str) -> dict:
+        return self._safety_request("auto-apply", body={"mode": mode})
+
+    def list_safety_incidents(self, status: str | None = None, source: str | None = None,
+                              limit: int = 50) -> dict:
+        return self._safety_request("incidents", status=status, source=source, limit=limit)
+
+    def get_safety_incident(self, incident_id: str) -> dict | None:
+        try:
+            return self._safety_request(f"incidents/{quote(incident_id, safe='')}")
+        except KeyError:
+            return None
+
+    def resolve_safety_incident(self, incident_id: str, status: str, note: str = "") -> dict:
+        return self._safety_request(f"incidents/{quote(incident_id, safe='')}/resolve",
+                                    body={"status": status, "note": note})
 
     def submit(self, text: str) -> None:
         self._command("submit", text=text)

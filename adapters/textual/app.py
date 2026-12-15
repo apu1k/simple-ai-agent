@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from functools import cached_property
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -23,6 +24,7 @@ from adapters.textual import (
     pending_overlay,
     widgets,
 )
+from adapters.textual.safety_overlay import SafetyOverlay
 
 # Keep the original widget imports available to callers of this module.
 from adapters.textual.widgets import ClipboardInput as ClipboardInput  # noqa: PLC0414
@@ -61,6 +63,7 @@ class AgentTextualApp(App):
         Binding("alt+delete", "input_delete_word_right", show=False),
 
         ("f9", "open_pending", "Pending"),
+        ("f6", "open_safety", "Safety"),
         ("f2", "open_models", "Models"),
         ("f3", "open_chats", "Chats"),
         ("f4", "open_model_settings", "Settings"),
@@ -85,11 +88,13 @@ class AgentTextualApp(App):
         self._theme_dark = True
         self._processing = False
         self._reloading_runtime = False
+        self._safety_command_lock = asyncio.Lock()
         self._mode: Literal[
             "chat",
             "model_select",
             "model_settings_select",
             "pending_select",
+            "safety_select",
             "chat_select",
         ] = "chat"
 
@@ -127,6 +132,14 @@ class AgentTextualApp(App):
         # Remote adapters expose only a credential-free display projection.
         return self.runtime.state
 
+    @cached_property
+    def safety_client(self):
+        if hasattr(self.runtime, "safety_status"):
+            return self.runtime
+        # In-process mode before the runtime has its own safety implementation.
+        from runtime.server import StandaloneSafety
+        return StandaloneSafety()
+
     def compose(self) -> ComposeResult:
         with Container(id="top_status"):
             yield Static("", id="status_cwd")
@@ -150,6 +163,7 @@ class AgentTextualApp(App):
                     yield Static("", id="pending_list")
                 with VerticalScroll(id="pending_diff_scroll"):
                     yield Static("", id="pending_diff")
+        yield SafetyOverlay()
         with Container(id="chat_select", classes="hidden"):
             yield Static("Chat sessions", id="chat_header")
             with Container(id="chat_body"):
@@ -264,13 +278,16 @@ class AgentTextualApp(App):
             self.set_timer(delay, self._focus_input)
 
     def _focus_input(self) -> None:
-        if not self.is_running:
+        if not self.is_running or self._mode == "safety_select":
             return
         input_widget = self.query_one("#input", Input)
         input_widget.disabled = False
         input_widget.focus()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self._mode == "safety_select":
+            return
+
         if self._mode == "model_select":
             self._submit_model_selection()
             return
@@ -296,9 +313,10 @@ class AgentTextualApp(App):
         allowed_while_running = {"\\pending", "\\settings"}
         if getattr(self.runtime, "supports_multi_chat", False):
             allowed_while_running.update({"\\chats", "\\new_chat", "\\history", "\\help", "\\state", "\\pwd", "\\theme", "\\quit"})
-        # Let reload report why it was refused rather than ignoring Enter.
-        is_reload = text.split(maxsplit=1)[0].lower() == "\\reload_runtime"
-        if self._processing and not is_reload and text.lower() not in allowed_while_running:
+        # Safety accepts arguments; let reload explain why a busy runtime cannot restart.
+        command = text.split(maxsplit=1)[0].lower()
+        if (self._processing and text.lower() not in allowed_while_running
+                and command not in {"\\reload_runtime", "\\safety", "\\autoapply"}):
             return
 
         input_widget.value = ""
@@ -431,6 +449,14 @@ class AgentTextualApp(App):
         self._append_chat(who, message)
 
     def action_cancel_overlay(self) -> None:
+        if self._mode == "safety_select":
+            self._mode = "chat"
+            self.query_one(SafetyOverlay).add_class("hidden")
+            self.query_one("#chat_row", Horizontal).remove_class("hidden")
+            self.query_one("#input", Input).remove_class("hidden")
+            self._set_processing(self._processing)
+            self._refresh_footer_bindings()
+            return
         if self._mode == "model_select":
             self._exit_model_select_mode()
             return
@@ -502,6 +528,7 @@ class AgentTextualApp(App):
         if action in {
             "toggle_theme",
             "open_pending",
+            "open_safety",
             "open_models",
             "open_model_settings",
             "open_chats",
@@ -513,6 +540,7 @@ class AgentTextualApp(App):
                 "model_select",
                 "model_settings_select",
                 "pending_select",
+                "safety_select",
                 "chat_select",
             }
 
@@ -526,6 +554,15 @@ class AgentTextualApp(App):
                 self.query_one(Footer).refresh()
             except Exception:  # noqa: BLE001, S110
                 pass
+
+    def action_open_safety(self) -> None:
+        if self._mode != "chat":
+            return
+        self._mode = "safety_select"
+        self.query_one("#chat_row", Horizontal).add_class("hidden")
+        self.query_one("#input", Input).add_class("hidden")
+        self.query_one(SafetyOverlay).open()
+        self._refresh_footer_bindings()
 
     def action_open_pending(self) -> None:
         if self._mode != "chat":
@@ -571,6 +608,8 @@ class AgentTextualApp(App):
 
     def _set_processing(self, processing: bool) -> None:
         self._processing = processing
+        if self._mode == "safety_select":
+            return
         input_widget = self.query_one("#input", Input)
         input_widget.disabled = False
         if self._mode == "model_select":
@@ -715,6 +754,7 @@ class AgentTextualApp(App):
     action_input_delete_word_right = widgets.action_input_delete_word_right
 
     _handle_command = commands._handle_command
+    _safety_command = commands._safety_command
     action_input_complete_command = commands.action_input_complete_command
     _apply_command_completion = commands._apply_command_completion
     _reset_command_completion = commands._reset_command_completion
