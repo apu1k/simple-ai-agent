@@ -663,9 +663,32 @@ class AgentTextualApp(App):
                     continue
                 rail = self.query_one("#sandbox_rail", VerticalScroll)
                 rail.set_class(not workers, "hidden")
-                await rail.remove_children()
-                if workers:
-                    await rail.mount(*(SandboxWorkerDot(worker) for worker in workers))
+                existing = [child for child in rail.children if isinstance(child, SandboxWorkerDot)]
+                by_key = {dot.worker["key"]: dot for dot in existing}
+                desired_keys = [worker["key"] for worker in workers]
+                desired_set = set(desired_keys)
+                for dot in existing:
+                    if dot.worker["key"] not in desired_set:
+                        await dot.remove()
+                surviving_order = [dot.worker["key"] for dot in existing if dot.worker["key"] in desired_set]
+                desired_surviving_order = [key for key in desired_keys if key in by_key]
+                if surviving_order != desired_surviving_order:
+                    # Only remount when sort order actually changed.
+                    await rail.remove_children()
+                    if workers:
+                        await rail.mount(*(SandboxWorkerDot(worker) for worker in workers))
+                else:
+                    # Update existing dots in place so tooltips stay open and never flicker.
+                    next_existing: SandboxWorkerDot | None = None
+                    for worker in reversed(workers):
+                        dot = by_key.get(worker["key"])
+                        if dot is not None:
+                            dot.update_worker(worker)
+                            next_existing = dot
+                        elif next_existing is not None:
+                            await rail.mount(SandboxWorkerDot(worker), before=next_existing)
+                        else:
+                            await rail.mount(SandboxWorkerDot(worker))
                 self._sandbox_workers = workers
                 known = self._known_sandbox_states
                 self._known_sandbox_states = {worker["key"]: worker["state"] for worker in workers}

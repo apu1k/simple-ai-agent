@@ -52,12 +52,17 @@ def test_empty_rail_collapses_and_queued_dot_shows_status(sandbox_ui):
             app._refresh_state()
             await wait_until(pilot, lambda: not app._sandbox_refresh_running)
             assert rail.query_one(SandboxWorkerDot) is dot  # Unchanged data leaves the DOM alone.
-            assert await pilot.click(".sandbox-queued")
+            queue.claim_next_job("fixture")
+            queue.renew_lease(job_id, "fixture", steps=2, tool_calls=5)
+            app._refresh_state()
+            await wait_until(pilot, lambda: dot.has_class("sandbox-running") and "(2/36)" in str(dot.tooltip))
+            assert rail.query_one(SandboxWorkerDot) is dot  # In-place update preserves widget & tooltip.
+            assert await pilot.click(".sandbox-running")
             role, message = app._messages[-1]
-            assert role == "System" and f"{job_id} · queued · 0/36 steps · 0 tool calls" in message
+            assert role == "System" and f"{job_id} · running · 2/36 steps · 5 tool calls" in message
             assert f"Use \\sandbox_dismiss {job_id}" in message
             await pilot.press("f8")
-            assert dot.styles.color == Color.parse("#006C93")
+            assert dot.styles.color == Color.parse("#8B5300")
 
     asyncio.run(scenario())
 

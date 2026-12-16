@@ -51,12 +51,28 @@ class SandboxWorkerDot(Static):
             super().__init__()
             self.worker = worker
 
+    @staticmethod
+    def _glyph(state: str) -> str:
+        return {"proposed": "○", "paused": "Ⅱ"}.get(state, "●")
+
     def __init__(self, worker: dict[str, Any]) -> None:
         state = worker["state"]
-        super().__init__("○" if state == "proposed" else "●", markup=False,
+        super().__init__(self._glyph(state), markup=False,
                          classes=f"sandbox-dot sandbox-{state}")
         self.worker = worker
         self.tooltip = worker["tooltip"]
+
+    def update_worker(self, worker: dict[str, Any]) -> None:
+        old_state = self.worker.get("state")
+        new_state = worker["state"]
+        self.worker = worker
+        if new_state != old_state:
+            if old_state:
+                self.remove_class(f"sandbox-{old_state}")
+            self.add_class(f"sandbox-{new_state}")
+            self.update(self._glyph(new_state))
+        if self.tooltip != worker["tooltip"]:
+            self.tooltip = worker["tooltip"]
 
     def on_click(self, event: Click) -> None:
         event.stop()
