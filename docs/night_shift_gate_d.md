@@ -98,8 +98,12 @@ other Gate A/B/C VMs. Keep unknown receipts and runner artifacts for diagnosis.
 - `propose_sandbox_apply(job_id, sources?, files?, allow_overwrite?)` puts the
   selected Git and folder exports from a finished job into **one** F9 approval.
   Use `source:relative/path` to disambiguate filenames. Approval rechecks the
-  selected bundle digest and all target paths before writing. Non-conflicting
-  dirty Git trees are allowed; existing files targeted by Git untracked exports
+  selected bundle digest and all target paths before writing. For overlapping
+  Git text edits, F9 can preview a clean 3-way merge. If a previously strict
+  apply now needs a merge, approval rejects it without writing; create and
+  review a new F9 proposal. True conflicts return bounded, redacted diff3
+  excerpts for the head agent to resolve manually, without editing host files.
+  Non-conflicting dirty Git trees are allowed; files targeted by Git untracked exports
   require `allow_overwrite=true`. Folder replacements and deletions do not get
   Git conflict checks. Approval changes only the working trees; it never stages
   or commits. If the outcome is unknown, inspect for partial changes before retrying.
