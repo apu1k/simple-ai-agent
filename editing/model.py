@@ -5,6 +5,8 @@ Data models for the pending-edit workflow.
 Shared types and Sandbox worker-settings validation.
 """
 
+import re
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -67,6 +69,28 @@ def validate_worker_model_settings(raw: object) -> dict[str, Any]:
     return settings
 
 
+def validate_sandbox_verification(command: str, source: str) -> tuple[str, str]:
+    if not isinstance(command, str) or any(ch in command for ch in "\0\r\n"):
+        raise ValueError("verify_command must be a single line without NULs")
+    command = command.strip()
+    if len(command) > 512:
+        raise ValueError("verify_command must be at most 512 characters")
+    try:
+        command.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("verify_command must be valid UTF-8") from None
+    if not isinstance(source, str) or (source and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", source)):
+        raise ValueError("verify_source must be an approved writable source name or empty")
+    return command, source
+
+
+def resolve_sandbox_verify_source(source: str, writable_sources: Collection[str]) -> str:
+    source = source or next(iter(writable_sources), "")
+    if source not in writable_sources:
+        raise ValueError("verify_command requires a writable verify_source")
+    return source
+
+
 @dataclass(frozen=True)
 class SandboxJobPlan:
     job_id: str
@@ -95,6 +119,8 @@ class SandboxJobPlan:
     max_cost_usd: float = 0.0
     max_stalled_epochs: int = 3
     allow_overlap: bool = True
+    verify_command: str = ""
+    verify_source: str = ""
 
     @property
     def policy(self) -> SandboxPolicy:
@@ -105,6 +131,9 @@ class SandboxJobPlan:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "model_settings", validate_worker_model_settings(self.model_settings))
+        command, source = validate_sandbox_verification(self.verify_command, self.verify_source)
+        object.__setattr__(self, "verify_command", command)
+        object.__setattr__(self, "verify_source", source)
         policy = self.policy  # Normalize JSON arrays recovered from stored proposals into immutable tuples.
         object.__setattr__(self, "allowed_write_globs", policy.allowed_write_globs)
         object.__setattr__(self, "denied_write_globs", policy.denied_write_globs)

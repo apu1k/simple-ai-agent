@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from editing.model import validate_worker_model_settings
+from editing.model import validate_sandbox_verification, validate_worker_model_settings
 from night_shifts.gate_b_profile import PreviewError, parse_profile
 from night_shifts.sandbox_policy import (
     SandboxPolicy,
@@ -76,7 +76,9 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     session_status TEXT,
     error_code TEXT,
     allow_sensitive_names INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1)),
-    resume_count INTEGER NOT NULL DEFAULT 0
+    resume_count INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0 CHECK(estimated_cost_usd >= 0),
+    epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch >= 0)
 );
 """
 _INDEXES = (
@@ -125,8 +127,13 @@ class SandboxLimits:
     max_cost_usd: float = 0.0
     max_stalled_epochs: int = 3
     allow_overlap: bool = True
+    verify_command: str = ""
+    verify_source: str = ""
 
     def __post_init__(self) -> None:
+        command, source = validate_sandbox_verification(self.verify_command, self.verify_source)
+        object.__setattr__(self, "verify_command", command)
+        object.__setattr__(self, "verify_source", source)
         for name, value, low, high in (
             ("max_steps", self.max_steps, 1, 2400), ("max_tool_calls", self.max_tool_calls, 1, 10000),
             ("keep_recent_steps", self.keep_recent_steps, 0, 20), ("memory_mb", self.memory_mb, 1024, 16384),
@@ -194,6 +201,8 @@ class SandboxJob:
     session_status: str | None
     error_code: str | None
     resume_count: int = 0
+    estimated_cost_usd: float = 0.0
+    epoch: int = 0
 
 
 def _json(value: object) -> str:
@@ -243,6 +252,8 @@ def _job(row: sqlite3.Row) -> SandboxJob:
         steps=row["steps"], tool_calls=row["tool_calls"], compactions=row["compactions"],
         last_heartbeat_at=row["last_heartbeat_at"], session_status=row["session_status"], error_code=row["error_code"],
         resume_count=row["resume_count"] if "resume_count" in columns else 0,
+        estimated_cost_usd=row["estimated_cost_usd"] if "estimated_cost_usd" in columns else 0.0,
+        epoch=row["epoch"] if "epoch" in columns else 0,
     )
 
 
@@ -273,6 +284,11 @@ class SandboxQueue:
                 db.execute("ALTER TABLE sandbox_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
             if 'resume_count' not in columns:
                 db.execute("ALTER TABLE sandbox_jobs ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0")
+            if 'estimated_cost_usd' not in columns:
+                db.execute('ALTER TABLE sandbox_jobs ADD COLUMN estimated_cost_usd '
+                           'REAL NOT NULL DEFAULT 0.0 CHECK(estimated_cost_usd >= 0)')
+            if 'epoch' not in columns:
+                db.execute('ALTER TABLE sandbox_jobs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch >= 0)')
             schema = db.execute("SELECT sql FROM sqlite_master WHERE name='sandbox_jobs'").fetchone()[0]
             if "'paused'" not in schema:
                 db.execute(_JOBS_SCHEMA.replace("IF NOT EXISTS sandbox_jobs (", "sandbox_jobs_new (", 1))
@@ -464,20 +480,27 @@ class SandboxQueue:
             return self._required(db, job_id)
 
     def renew_lease(self, job_id: str, runner_id: str, *, lease_seconds: int = 120, steps: int | None = None,
-                    tool_calls: int | None = None, compactions: int | None = None) -> None:
+                    tool_calls: int | None = None, compactions: int | None = None,
+                    estimated_cost_usd: float | None = None, epoch: int | None = None) -> None:
         _bounded_int(lease_seconds, 1, 3600, "lease_seconds")
         for name, value, maximum in (("steps", steps, 2400), ("tool_calls", tool_calls, 10000),
-                                     ("compactions", compactions, 10000)):
+                                     ("compactions", compactions, 10000), ("epoch", epoch, 2**63 - 1)):
             if value is not None:
                 _bounded_int(value, 0, maximum, name)
+        if estimated_cost_usd is not None:
+            if type(estimated_cost_usd) not in (int, float) or not 0 <= estimated_cost_usd < float("inf"):
+                raise ValueError("estimated_cost_usd must be a finite nonnegative number")
+            estimated_cost_usd = float(estimated_cost_usd)
         with self._write() as db:
             now = time.time()
             self._changed(db.execute(
                 """UPDATE sandbox_jobs SET updated_at=?, last_heartbeat_at=?, lease_expires_at=?,
                    steps=MAX(steps,COALESCE(?,0)), tool_calls=MAX(tool_calls,COALESCE(?,0)),
-                   compactions=MAX(compactions,COALESCE(?,0)) WHERE job_id=? AND runner_id=?
-                   AND status IN ('provisioning','running') AND lease_expires_at>?""",
-                (now, now, now + lease_seconds, steps, tool_calls, compactions, job_id, runner_id, now),
+                   compactions=MAX(compactions,COALESCE(?,0)),
+                   estimated_cost_usd=MAX(estimated_cost_usd,COALESCE(?,0.0)), epoch=MAX(epoch,COALESCE(?,0))
+                   WHERE job_id=? AND runner_id=? AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                (now, now, now + lease_seconds, steps, tool_calls, compactions, estimated_cost_usd, epoch,
+                 job_id, runner_id, now),
             ))
 
     def mark_running(self, job_id: str, runner_id: str, *, sandbox_id: str, vm_id: str) -> SandboxJob:

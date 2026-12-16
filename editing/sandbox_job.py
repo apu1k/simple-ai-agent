@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from editing.model import EditStatus, SandboxJobPlan
+from editing.model import EditStatus, SandboxJobPlan, resolve_sandbox_verify_source, validate_sandbox_verification
 from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_git import open_git
 from night_shifts.gate_b_preview import build_preview, canonical
@@ -175,11 +175,18 @@ def prepare_sandbox_job(
     max_steps: int | None = None, max_tool_calls: int | None = None, deadline_seconds: float | None = None,
     keep_recent_steps: int | None = None, compact_every_steps: int | None = None, max_cost_usd: float | None = None,
     max_stalled_epochs: int | None = None, allow_overlap: bool | None = None,
+    verify_command: str = '', verify_source: str = '',
 ) -> tuple[Path, SandboxJobPlan, str]:
     overrides = {'max_steps': max_steps, 'max_tool_calls': max_tool_calls, 'deadline_seconds': deadline_seconds,
                      'keep_recent_steps': keep_recent_steps, 'compact_every_steps': compact_every_steps,
                      'max_cost_usd': max_cost_usd, 'max_stalled_epochs': max_stalled_epochs, 'allow_overlap': allow_overlap}
     limits = replace(limits or SandboxLimits(), **{key: value for key, value in overrides.items() if value is not None})
+    command, source = validate_sandbox_verification(verify_command, verify_source)
+    limits = replace(limits, verify_command=command or limits.verify_command, verify_source=source or limits.verify_source)
+    if limits.verify_command or limits.verify_source:
+        limits = replace(limits, verify_source=resolve_sandbox_verify_source(
+            limits.verify_source, [source.name for source in profile.sources if source.access == 'writable'],
+        ))
     limits = limits.with_default_run_budget()
     model = _target(provider, model)
     _check_task(task_prompt)
@@ -195,6 +202,9 @@ def prepare_sandbox_job(
             raise ValueError('Prerequisite Sandbox job does not exist or did not complete')
     profile = pin_git_revisions(profile)
     summary = compute_preview(profile)
+    if limits.verify_command:
+        summary['verify_command'] = limits.verify_command
+        summary['verify_source'] = limits.verify_source
     warnings = any(source['sensitive_name_warnings'] for source in summary['sources'])
     if warnings and not allow_sensitive_names:
         raise ValueError('Credential-like filenames detected; exclude them or explicitly request review of the override')
@@ -215,7 +225,10 @@ def prepare_sandbox_job(
              'The provider may receive the task and snippets from these sources.',
              f'Preview SHA-256: {plan.preview_sha256}', f'Queue DB: {db_path}', f'Runs root: {runs_root}',
              f'Local Sandbox broker: {broker}', f'Prerequisite: {depends_on_job_id or "none"}',
-             'Limits: ' + ', '.join(f'{key}={value}' for key, value in asdict(limits).items())]
+             'Limits: ' + ', '.join(f'{key}={value}' for key, value in asdict(limits).items()
+                                    if key not in ('verify_command', 'verify_source'))]
+    if plan.verify_command:
+        lines.append(f'Fixed guest verification ({plan.verify_source}): {plan.verify_command}')
     policy = plan.policy
     lines.extend((
         'Allowed write globs: ' + (', '.join(map(ascii, policy.allowed_write_globs)) or 'unrestricted'),
@@ -283,7 +296,7 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
         _reject_elevated_host()
         _target(plan.provider, plan.model)
         _check_task(plan.task_prompt)
-        _check_review_text(plan.task_prompt)
+        _check_review_text(plan.task_prompt, plan.verify_command)
         profile = parse_profile(plan.profile_json.encode('ascii'))
         db_path, runs_root = Path(plan.queue_db_path), Path(plan.runs_root)
         _check_paths(profile, db_path, runs_root)
@@ -298,7 +311,10 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
             compact_trigger_bytes=plan.compact_trigger_bytes, keep_recent_steps=plan.keep_recent_steps,
             memory_mb=plan.memory_mb, cpus=plan.cpus, compact_every_steps=plan.compact_every_steps,
             max_cost_usd=plan.max_cost_usd, max_stalled_epochs=plan.max_stalled_epochs, allow_overlap=plan.allow_overlap,
+            verify_command=plan.verify_command, verify_source=plan.verify_source,
         )
+        if limits.verify_command or limits.verify_source:
+            resolve_sandbox_verify_source(limits.verify_source, [s.name for s in profile.sources if s.access == 'writable'])
         job = SandboxQueue(db_path).enqueue(ApprovedSandboxJob(
             profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
             model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',

@@ -16,7 +16,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Self
 
-from night_shifts.backends.hyperv_socket import FramedSocketTransport
+from night_shifts.backends.hyperv_socket import FramedSocketTransport, HyperVSocketError
 from night_shifts.gate_b_files import Directory, open_directory
 from night_shifts.gate_b_runner import (
     _EXPORT_BYTES,
@@ -34,6 +34,150 @@ _SOURCE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 MIN_FREE_DISK_BYTES = 15 * 1024**3
 _ES_CONTINUOUS = 0x80000000
 _ES_SYSTEM_REQUIRED = 0x00000001
+
+
+def _guest_rpc(
+    transport: FramedSocketTransport, op: str, deadline: float, **args: Any,
+) -> dict[str, Any]:
+    remaining = deadline - time.monotonic()
+    if op == "run_command":
+        # Leave time for the daemon to kill the process group and drain its pipes.
+        if remaining < 8.0:
+            return {}
+        args["timeout_seconds"] = min(600, int(remaining - 7.0))
+        args["cwd"] = "."
+    if remaining <= 0:
+        return {}
+    try:
+        reply = transport.request_json({"op": op, "args": args}, timeout_seconds=remaining)
+    except HyperVSocketError:
+        # Never consume a late reply as the result of a later request.
+        if isinstance(transport, FramedSocketTransport):
+            transport.close()
+        return {}
+    except Exception:  # noqa: BLE001 - optional maintenance and observations
+        return {}
+    if isinstance(reply, dict) and reply.get("ok") is True and isinstance(reply.get("data"), dict):
+        return reply["data"]
+    return {}
+
+
+def _command_ok(data: dict[str, Any]) -> bool:
+    return type(data.get("exit_code")) is int and data["exit_code"] == 0 and not data.get("timed_out")
+
+
+def create_guest_wip_snapshot(
+    transport: FramedSocketTransport, writable_git_sources: list[str], *, epoch: int, timeout: float = 20.0,
+) -> dict[str, str]:
+    """Pin tracked/staged WIP without moving HEAD, editing files or resetting the index."""
+    if type(epoch) is not int or epoch < 0:
+        raise ValueError("epoch must be a nonnegative integer")
+    ref = f"refs/ai-agent/wip/epoch-{epoch:03d}"
+    deadline = time.monotonic() + timeout
+    result = {}
+    for source in dict.fromkeys(writable_git_sources):
+        data = _guest_rpc(transport, "run_command", deadline, source=source, argv=[
+            "git", "--no-optional-locks", "-c", "user.name=Sandbox checkpoint",
+            "-c", "user.email=sandbox-checkpoint@localhost", "stash", "create",
+        ])
+        output = data.get("stdout")
+        oid = output.strip() if isinstance(output, str) else ""
+        if not _command_ok(data) or not re.fullmatch(r"[0-9a-fA-F]{40}", oid):
+            continue
+        data = _guest_rpc(transport, "run_command", deadline, source=source, argv=["git", "update-ref", ref, oid])
+        if _command_ok(data):
+            result[source] = ref
+    return result
+
+
+def run_guest_verify_command(
+    transport: FramedSocketTransport, source: str, command: str, *, timeout: float = 120.0,
+    max_output_chars: int = 4000,
+) -> dict[str, Any]:
+    """Run the approved command in Linux and capture a bounded combined output tail."""
+    if type(max_output_chars) is not int or max_output_chars < 0:
+        raise ValueError("max_output_chars must be a nonnegative integer")
+    # The daemon itself keeps a prefix. Tail in the guest first, preserving
+    # failures from either the declared command or the output collector.
+    data = _guest_rpc(transport, "run_command", time.monotonic() + timeout, source=source, argv=[
+        "/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c",
+        '/bin/bash --noprofile --norc -c "$1" 2>&1 | /usr/bin/tail -c "$2"',
+        "sandbox-verify", command, str(min(max_output_chars * 4, 256 * 1024)),
+    ])
+    exit_code = data.get("exit_code")
+    output = "\n".join(data[key] for key in ("stdout", "stderr") if isinstance(data.get(key), str) and data[key])
+    if not data:
+        output = "Verification could not run (guest unavailable or insufficient time)."
+    elif data.get("timed_out"):
+        output += "\nVerification timed out."
+    return {"command": command, "source": source, "ok": _command_ok(data),
+            "exit_code": exit_code if type(exit_code) is int else None,
+            "output_tail": output[-max_output_chars:] if max_output_chars else ""}
+
+
+# Linux's fd-based rmtree does not follow symlinks, including ones replaced
+# concurrently. Skip mount trees (including bind mounts), other users' files,
+# and any directory overlapping a source advertised by the guest.
+_CLEAN_TEMP = """\
+import itertools, os, re, shutil, stat, sys, time
+
+root = '/tmp'
+cutoff = time.time() - 1800
+protected = {resolved for path in [os.getcwd(), '/workspace', '/work', *sys.argv[1:]]
+             for resolved in (os.path.normpath(path), os.path.realpath(path))}
+with open('/proc/self/mountinfo', encoding='utf-8', errors='surrogateescape') as stream:
+    mounts = [re.sub(r'\\\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]) for line in stream]
+fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+cleaned = 0
+ok = True
+try:
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError('safe cleanup unavailable')
+    with os.scandir(fd) as entries:
+        for entry in itertools.islice(entries, 4096):
+            if cleaned >= 32:
+                break
+            if not entry.name.startswith(('pytest-of-', 'tmp', 'pip-')):
+                continue
+            path = root + '/' + entry.name
+            if any(p == path or p.startswith(path + '/') or path.startswith(p.rstrip('/') + '/') for p in protected):
+                continue
+            if any(p == path or p.startswith(path + '/') for p in mounts):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mtime >= cutoff:
+                    continue
+                shutil.rmtree(entry.name, dir_fd=fd)
+                cleaned += 1
+            except FileNotFoundError:
+                continue
+            except OSError:
+                ok = False
+finally:
+    os.close(fd)
+print(cleaned)
+sys.exit(0 if ok else 1)
+"""
+
+
+def cleanup_guest_temp(transport: FramedSocketTransport, *, timeout: float = 30.0) -> dict[str, Any]:
+    """Best-effort cleanup inside the VM using the existing writable-source RPC."""
+    deadline = time.monotonic() + timeout
+    workspace = _guest_rpc(transport, "hello", deadline).get("workspace")
+    sources = workspace.get("sources") if isinstance(workspace, dict) else None
+    if not isinstance(sources, list) or not all(isinstance(item, dict) for item in sources):
+        return {"cleaned": 0, "ok": False}
+    source = next((item.get("name") for item in sources if item.get("access") == "writable"), None)
+    if not isinstance(source, str) or not _SOURCE_NAME.fullmatch(source):
+        return {"cleaned": 0, "ok": False}
+    paths = [path for item in sources for key in ("workspace_path", "backing_path", "input_path")
+             if isinstance(path := item.get(key), str) and path.startswith("/") and "\0" not in path]
+    data = _guest_rpc(transport, "run_command", deadline, source=source,
+                      argv=["/usr/bin/python3", "-I", "-c", _CLEAN_TEMP, *paths])
+    output = str(data.get("stdout", "")).strip()
+    count = int(output) if re.fullmatch(r"[0-9]{1,2}", output) else -1
+    return {"cleaned": count if 0 <= count <= 32 else 0, "ok": _command_ok(data) and 0 <= count <= 32}
 
 
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
@@ -114,6 +258,18 @@ def _export_index(exported: dict[str, Any]) -> dict[str, Any]:
         sources.append(source)
     return {"sources": sorted(sources, key=lambda item: item["source"]),
             "total_exported_bytes": exported["total_exported_bytes"]}
+
+
+def guest_export_fingerprint(
+    transport: FramedSocketTransport, expected: dict[str, str], *, timeout: float,
+) -> dict[str, Any] | None:
+    """Compare exported code, including untracked and non-Git sources, not status samples."""
+    exported = _guest_rpc(transport, "export_results", time.monotonic() + timeout)
+    try:
+        verify_export_sources(exported, expected)
+        return _export_index(exported)
+    except (GateBRunError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def save_epoch_checkpoint(

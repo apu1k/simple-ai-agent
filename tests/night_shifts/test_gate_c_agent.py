@@ -357,7 +357,14 @@ def test_cancelled_before_provider_call(tmp_path: Path) -> None:
         )(transport, hello)
     assert (output["status"], output["steps"], output["tool_calls"]) == ("cancelled", 0, 0)
     assert client.messages == []
-    assert progress == [{"steps": 0, "tool_calls": 0, "compactions": 0, "last_tool": None}]
+    assert progress == [{
+        "steps": 0,
+        "tool_calls": 0,
+        "compactions": 0,
+        "last_tool": None,
+        "estimated_cost_usd": 0.0,
+        "epoch": 0,
+    }]
 
 
 def test_cancelled_after_provider_reply_does_not_dispatch(tmp_path: Path) -> None:
@@ -384,7 +391,14 @@ def test_cancel_between_tool_calls_reports_partial_progress(tmp_path: Path) -> N
     assert (output["status"], output["steps"], output["tool_calls"]) == ("cancelled", 1, 1)
     assert written.read_text(encoding="utf-8") == "yes"
     assert not (tmp_path / "guest" / "second.txt").exists()
-    assert progress == [{"steps": 1, "tool_calls": 1, "compactions": 0, "last_tool": "write_file"}]
+    assert progress == [{
+        "steps": 1,
+        "tool_calls": 1,
+        "compactions": 0,
+        "last_tool": "write_file",
+        "estimated_cost_usd": 0.0,
+        "epoch": 0,
+    }]
 
 
 def test_progress_callback_failure_is_nonfatal(tmp_path: Path) -> None:

@@ -208,12 +208,13 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
     has_space = True
     monkeypatch.setattr(sandbox_runner, 'check_free_disk_bytes', lambda _: (has_space, 0))
     metadata = {'epoch': 1, 'last_step': 8, 'recap': 'Restored work'}
+    expected_saved_metadata = {**metadata, 'wip_ref': {'code': 'refs/ai-agent/wip/epoch-001'}}
 
     def make_session(*, initial_checkpoint, on_epoch_checkpoint, drain_steering_notes, model_name,
                      compact_every_steps, max_cost_usd, max_stalled_epochs, **settings):
         assert model_name == 'gpt-6.2-sol' and (compact_every_steps, max_stalled_epochs) == (8, 3)
         if phase:
-            assert (initial_checkpoint, max_cost_usd) == (metadata, 12.0)
+            assert (initial_checkpoint, max_cost_usd) == ({**metadata, 'estimated_cost_usd': 0.0}, 12.0)
             assert (settings['max_steps'], settings['deadline_seconds']) == (60, 960)
         else:
             assert initial_checkpoint is None and max_cost_usd == 0
@@ -253,7 +254,7 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
     assert broker.events == [('start', job_id), ('destroy', _SBX)]
     assert sandbox.safe_review(paused, max_patch_chars=1000)['review_available']
     assert queue.claim_next_job('other') is None
-    assert load_latest_checkpoint(paused.request.review_dir)['metadata'] == metadata
+    assert load_latest_checkpoint(paused.request.review_dir)['metadata'] == expected_saved_metadata
     assert 'note' in json.loads(sandbox.sandbox_steer(job_id, 'Verify the checkpointed calculation.'))
     assert 'Error' in sandbox.sandbox_resume(job_id, extra_steps=2400)
     assert queue.get(job_id).status == 'paused'
@@ -269,7 +270,11 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
     assert (result.status, result.cleanup_status) == ('completed', 'cleaned')
     assert broker.events == [('start', job_id), ('destroy', _SBX), ('start', f'{job_id}-r1'), ('destroy', _SBX)]
     assert (result.request.review_dir / 'sources/code/changes.patch').is_file()
-    assert load_latest_checkpoint(result.request.review_dir)['metadata'] == {'epoch': 2, 'last_step': 9}
+    assert load_latest_checkpoint(result.request.review_dir)['metadata'] == {
+        'epoch': 2,
+        'last_step': 9,
+        'wip_ref': {'code': 'refs/ai-agent/wip/epoch-002'},
+    }
     assert 'return a - b' in (host_repo / 'calc.py').read_text(encoding='utf-8')
 
 

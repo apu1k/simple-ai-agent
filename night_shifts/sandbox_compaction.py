@@ -6,7 +6,7 @@ import json
 import re
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 from typing import Any
 
@@ -18,6 +18,7 @@ _LIST_FIELDS = ("goal_progress", "files_and_decisions", "verified_state", "dead_
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|(,)\s*(?=[}\]])', re.DOTALL)
 _GIT_BASE = ("git", "--no-pager", "--no-optional-locks")
 _GIT_DIFF_FLAGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-color")
+_HOST_FIELDS = {"wip_ref", "verification"}
 
 
 @dataclass
@@ -32,24 +33,39 @@ class WorkingCheckpoint:
     git_status_short: str
     git_diff_stat: str
     steering_notes: list[str]
+    wip_ref: dict[str, str] = field(default_factory=dict)  # source -> latest ref, in this VM only
+    verification: dict[str, Any] | None = None  # last observed fixed-command result
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        return {key: item for key, item in data.items() if key not in _HOST_FIELDS or item}
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> WorkingCheckpoint:
-        if not isinstance(value, Mapping) or value.keys() != cls.__dataclass_fields__.keys():
+        if not isinstance(value, Mapping) or value.keys() - _HOST_FIELDS != cls.__dataclass_fields__.keys() - _HOST_FIELDS:
             raise ValueError("Invalid working checkpoint fields")
         for name, item in value.items():
             if name in _LIST_FIELDS:
                 valid = isinstance(item, list) and all(isinstance(line, str) for line in item)
             elif name in {"epoch", "step"}:
                 valid = type(item) is int and item >= 0
+            elif name == "wip_ref":
+                valid = isinstance(item, dict) and len(item) <= 32 and all(
+                    isinstance(source, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", source)
+                    and isinstance(ref, str) and re.fullmatch(r"refs/ai-agent/wip/epoch-[0-9]{3,19}", ref)
+                    for source, ref in item.items()
+                )
+            elif name == "verification":
+                valid = item is None or (
+                    isinstance(item, dict) and item.keys() == {"command", "source", "ok", "exit_code", "output_tail"}
+                    and all(isinstance(item[k], str) for k in ("command", "source", "output_tail"))
+                    and type(item["ok"]) is bool and (item["exit_code"] is None or type(item["exit_code"]) is int)
+                )
             else:
                 valid = isinstance(item, str)
             if not valid:
                 raise ValueError(f"Invalid working checkpoint field: {name}")
-        return cls(**{name: item.copy() if name in _LIST_FIELDS else item for name, item in value.items()})
+        return cls(**{name: item.copy() if isinstance(item, (list, dict)) else item for name, item in value.items()})
 
     def render_prompt_block(self) -> str:
         # Prevent repository text or model output from closing the block early.
@@ -145,7 +161,7 @@ def _parse_checkpoint(text: str, anchors: dict[str, Any]) -> WorkingCheckpoint |
             value = json.loads(_JSON_TOKEN.sub(lambda token: "" if token[1] else token[0], candidate))
         if not isinstance(value, dict):
             return None
-        checkpoint = WorkingCheckpoint.from_dict({**value, **anchors})
+        checkpoint = WorkingCheckpoint.from_dict({**{k: v for k, v in value.items() if k not in _HOST_FIELDS}, **anchors})
     except (ValueError, RecursionError):
         return None
     for name in _LIST_FIELDS[:-1]:
@@ -158,6 +174,7 @@ def generate_semantic_checkpoint_with_status(
     *, client: LLMClient, model_messages_or_prompt: list[dict] | str,
     previous_checkpoint: WorkingCheckpoint | None, recent_turns: list[dict], task_prompt: str,
     steering_notes: list[str], git_status_short: str, git_diff_stat: str, epoch: int, step: int,
+    verification: dict[str, Any] | None = None,
 ) -> tuple[WorkingCheckpoint, bool]:
     """Ask the worker model on a clean stateless request for a compact continuation.
 
@@ -165,10 +182,11 @@ def generate_semantic_checkpoint_with_status(
     instead of letting silent compaction degradation go unnoticed.
     """
     anchors = {"epoch": epoch, "step": step, "git_status_short": git_status_short,
-               "git_diff_stat": git_diff_stat, "steering_notes": steering_notes}
+               "git_diff_stat": git_diff_stat, "steering_notes": steering_notes,
+               "verification": verification}
     fallback = fallback_checkpoint(previous_checkpoint, recent_turns, **anchors)
     schema = {name: ([] if name in _LIST_FIELDS else 0 if name in {"epoch", "step"} else "")
-              for name in WorkingCheckpoint.__dataclass_fields__}
+              for name in WorkingCheckpoint.__dataclass_fields__ if name not in _HOST_FIELDS}
     request = (
         "Compact the completed work for the next worker conversation. Do not call tools. "
         "Output only strict JSON matching these keys and types (arrays contain strings):\n"
@@ -202,6 +220,7 @@ def generate_semantic_checkpoint(
     *, client: LLMClient, model_messages_or_prompt: list[dict] | str,
     previous_checkpoint: WorkingCheckpoint | None, recent_turns: list[dict], task_prompt: str,
     steering_notes: list[str], git_status_short: str, git_diff_stat: str, epoch: int, step: int,
+    verification: dict[str, Any] | None = None,
 ) -> WorkingCheckpoint:
     """Ask the worker model for a compact continuation."""
     checkpoint, _ = generate_semantic_checkpoint_with_status(
@@ -209,7 +228,7 @@ def generate_semantic_checkpoint(
         previous_checkpoint=previous_checkpoint, recent_turns=recent_turns,
         task_prompt=task_prompt, steering_notes=steering_notes,
         git_status_short=git_status_short, git_diff_stat=git_diff_stat,
-        epoch=epoch, step=step,
+        epoch=epoch, step=step, verification=verification,
     )
     return checkpoint
 

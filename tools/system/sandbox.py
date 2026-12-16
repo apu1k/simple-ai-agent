@@ -134,6 +134,9 @@ def _worker_settings(state: AgentState, provider: str, *, openai_flex: bool | No
           'max_stalled_epochs': _opt('integer', 'Pause after this many stalled epochs; 0 disables.', 3,
                                      minimum=0, maximum=50),
           'allow_overlap': _opt('boolean', 'Allow parallel jobs with overlapping write scopes.', True),
+          'verify_command': _opt('string', 'Fixed guest verification command at compaction and completion.', '',
+                                 maxLength=512),
+          'verify_source': _opt('string', 'Writable source for verification; defaults to the first writable source.', ''),
           'memory_mb': _opt('integer', 'VM memory in MiB.', 3072, minimum=1024, maximum=16384),
           'cpus': _opt('integer', 'Number of virtual CPUs.', 2, minimum=1, maximum=8),
           'allowed_write_globs': _opt('array', 'Allowed source-relative file-edit globs (supports **); empty allows all.',
@@ -155,6 +158,7 @@ def propose_sandbox_job(
     reasoning_effort: str | None = None, thinking_level: str | None = None,
     allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
     compact_every_steps: int = 8, max_cost_usd: float = 0.0, max_stalled_epochs: int = 3, allow_overlap: bool = True,
+    verify_command: str = '', verify_source: str = '',
 ) -> str:
     try:
         if type(compact_trigger_kb) is not int or not 0 <= compact_trigger_kb < 2048:
@@ -164,6 +168,7 @@ def propose_sandbox_job(
             compact_trigger_bytes=compact_trigger_kb * 1024, keep_recent_steps=keep_recent_steps,
             memory_mb=memory_mb, cpus=cpus, compact_every_steps=compact_every_steps,
             max_cost_usd=max_cost_usd, max_stalled_epochs=max_stalled_epochs, allow_overlap=allow_overlap,
+            verify_command=verify_command, verify_source=verify_source,
         )
         if not all(isinstance(value, str) for value in (provider, model, depends_on_job_id)):
             raise ValueError('provider, model, and depends_on_job_id must be strings')

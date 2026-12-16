@@ -40,6 +40,8 @@ from night_shifts.sandbox_broker_client import (
 from night_shifts.sandbox_checkpoints import (
     WindowsSleepInhibitor,
     check_free_disk_bytes,
+    cleanup_guest_temp,
+    create_guest_wip_snapshot,
     load_latest_checkpoint,
     replay_checkpoint_into_guest,
     save_epoch_checkpoint,
@@ -189,6 +191,7 @@ class _Lease:
         self.queue.renew_lease(
             self.job.job_id, self.runner_id, lease_seconds=self.seconds, steps=progress["steps"],
             tool_calls=progress["tool_calls"], compactions=progress["compactions"],
+            estimated_cost_usd=progress.get("estimated_cost_usd"), epoch=progress.get("epoch"),
         )
 
 
@@ -273,28 +276,60 @@ class SandboxRunner:
                         )
                     except Exception:  # noqa: BLE001
                         watcher = None
-                epoch = checkpoint["epoch"] if checkpoint is not None else 0
+                generation = checkpoint["epoch"] if checkpoint is not None else 0
+                initial_checkpoint = None
+                if checkpoint is not None or job.estimated_cost_usd or job.epoch:
+                    initial_checkpoint = dict(checkpoint["metadata"]) if checkpoint is not None else {}
+                    # The SQLite heartbeat can be newer than the last exported tree.
+                    # Restore the tree/step from disk, but never bill that interval twice
+                    # or forget any spend already recorded by the lease.
+                    saved_working = initial_checkpoint.get("working_checkpoint")
+                    saved_epoch = initial_checkpoint.get("epoch", (saved_working or {}).get("epoch", generation))
+                    initial_checkpoint["epoch"] = max(job.epoch, saved_epoch)
+                    initial_checkpoint["estimated_cost_usd"] = max(
+                        job.estimated_cost_usd, initial_checkpoint.get("estimated_cost_usd", 0.0),
+                    )
+                    initial_checkpoint.pop("wip_ref", None)
+                    if saved_working is not None:
+                        # Only the exported tree is replayed; Git refs live in the old VM.
+                        initial_checkpoint["working_checkpoint"] = {k: v for k, v in saved_working.items() if k != "wip_ref"}
+                milestone_epoch = initial_checkpoint["epoch"] if initial_checkpoint is not None else 0
+                wip_refs: dict[str, str] = {}
+                writable_git = [name for name, kind in writable.items() if kind == "git"]
                 disk_low = False
                 active_transport: FramedSocketTransport | None = None
                 checkpoint_failed = False
 
-                def on_epoch_checkpoint(metadata: dict[str, Any]) -> None:
-                    nonlocal epoch, disk_low, checkpoint_failed, error_code
+                def on_epoch_checkpoint(metadata: dict[str, Any]) -> dict[str, str]:
+                    nonlocal generation, milestone_epoch, disk_low, checkpoint_failed, error_code
                     assert active_transport is not None
                     error_code = "checkpoint_save_failed"
                     checkpoint_failed = True
-                    lease.cancellation_requested()  # Verify we still hold the lease before publishing.
+                    cancelled = lease.cancellation_requested()  # Verify the lease before publishing.
+                    metadata = metadata.copy()
+                    epoch = metadata["epoch"]
+                    if epoch > milestone_epoch and not cancelled:
+                        milestone_epoch = epoch
+                        wip_refs.update(create_guest_wip_snapshot(active_transport, writable_git, epoch=epoch))
+                        if epoch % 4 == 0 and not lease.cancellation_requested():
+                            metadata["temp_cleanup"] = cleanup_guest_temp(active_transport)
+                    if wip_refs:
+                        metadata["wip_ref"] = wip_refs.copy()
+                        if metadata.get("working_checkpoint") is not None:
+                            metadata["working_checkpoint"] = {**metadata["working_checkpoint"], "wip_ref": wip_refs.copy()}
                     exported = active_transport.request_json({"op": "export_results"}, timeout_seconds=120.0)
                     if not exported.get("ok"):
                         raise SandboxQueueError("checkpoint export failed")
                     verify_export_sources(exported["data"], writable)
-                    save_epoch_checkpoint(review, epoch=epoch + 1, metadata=metadata, exported=exported["data"])
-                    epoch += 1
+                    # Pausing can also publish a checkpoint without advancing the semantic epoch.
+                    save_epoch_checkpoint(review, epoch=generation + 1, metadata=metadata, exported=exported["data"])
+                    generation += 1
                     disk_low = not disk_has_space()
                     checkpoint_failed = False
                     error_code = "workspace_session_failed"
                     if disk_low:
                         raise _DiskPause
+                    return wip_refs.copy()
 
                 def stop_requested() -> bool:
                     return lease.cancellation_requested() or disk_low or checkpoint_failed
@@ -303,7 +338,9 @@ class SandboxRunner:
                     "compact_every_steps": limits.compact_every_steps,
                     "max_cost_usd": limits.max_cost_usd,
                     "max_stalled_epochs": limits.max_stalled_epochs,
-                    "initial_checkpoint": checkpoint["metadata"] if checkpoint is not None else None,
+                    "initial_checkpoint": initial_checkpoint,
+                    "verify_command": limits.verify_command,
+                    "verify_source": limits.verify_source,
                     "on_epoch_checkpoint": on_epoch_checkpoint,
                     "drain_steering_notes": lambda: self.queue.drain_steering_notes(job.job_id),
                     "model_name": request.model,
@@ -312,6 +349,9 @@ class SandboxRunner:
                 if limits.max_cost_usd and "max_cost_usd" not in supported:
                     error_code = "gate_c_budget_unsupported"
                     raise SandboxQueueError("installed Gate C cannot enforce the approved budget")
+                if limits.verify_command and not {"verify_command", "verify_source"} <= supported.keys():
+                    error_code = "gate_c_verification_unsupported"
+                    raise SandboxQueueError("installed Gate C cannot run the approved verification command")
                 session = make_gate_c_session(
                     client=client, task_prompt=request.task_prompt,
                     max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
@@ -544,7 +584,7 @@ def _status(job: SandboxJob) -> dict[str, Any]:
             "finished_at": job.finished_at, "cancellation_requested": job.cancellation_requested,
             "last_heartbeat_at": job.last_heartbeat_at, "session_status": job.session_status, "error_code": job.error_code,
             "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id,
-            "resume_count": job.resume_count}
+            "resume_count": job.resume_count, "estimated_cost_usd": job.estimated_cost_usd, "epoch": job.epoch}
 
 
 def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
@@ -566,6 +606,7 @@ def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
             memory_mb=args.memory_mb, cpus=args.cpus, keep_recent_steps=args.keep_recent_steps,
             compact_every_steps=args.compact_every_steps, max_cost_usd=args.max_cost_usd,
             max_stalled_epochs=args.max_stalled_epochs, allow_overlap=args.allow_overlap,
+            verify_command=args.verify_command, verify_source=args.verify_source,
         ).with_default_run_budget(),
     ))
 
@@ -589,6 +630,8 @@ def main(argv: list[str] | None = None) -> int:
     enqueue.add_argument("--compact-every-steps", type=int, default=defaults.compact_every_steps)
     enqueue.add_argument("--max-cost-usd", type=float, default=defaults.max_cost_usd)
     enqueue.add_argument("--max-stalled-epochs", type=int, default=defaults.max_stalled_epochs)
+    enqueue.add_argument("--verify-command", default=defaults.verify_command, help="fixed verification command inside the guest")
+    enqueue.add_argument("--verify-source", default=defaults.verify_source, help="writable source for guest verification")
     enqueue.add_argument("--allow-overlap", action=argparse.BooleanOptionalAction, default=defaults.allow_overlap)
     enqueue.add_argument("--cpus", type=int, default=defaults.cpus)
     enqueue.add_argument("--memory-mb", type=int, default=defaults.memory_mb)
