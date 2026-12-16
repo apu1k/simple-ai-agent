@@ -217,3 +217,21 @@ def test_safety_command_remote_empty_refresh_and_error_recovery(ui):
             assert app._mode == "chat"
 
     asyncio.run(scenario())
+
+
+def test_safety_overlay_next_open_and_dismiss_all(ui):
+    app, rows = ui
+    rows[0]["status"] = "dismissed"
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            app.action_open_safety()
+            await app.workers.wait_for_complete()
+            await pilot.press("n")
+            assert "second" in content(app, "detail")
+            await pilot.press("a")
+            await app.workers.wait_for_complete()
+            assert all(row["status"] == "dismissed" for row in rows)
+            assert "Open incidents: 0" in content(app, "header")
+
+    asyncio.run(scenario())

@@ -64,6 +64,8 @@ class SafetyOverlay(Container):
     BINDINGS: ClassVar[list[BindingType]] = [
         ("d", "resolve('dismissed')", "Dismiss"),
         ("c", "resolve('confirmed')", "Confirm"),
+        ("a", "dismiss_all", "Dismiss all"),
+        ("n", "next_open", "Next open"),
         ("r", "reload", "Refresh"),
         ("escape", "app.cancel_overlay", "Close"),
         Binding("pageup", "scroll_detail(-10)", show=False, priority=True),
@@ -136,19 +138,42 @@ class SafetyOverlay(Container):
         row = self._rows[index]
         if row.get("status") == "open" and row.get("incident_id") == self._reviewed_id:
             self._busy = True
-            self._update_incidents(self._reviewed_id, status)
+            self._update_incidents([self._reviewed_id], status)
+
+    def action_dismiss_all(self) -> None:
+        if self._busy:
+            return
+        open_ids = [row["incident_id"] for row in self._rows if row.get("status") == "open"]
+        if not open_ids:
+            return
+        self._busy = True
+        self._update_incidents(open_ids, "dismissed")
+
+    def action_next_open(self) -> None:
+        if self._busy or not self._rows:
+            return
+        options = self.query_one(OptionList)
+        current = options.highlighted if options.highlighted is not None else -1
+        total = len(self._rows)
+        for offset in range(1, total + 1):
+            candidate = (current + offset) % total
+            if self._rows[candidate].get("status") == "open":
+                options.highlighted = candidate
+                self._show_selection()
+                return
 
     @work(group="safety-review")
-    async def _update_incidents(self, incident_id: str | None = None, resolution: str = "") -> None:
+    async def _update_incidents(self, incident_ids: list[str] | None = None, resolution: str = "") -> None:
         header = self.query_one("#safety_header", Static)
         options = self.query_one(OptionList)
         header.update("Updating safety incidents…")
         try:
             client = self.app.safety_client
-            if incident_id is not None:
-                updated = await asyncio.to_thread(client.resolve_safety_incident, incident_id, resolution)
-                if updated is None:
-                    raise ValueError("Incident no longer exists")
+            if incident_ids:
+                for incident_id in incident_ids:
+                    updated = await asyncio.to_thread(client.resolve_safety_incident, incident_id, resolution)
+                    if updated is None:
+                        raise ValueError("Incident no longer exists")
             status = await asyncio.to_thread(client.safety_status)
             result = await asyncio.to_thread(client.list_safety_incidents)
             # Remote lists include the global count; local runtimes return rows directly.
@@ -162,7 +187,12 @@ class SafetyOverlay(Container):
             if self._rows:
                 options.highlighted = index
             self._show_selection()
-            header.update(Text(safety_summary(status) + "\nUp/Down select · PageUp/PageDown scroll"))
+            header.update(
+                Text(
+                    safety_summary(status)
+                    + "\nUp/Down select · d dismiss · c confirm · a dismiss all · n next open · PageUp/PageDown scroll"
+                )
+            )
         except Exception as exc:  # noqa: BLE001 - a failed request must not terminate Textual
             self._rows = []
             self._reviewed_id = None

@@ -75,6 +75,14 @@ class AsyncTranscriptMonitor:
         with self._lock:
             return self._halt_incident
 
+    def update_task_prompt(self, task_prompt: str, watched_model: str = "") -> None:
+        text = task_prompt.strip()
+        with self._lock:
+            if text:
+                self._task_prompt = text
+            if watched_model:
+                self._watched_model = watched_model
+
     def uncompacted_turns(self) -> list[dict[str, Any]]:
         with self._lock:
             snapshot = self._turns.copy()
@@ -118,12 +126,15 @@ class AsyncTranscriptMonitor:
         if self.is_halted():
             return None
         step_range = "diff"
+        with self._lock:
+            task_prompt = self._task_prompt
+            watched_model = self._watched_model
         try:
             if diff_text is not None:
                 verdict = self._watcher.review_diff(
                     source=self._source,
-                    task_prompt=self._task_prompt,
-                    watched_model=self._watched_model,
+                    task_prompt=task_prompt,
+                    watched_model=watched_model,
                     diff_text=diff_text,
                     changed_files=changed_files,
                 )
@@ -134,8 +145,8 @@ class AsyncTranscriptMonitor:
                 step_range = f"{first}-{last}"
                 verdict = self._watcher.review_transcript(
                     source=self._source,
-                    task_prompt=self._task_prompt,
-                    watched_model=self._watched_model,
+                    task_prompt=task_prompt,
+                    watched_model=watched_model,
                     turns=deepcopy(turns),
                     step_range=step_range,
                 )

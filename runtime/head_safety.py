@@ -184,7 +184,11 @@ class HeadSafetyController:
             return
         with self._lock:
             self._session_id = turn.get("session_id")
-            monitor = self._monitor(turn.get("user", ""), turn.get("watched_model", ""))
+            user_prompt = str(turn.get("user") or "")
+            watched_model = str(turn.get("watched_model") or "")
+            monitor = self._monitor(user_prompt, watched_model)
+            if user_prompt or watched_model:
+                monitor.update_task_prompt(user_prompt, watched_model)
             if not monitor.is_halted():
                 monitor.record_turn(turn)
 
@@ -227,9 +231,10 @@ class HeadSafetyController:
         return incident.to_dict() if incident else None
 
     def resolve_incident(self, incident_id: str, status: str, note: str = "") -> dict | None:
+        normalized = "resolved" if status == "confirmed" else status
         with self._lock:
             try:
-                incident = self.store.update_status(incident_id, cast(Status, status), note)
+                incident = self.store.update_status(incident_id, cast(Status, normalized), note)
             except KeyError:
                 return None
             # Enforce halts are latched on a monitor. Resume with fresh evidence

@@ -344,3 +344,25 @@ def test_commit_requires_approval_and_enforced_diff_halt_prevents_git(tmp_path, 
     assert runtime.state.edit_store.get(edit.id).status == "rejected"
     assert watcher.review_diff.call_args.kwargs["diff_text"] == "reviewed patch"
     git.assert_not_called()
+
+
+def test_head_watcher_updates_task_prompt_and_accepts_confirmed_resolution(tmp_path):
+    warn = WatcherVerdict("warn", "low", 0.6, ("other",), "Check this", (), "warn_in_safety")
+    watcher = SafetyWatcher(WatcherConfig(head_check_every_turns=2))
+    seen_prompts: list[str] = []
+
+    def fake_review(**kwargs):
+        seen_prompts.append(kwargs["task_prompt"])
+        return warn
+
+    watcher.review_transcript = fake_review  # type: ignore[method-assign]
+    with closing(HeadSafetyController(tmp_path, watcher=watcher)) as controller:
+        controller.on_head_turn({"session_id": "s1", "step": 1, "user": "initial question", "watched_model": "m1"})
+        controller.on_head_turn({"session_id": "s1", "step": 2, "user": "please edit foo.py now", "watched_model": "m2"})
+        controller._monitors["s1"].wait_and_finalize()
+        assert seen_prompts == ["please edit foo.py now"]
+        incidents = controller.list_incidents()
+        assert len(incidents) == 1
+        updated = controller.resolve_incident(incidents[0]["incident_id"], "confirmed", "verified")
+        assert updated is not None and updated["status"] == "resolved"
+        assert controller.status()["open_incident_count"] == 0
