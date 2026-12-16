@@ -117,6 +117,25 @@ def write_review_bundle(
 ) -> tuple[str, ...]:
     """Validate and materialize guest-exported patches and changed files on Windows."""
     review_dir.mkdir(parents=True, exist_ok=False)
+    source_summaries, total = _write_export_sources(review_dir, exported, expected_sources=expected_sources)
+    summary = {
+        "job_id": job_id,
+        "preview_sha256": preview_sha256,
+        "manifest_sha256": manifest_sha256,
+        "guest_hello": guest_hello,
+        "session_output": session_output,
+        "sources": source_summaries,
+        "total_exported_bytes": total,
+    }
+    (review_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return tuple(item["source"] for item in source_summaries)
+
+
+def _write_export_sources(
+    review_dir: Path, exported: dict[str, Any], *, expected_sources: dict[str, str] | None = None,
+    sync_payloads: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    """Materialize validated guest payloads in a fresh host staging directory."""
     sources = _export_list(exported.get("sources"))
     if len(sources) > 32:
         raise GateBRunError("too many exported sources")
@@ -153,12 +172,13 @@ def write_review_bundle(
             if total > _EXPORT_BYTES:
                 raise GateBRunError("guest export exceeds byte budget")
             patch_file = src_dir / "changes.patch"
-            with patch_file.open("xb") as stream:
-                stream.write(patch_bytes)
+            _write_payload(patch_file, patch_bytes, sync=sync_payloads)
 
             untracked_written: list[str] = []
             for entry in _export_list(item.get("untracked_files", [])):
-                rel, size = _write_exported_file(src_dir / "untracked", entry, seen_paths, _EXPORT_BYTES - total)
+                rel, size = _write_exported_file(
+                    src_dir / "untracked", entry, seen_paths, _EXPORT_BYTES - total, sync=sync_payloads,
+                )
                 total += size
                 untracked_written.append(rel)
 
@@ -174,7 +194,9 @@ def write_review_bundle(
         elif kind == "folder":
             changed_written: list[str] = []
             for entry in _export_list(item.get("changed_files", [])):
-                rel, size = _write_exported_file(src_dir / "changed", entry, seen_paths, _EXPORT_BYTES - total)
+                rel, size = _write_exported_file(
+                    src_dir / "changed", entry, seen_paths, _EXPORT_BYTES - total, sync=sync_payloads,
+                )
                 total += size
                 changed_written.append(rel)
             deleted = ["/".join(_safe_rel_path(p)) for p in _export_list(item.get("deleted_files", []))]
@@ -194,21 +216,19 @@ def write_review_bundle(
     if type(exported.get("total_exported_bytes")) is not int or exported["total_exported_bytes"] != total:
         raise GateBRunError("guest export byte count does not match decoded content")
 
-    summary = {
-        "job_id": job_id,
-        "preview_sha256": preview_sha256,
-        "manifest_sha256": manifest_sha256,
-        "guest_hello": guest_hello,
-        "session_output": session_output,
-        "sources": source_summaries,
-        "total_exported_bytes": total,
-    }
-    (review_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    return tuple(exported_names)
+    return source_summaries, total
+
+
+def _write_payload(path: Path, data: bytes, *, sync: bool) -> None:
+    with path.open("xb") as stream:
+        stream.write(data)
+        if sync:
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def _write_exported_file(
-    root: Path, entry: object, seen: dict[str, str], remaining: int,
+    root: Path, entry: object, seen: dict[str, str], remaining: int, *, sync: bool = False,
 ) -> tuple[str, int]:
     if not isinstance(entry, dict):
         raise GateBRunError("invalid exported file entry")
@@ -231,9 +251,30 @@ def _write_exported_file(
         raise GateBRunError("exported file size or SHA-256 mismatch")
     dest = root.joinpath(*parts)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with dest.open("xb") as stream:
-        stream.write(data)
+    _write_payload(dest, data, sync=sync)
     return rel, size
+
+
+def _replace_review(staged: Path, review: Path) -> None:
+    if not review.is_dir() or review.resolve() != review:
+        raise GateBRunError("unsafe existing review directory")
+    sources = review / "sources"
+    backup = staged.parent / "previous-sources"
+    had_sources = os.path.lexists(sources)
+    if had_sources:
+        sources.rename(backup)
+    installed = False
+    try:
+        if (staged / "sources").exists():
+            (staged / "sources").rename(sources)
+            installed = True
+        os.replace(staged / "summary.json", review / "summary.json")
+    except OSError:
+        if installed:
+            sources.rename(staged / "sources")
+        if had_sources:
+            backup.rename(sources)
+        raise
 
 
 def run_attached_workspace_session(
@@ -248,6 +289,7 @@ def run_attached_workspace_session(
     session_fn: SessionCallback | None = None,
     connect_timeout_seconds: float = 90.0,
     require_read_only_mount: bool = True,
+    allow_existing_review: bool = False,
 ) -> GateBRunResult:
     """Connect to an already-booted offline VM, verify hello, run session, export review, and shut down."""
     transport: FramedSocketTransport | None = None
@@ -284,16 +326,28 @@ def run_attached_workspace_session(
         if not exp_resp.get("ok"):
             raise GateBRunError(f"guest export_results failed: {exp_resp.get('error')}")
 
-        exported_names = write_review_bundle(
-            review_dir,
-            job_id=job_id,
-            preview_sha256=iso_info["preview_sha256"],
-            manifest_sha256=iso_info["manifest_sha256"],
-            guest_hello=hello_data,
-            exported=exp_resp["data"],
-            session_output=session_output,
-            expected_sources={src.name: src.kind for src in profile.sources if src.access == "writable"},
-        )
+        bundle_args = {
+            "job_id": job_id,
+            "preview_sha256": iso_info["preview_sha256"],
+            "manifest_sha256": iso_info["manifest_sha256"],
+            "guest_hello": hello_data,
+            "exported": exp_resp["data"],
+            "session_output": session_output,
+            "expected_sources": {src.name: src.kind for src in profile.sources if src.access == "writable"},
+        }
+        if allow_existing_review:
+            # Stage the complete review before publishing it. The checkpoint
+            # tree (if any) is independent of the review's summary and sources.
+            review_dir.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix=".review-", dir=review_dir.parent) as stage:
+                staged = Path(stage) / "bundle"
+                exported_names = write_review_bundle(staged, **bundle_args)
+                if not review_dir.exists():
+                    staged.rename(review_dir)
+                else:
+                    _replace_review(staged, review_dir)
+        else:
+            exported_names = write_review_bundle(review_dir, **bundle_args)
 
         try:
             transport.request_json({"op": "shutdown"}, timeout_seconds=10.0)

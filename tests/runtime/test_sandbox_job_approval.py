@@ -114,6 +114,7 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
     frozen = parse_profile(job.request.profile_json.encode('ascii'))
     assert frozen.sources[0].revision == head_oid
     assert job.request.preview_sha256 == exact['preview_sha256'] and job.request.limits.max_tool_calls == 321
+    assert job.request.limits.keep_recent_steps == 1
     assert job.request.limits.compact_trigger_bytes == 0 and job.request.review_dir == runs / job.job_id / 'review'
     assert job.request.task_prompt == 'Fix add and run its tests.'
     assert rt.state.edit_store.all()[entry['id']].status == 'applied', rt.snapshot().messages
@@ -158,6 +159,8 @@ def test_advancing_head_does_not_invalidate_pending_or_queued_git_job(tmp_path, 
     try:
         queued_entry = _propose(rt, repo)
         _accept(rt, queued_entry)
+        rt._sandbox_worker.join(timeout=10)
+        assert not rt._sandbox_worker.is_alive()
         pending_entry = _propose(rt, repo)
         # Advance HEAD with an unrelated commit while one job is queued and one is still pending.
         _commit(repo, 'unrelated.txt', 'committed while another sandbox job was queued\n')

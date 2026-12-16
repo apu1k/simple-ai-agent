@@ -14,6 +14,7 @@ from editing.sandbox_job import (
     build_profile_for_tool,
     compute_preview,
     configured_credentials,
+    ensure_background_runner,
     prepare_sandbox_job,
 )
 from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST
@@ -121,11 +122,18 @@ def _worker_settings(state: AgentState, provider: str, *, openai_flex: bool | No
           'provider': _opt('string', 'Configured provider key; defaults to the current chat provider.', ''),
           'model': _opt('string', 'Defaults to the current model or the selected provider’s default.', ''),
           'depends_on_job_id': _opt('string', 'Prerequisite Sandbox job ID (ordering only).', ''),
-          'max_steps': _opt('integer', 'Maximum model turns.', 48, minimum=1, maximum=200),
-          'max_tool_calls': _opt('integer', 'Maximum total tool calls.', 200, minimum=1, maximum=500),
-          'deadline_seconds': _opt('number', 'Cooperative session deadline in seconds.', 900, maximum=7200),
+          'max_steps': _opt('integer', 'Maximum model turns.', 48, minimum=1, maximum=2400),
+          'max_tool_calls': _opt('integer', 'Maximum total tool calls.', 200, minimum=1, maximum=10000),
+          'deadline_seconds': _opt('number', 'Cooperative session deadline in seconds.', 900, exclusiveMinimum=0, maximum=86400),
           'compact_trigger_kb': _opt('integer', 'History masking trigger in KiB; 0 disables.', 512, minimum=0, maximum=2047),
-          'keep_recent_steps': _opt('integer', 'Recent turns exempt from compaction.', 4, minimum=1, maximum=20),
+          'keep_recent_steps': _opt('integer', 'Recent turns exempt from compaction.', 1, minimum=0, maximum=20),
+          'compact_every_steps': _opt('integer', 'Periodic semantic compaction interval; 0 disables.', 8,
+                                      minimum=0, maximum=100),
+          'max_cost_usd': _opt('number', 'Estimated cost cap in USD; 0 defaults to $10 for runs over an hour.', 0,
+                               minimum=0, maximum=1000),
+          'max_stalled_epochs': _opt('integer', 'Pause after this many stalled epochs; 0 disables.', 3,
+                                     minimum=0, maximum=50),
+          'allow_overlap': _opt('boolean', 'Allow parallel jobs with overlapping write scopes.', True),
           'memory_mb': _opt('integer', 'VM memory in MiB.', 3072, minimum=1024, maximum=16384),
           'cpus': _opt('integer', 'Number of virtual CPUs.', 2, minimum=1, maximum=8),
           'allowed_write_globs': _opt('array', 'Allowed source-relative file-edit globs (supports **); empty allows all.',
@@ -142,16 +150,21 @@ def propose_sandbox_job(
     upstream: str | None = None, allow_unpublished: bool | None = None, exclude: list[str] | None = None,
     access: str | None = None, provider: str = '', model: str = '', depends_on_job_id: str = '', max_steps: int = 48,
     max_tool_calls: int = 200, deadline_seconds: float = 900.0, compact_trigger_kb: int = 512,
-    keep_recent_steps: int = 4, memory_mb: int = 3072, cpus: int = 2, allow_sensitive_names: bool = False,
+    keep_recent_steps: int = 1, memory_mb: int = 3072, cpus: int = 2, allow_sensitive_names: bool = False,
     include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES, openai_flex: bool | None = None,
     reasoning_effort: str | None = None, thinking_level: str | None = None,
     allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
+    compact_every_steps: int = 8, max_cost_usd: float = 0.0, max_stalled_epochs: int = 3, allow_overlap: bool = True,
 ) -> str:
     try:
         if type(compact_trigger_kb) is not int or not 0 <= compact_trigger_kb < 2048:
             raise ValueError('compact_trigger_kb must be an integer from 0 to 2047')
-        limits = SandboxLimits(max_steps, max_tool_calls, deadline_seconds, compact_trigger_kb * 1024,
-                               keep_recent_steps, memory_mb, cpus)
+        limits = SandboxLimits(
+            max_steps=max_steps, max_tool_calls=max_tool_calls, deadline_seconds=deadline_seconds,
+            compact_trigger_bytes=compact_trigger_kb * 1024, keep_recent_steps=keep_recent_steps,
+            memory_mb=memory_mb, cpus=cpus, compact_every_steps=compact_every_steps,
+            max_cost_usd=max_cost_usd, max_stalled_epochs=max_stalled_epochs, allow_overlap=allow_overlap,
+        )
         if not all(isinstance(value, str) for value in (provider, model, depends_on_job_id)):
             raise ValueError('provider, model, and depends_on_job_id must be strings')
         current = state.model_config
@@ -204,7 +217,7 @@ def sandbox_status(job_id: str = '', limit: int = 10) -> str:
         return 'Error: Could not read the Sandbox queue.'
 
 
-@tool(description='Cancel a queued Sandbox job or request a cooperative stop for an active job.',
+@tool(description='Cancel a queued or paused Sandbox job or request a cooperative stop for an active job.',
       params={'job_id': 'Exact Sandbox job ID.'})
 def sandbox_cancel(job_id: str) -> str:
     try:
@@ -217,6 +230,49 @@ def sandbox_cancel(job_id: str) -> str:
         return 'Error: Unknown Sandbox job.'
     except (OSError, sqlite3.Error, ValueError):
         return 'Error: Could not update the Sandbox queue.'
+
+
+@tool(description='Queue a live steering note for an approved, non-terminal Sandbox job. Do not include secrets.',
+      params={'job_id': 'Exact Sandbox job ID.',
+              'message': {'type': 'string', 'description': 'Steering note for the worker.',
+                          'minLength': 1, 'maxLength': 4000}})
+def sandbox_steer(job_id: str, message: str) -> str:
+    try:
+        path = default_queue_db_path()
+        if not path.is_file():
+            return 'Error: Unknown Sandbox job.'
+        if isinstance(message, str) and any(secret in message for secret in configured_credentials()):
+            return 'Error: Steering note contains a configured credential.'
+        return _json({'note': SandboxQueue(path).add_steering_note(job_id, message)})
+    except (SandboxQueueError, ValueError) as exc:
+        return f'Error: {exc}'
+    except (OSError, sqlite3.Error):
+        return 'Error: Could not update the Sandbox queue.'
+
+
+@tool(description=('Re-queue a paused Sandbox job with verified VM cleanup. The runner restores its latest checkpoint '
+                   'when available; omitted limits are unchanged.'),
+      params={'job_id': 'Exact Sandbox job ID.',
+              'extra_steps': _opt('integer', 'Additional model steps.', 0, minimum=0, maximum=2400),
+              'extra_deadline_seconds': _opt('number', 'Additional deadline seconds.', 0, minimum=0, maximum=86400),
+              'max_cost_usd': _opt('number', 'New total estimated cost cap in USD.', minimum=0, maximum=1000)})
+def sandbox_resume(job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
+                   max_cost_usd: float | None = None) -> str:
+    try:
+        path = default_queue_db_path()
+        if not path.is_file():
+            return 'Error: Unknown Sandbox job.'
+        job = SandboxQueue(path).resume_job(job_id, extra_steps=extra_steps,
+                                            extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd)
+    except (SandboxQueueError, ValueError) as exc:
+        return f'Error: {exc}'
+    except (OSError, sqlite3.Error):
+        return 'Error: Could not update the Sandbox queue.'
+    try:
+        runner = ensure_background_runner(path)
+    except Exception:  # noqa: BLE001 - the queue write already committed
+        runner = 'runner launch not confirmed; the job is queued'
+    return _json({'job': _status(job), 'note': runner})
 
 
 @tool(description='Inspect bounded, untrusted Sandbox review excerpts. Never apply the exported changes automatically.',

@@ -144,7 +144,8 @@ def test_provider_client_optional_settings(monkeypatch):
     assert applied == [ModelSettings(openai_flex=True)]
 
 
-def test_runner_configures_clients_from_two_arg_factory(tmp_path):
+def test_runner_configures_clients_from_two_arg_factory(tmp_path, monkeypatch):
+    monkeypatch.setattr('night_shifts.sandbox_runner.check_free_disk_bytes', lambda _: (True, 20 * 1024**3))
     repo = _fixture(tmp_path / 'repo')
     guest = _fixture(tmp_path / 'guest')
     profile = canonical({'version': 1, 'sources': [

@@ -37,7 +37,7 @@ def _bounded_paths(paths: object, remaining: int) -> tuple[list[str], int, bool]
 def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
     if type(max_patch_chars) is not int or not 1000 <= max_patch_chars <= 64_000:
         raise ValueError('max_patch_chars must be an integer from 1000 to 64000')
-    if job.status not in ('completed', 'cancelled', 'failed'):
+    if job.status not in ('completed', 'cancelled', 'failed', 'paused'):
         return {'review_available': False, 'note': 'Wait for the job to finish before reading its review bundle.'}
     review_dir = job.request.review_dir  # Enter through the no-follow reader before touching any child.
     profile = parse_profile(job.request.profile_json.encode('ascii'))

@@ -336,7 +336,7 @@ def test_sandbox_runner_midrun_halt_quarantines_and_destroys_vm(tmp_path: Path, 
         "_verified_preview",
         lambda profile, sha, **kw: {"preview_sha256": sha, "sources": []},
     )
-    monkeypatch.setattr(sr, "parse_profile", lambda raw: {"version": 1, "sources": []})
+    monkeypatch.setattr(sr, "check_free_disk_bytes", lambda _: (True, 20 * 1024**3))
     monkeypatch.setattr(sr, "_source_paths", lambda profile: {})
     monkeypatch.setattr(sr, "_check_output_paths", lambda *a, **kw: None)
 
@@ -420,7 +420,7 @@ def test_sandbox_runner_final_diff_halt_quarantines(tmp_path: Path, monkeypatch:
         "_verified_preview",
         lambda profile, sha, **kw: {"preview_sha256": sha, "sources": []},
     )
-    monkeypatch.setattr(sr, "parse_profile", lambda raw: {"version": 1, "sources": []})
+    monkeypatch.setattr(sr, "check_free_disk_bytes", lambda _: (True, 20 * 1024**3))
     monkeypatch.setattr(sr, "_source_paths", lambda profile: {})
     monkeypatch.setattr(sr, "_check_output_paths", lambda *a, **kw: None)
 

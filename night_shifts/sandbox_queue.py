@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,7 +26,7 @@ from night_shifts.sandbox_policy import (
     validate_sandbox_policy,
 )
 
-JobStatus = Literal["queued", "provisioning", "running", "completed", "failed", "cancelled"]
+JobStatus = Literal["queued", "provisioning", "running", "paused", "completed", "failed", "cancelled"]
 CleanupStatus = Literal["pending", "cleaned", "cleanup_failed", "unknown"]
 TerminalStatus = Literal["completed", "failed", "cancelled"]
 TerminalCleanup = Literal["cleaned", "cleanup_failed", "unknown"]
@@ -38,18 +38,19 @@ _RUNNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 _PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_SESSION_STATUSES = frozenset({
+PAUSE_SESSION_STATUSES = frozenset({"paused_quota", "paused_stall", "paused_budget", "paused_disk_low"})
+_SESSION_STATUSES = PAUSE_SESSION_STATUSES | frozenset({
     "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
     "policy_stopped", "budget_exceeded", "safety_halted",
 })
-_SCHEMA = """
+_JOBS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sandbox_jobs (
     job_id TEXT PRIMARY KEY,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
-    status TEXT NOT NULL CHECK(status IN ('queued','provisioning','running','completed','failed','cancelled')),
+    status TEXT NOT NULL CHECK(status IN ('queued','provisioning','running','paused','completed','failed','cancelled')),
     cleanup_status TEXT NOT NULL CHECK(cleanup_status IN ('pending','cleaned','cleanup_failed','unknown')),
     depends_on_job_id TEXT REFERENCES sandbox_jobs(job_id),
     profile_json TEXT NOT NULL,
@@ -74,10 +75,24 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     last_heartbeat_at REAL,
     session_status TEXT,
     error_code TEXT,
-    allow_sensitive_names INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1))
+    allow_sensitive_names INTEGER NOT NULL DEFAULT 0 CHECK(allow_sensitive_names IN (0,1)),
+    resume_count INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS sandbox_jobs_fifo ON sandbox_jobs(status, created_at);
-CREATE INDEX IF NOT EXISTS sandbox_jobs_deps ON sandbox_jobs(depends_on_job_id);
+"""
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS sandbox_jobs_fifo ON sandbox_jobs(status, created_at)",
+    "CREATE INDEX IF NOT EXISTS sandbox_jobs_deps ON sandbox_jobs(depends_on_job_id)",
+)
+_SCHEMA = _JOBS_SCHEMA + ";".join(_INDEXES) + ";" + """
+CREATE TABLE IF NOT EXISTS sandbox_steering_notes (
+    note_id INTEGER PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES sandbox_jobs(job_id),
+    message TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    delivered_at REAL
+);
+CREATE INDEX IF NOT EXISTS sandbox_steering_pending ON sandbox_steering_notes(job_id, note_id)
+WHERE delivered_at IS NULL;
 """
 
 
@@ -103,22 +118,35 @@ class SandboxLimits:
     max_tool_calls: int = 200
     deadline_seconds: float = 900.0
     compact_trigger_bytes: int = 512 * 1024
-    keep_recent_steps: int = 4
+    keep_recent_steps: int = 1
     memory_mb: int = 4096
     cpus: int = 2
+    compact_every_steps: int = 8
+    max_cost_usd: float = 0.0
+    max_stalled_epochs: int = 3
+    allow_overlap: bool = True
 
     def __post_init__(self) -> None:
         for name, value, low, high in (
-            ("max_steps", self.max_steps, 1, 200), ("max_tool_calls", self.max_tool_calls, 1, 500),
-            ("keep_recent_steps", self.keep_recent_steps, 1, 20), ("memory_mb", self.memory_mb, 1024, 16384),
-            ("cpus", self.cpus, 1, 8),
+            ("max_steps", self.max_steps, 1, 2400), ("max_tool_calls", self.max_tool_calls, 1, 10000),
+            ("keep_recent_steps", self.keep_recent_steps, 0, 20), ("memory_mb", self.memory_mb, 1024, 16384),
+            ("cpus", self.cpus, 1, 8), ("compact_every_steps", self.compact_every_steps, 0, 100),
+            ("max_stalled_epochs", self.max_stalled_epochs, 0, 50),
         ):
             _bounded_int(value, low, high, name)
-        if type(self.deadline_seconds) not in (int, float) or not 0 < self.deadline_seconds <= 7200:
-            raise ValueError("deadline_seconds must be positive and at most 7200")
+        if type(self.deadline_seconds) not in (int, float) or not 0 < self.deadline_seconds <= 86400:
+            raise ValueError("deadline_seconds must be positive and at most 86400")
+        if type(self.max_cost_usd) not in (int, float) or not 0 <= self.max_cost_usd <= 1000:
+            raise ValueError("max_cost_usd must be from 0 to 1000")
+        if type(self.allow_overlap) is not bool:
+            raise ValueError("allow_overlap must be a boolean")
         trigger = self.compact_trigger_bytes
         if type(trigger) is not int or (trigger != 0 and not 32 * 1024 <= trigger < 2 * 1024 * 1024):
             raise ValueError("compact_trigger_bytes must be zero or at least 32 KiB and below 2 MiB")
+
+    def with_default_run_budget(self) -> SandboxLimits:
+        """Choose a cost cap for a new proposal without changing old persisted limits."""
+        return replace(self, max_cost_usd=10.0) if self.deadline_seconds > 3600 and self.max_cost_usd == 0 else self
 
 
 @dataclass(frozen=True)
@@ -165,6 +193,7 @@ class SandboxJob:
     last_heartbeat_at: float | None
     session_status: str | None
     error_code: str | None
+    resume_count: int = 0
 
 
 def _json(value: object) -> str:
@@ -213,6 +242,7 @@ def _job(row: sqlite3.Row) -> SandboxJob:
         lease_expires_at=row["lease_expires_at"], sandbox_id=row["sandbox_id"], vm_id=row["vm_id"],
         steps=row["steps"], tool_calls=row["tool_calls"], compactions=row["compactions"],
         last_heartbeat_at=row["last_heartbeat_at"], session_status=row["session_status"], error_code=row["error_code"],
+        resume_count=row["resume_count"] if "resume_count" in columns else 0,
     )
 
 
@@ -228,7 +258,11 @@ class SandboxQueue:
         with closing(self._connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
-        with self._write() as db:
+        # A legacy CHECK constraint cannot be widened with ALTER COLUMN. Rebuild
+        # under one write lock, preserving rowids (FIFO tie-breaking) and foreign keys.
+        with closing(self._connect()) as db, db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("BEGIN IMMEDIATE")
             columns = {row['name'] for row in db.execute('PRAGMA table_info(sandbox_jobs)')}
             if 'allow_sensitive_names' not in columns:
                 db.execute('ALTER TABLE sandbox_jobs ADD COLUMN allow_sensitive_names '
@@ -237,6 +271,19 @@ class SandboxQueue:
                 db.execute("ALTER TABLE sandbox_jobs ADD COLUMN model_settings_json TEXT NOT NULL DEFAULT '{}'")
             if 'policy_json' not in columns:
                 db.execute("ALTER TABLE sandbox_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
+            if 'resume_count' not in columns:
+                db.execute("ALTER TABLE sandbox_jobs ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0")
+            schema = db.execute("SELECT sql FROM sqlite_master WHERE name='sandbox_jobs'").fetchone()[0]
+            if "'paused'" not in schema:
+                db.execute(_JOBS_SCHEMA.replace("IF NOT EXISTS sandbox_jobs (", "sandbox_jobs_new (", 1))
+                names = ",".join(row["name"] for row in db.execute("PRAGMA table_info(sandbox_jobs_new)"))
+                db.execute(f"INSERT INTO sandbox_jobs_new (rowid,{names}) SELECT rowid,{names} FROM sandbox_jobs")
+                db.execute("DROP TABLE sandbox_jobs")
+                db.execute("ALTER TABLE sandbox_jobs_new RENAME TO sandbox_jobs")
+                for index in _INDEXES:
+                    db.execute(index)
+                if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise SandboxQueueError("could not migrate sandbox job references")
 
     def _connect(self) -> sqlite3.Connection:
         location = self.path.as_uri() + '?mode=ro' if self.read_only else str(self.path)
@@ -368,10 +415,6 @@ class SandboxQueue:
             active = [_job(row).request for row in rows]
             memory = max_total_memory_mb - sum(job.limits.memory_mb for job in active)
             cpus = max_total_cpus - sum(job.limits.cpus for job in active)
-            try:
-                scopes = [(job.policy, parse_profile(job.profile_json.encode('ascii')).sources) for job in active]
-            except (PreviewError, ValueError):
-                return None  # An invalid active snapshot cannot prove disjointness.
             eligible = db.execute(
                 """SELECT j.* FROM sandbox_jobs AS j LEFT JOIN sandbox_jobs AS d
                    ON j.depends_on_job_id=d.job_id WHERE j.status='queued' AND j.cancellation_requested=0
@@ -383,13 +426,17 @@ class SandboxQueue:
                 request = job.request
                 if request.limits.memory_mb > memory or request.limits.cpus > cpus:
                     continue
-                if scopes:
+                strict_pairs = [other for other in active
+                                if not (request.limits.allow_overlap and other.limits.allow_overlap)]
+                if strict_pairs:
                     try:
                         sources = parse_profile(request.profile_json.encode('ascii')).sources
+                        if any(policies_may_overlap(
+                            request.policy, sources, other.policy, parse_profile(other.profile_json.encode('ascii')).sources,
+                        ) for other in strict_pairs):
+                            continue
                     except (PreviewError, ValueError):
-                        continue  # Let the runner handle invalid profiles when idle.
-                    if any(policies_may_overlap(request.policy, sources, policy, other) for policy, other in scopes):
-                        continue
+                        continue  # Invalid snapshots cannot prove disjointness.
                 db.execute(
                     """UPDATE sandbox_jobs SET status='provisioning', runner_id=?, started_at=?, updated_at=?,
                        last_heartbeat_at=?, lease_expires_at=? WHERE job_id=?""",
@@ -408,7 +455,7 @@ class SandboxQueue:
                    cleanup_status=CASE cancellation_requested WHEN 1 THEN 'cleaned' ELSE 'pending' END,
                    finished_at=CASE cancellation_requested WHEN 1 THEN ? ELSE NULL END,
                    updated_at=?, started_at=NULL, runner_id=NULL, last_heartbeat_at=NULL, lease_expires_at=NULL,
-                   steps=0, tool_calls=0, compactions=0, error_code=NULL, session_status=NULL
+                   error_code=NULL, session_status=NULL
                    WHERE job_id=? AND runner_id=? AND status='provisioning' AND cleanup_status='pending'
                    AND lease_expires_at>? AND sandbox_id IS NULL AND vm_id IS NULL""",
                 (now, now, job_id, runner_id, now),
@@ -419,8 +466,8 @@ class SandboxQueue:
     def renew_lease(self, job_id: str, runner_id: str, *, lease_seconds: int = 120, steps: int | None = None,
                     tool_calls: int | None = None, compactions: int | None = None) -> None:
         _bounded_int(lease_seconds, 1, 3600, "lease_seconds")
-        for name, value, maximum in (("steps", steps, 200), ("tool_calls", tool_calls, 500),
-                                     ("compactions", compactions, 16)):
+        for name, value, maximum in (("steps", steps, 2400), ("tool_calls", tool_calls, 10000),
+                                     ("compactions", compactions, 10000)):
             if value is not None:
                 _bounded_int(value, 0, maximum, name)
         with self._write() as db:
@@ -450,10 +497,10 @@ class SandboxQueue:
             now = time.time()
             db.execute(
                 """UPDATE sandbox_jobs SET cancellation_requested=1, updated_at=?,
-                   status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,
-                   cleanup_status=CASE WHEN status='queued' THEN 'cleaned' ELSE cleanup_status END,
-                   finished_at=CASE WHEN status='queued' THEN ? ELSE finished_at END
-                   WHERE job_id=? AND status IN ('queued','provisioning','running')""", (now, now, job_id),
+                   status=CASE WHEN status IN ('queued','paused') THEN 'cancelled' ELSE status END,
+                   cleanup_status=CASE WHEN status IN ('queued','paused') THEN 'cleaned' ELSE cleanup_status END,
+                   finished_at=CASE WHEN status IN ('queued','paused') THEN ? ELSE finished_at END
+                   WHERE job_id=? AND status IN ('queued','paused','provisioning','running')""", (now, now, job_id),
             )
             self._resolve_dependencies(db, now)
             return self._required(db, job_id)
@@ -467,6 +514,70 @@ class SandboxQueue:
             if row is None:
                 raise SandboxQueueError("sandbox runner no longer owns the job lease")
             return bool(row["cancellation_requested"])
+
+    def add_steering_note(self, job_id: str, message: str) -> dict[str, Any]:
+        if not isinstance(message, str) or not message.strip() or len(message) > 4000:
+            raise ValueError("steering message must be nonempty and at most 4000 characters")
+        try:
+            message.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("steering message must be valid UTF-8") from None
+        with self._write() as db:
+            if self._required(db, job_id).status in ("completed", "failed", "cancelled"):
+                raise SandboxQueueError("cannot steer a terminal sandbox job")
+            now = time.time()
+            note = db.execute("INSERT INTO sandbox_steering_notes(job_id,message,created_at) VALUES (?,?,?)",
+                              (job_id, message, now))
+            return {"job_id": job_id, "note_id": note.lastrowid, "created_at": now}
+
+    def drain_steering_notes(self, job_id: str) -> list[str]:
+        with self._write() as db:
+            self._required(db, job_id)
+            rows = db.execute(
+                "UPDATE sandbox_steering_notes SET delivered_at=? WHERE job_id=? AND delivered_at IS NULL "
+                "RETURNING note_id, message", (time.time(), job_id),
+            ).fetchall()
+            return [row["message"] for row in sorted(rows, key=lambda row: row["note_id"])]
+
+    def pause_job(self, job_id: str, runner_id: str, *, cleanup_status: TerminalCleanup,
+                  session_status: str, error_code: str | None = None) -> SandboxJob:
+        if cleanup_status != "cleaned" or session_status not in PAUSE_SESSION_STATUSES:
+            raise ValueError("expected verified cleanup and a pause session status")
+        if error_code is not None and not _CODE.fullmatch(error_code):
+            raise ValueError("expected a short error code, not exception or tool text")
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET status=CASE cancellation_requested WHEN 1 THEN 'cancelled' ELSE 'paused' END,
+                   cleanup_status='cleaned', updated_at=?, finished_at=CASE cancellation_requested WHEN 1 THEN ? END,
+                   session_status=CASE cancellation_requested WHEN 1 THEN 'cancelled' ELSE ? END,
+                   error_code=CASE cancellation_requested WHEN 0 THEN ? END, lease_expires_at=NULL
+                   WHERE job_id=? AND runner_id=? AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                (now, now, session_status, error_code, job_id, runner_id, now),
+            ))
+            self._resolve_dependencies(db, now)
+            return self._required(db, job_id)
+
+    def resume_job(self, job_id: str, *, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
+                   max_cost_usd: float | None = None) -> SandboxJob:
+        _bounded_int(extra_steps, 0, 2400, "extra_steps")
+        if type(extra_deadline_seconds) not in (int, float) or not 0 <= extra_deadline_seconds <= 86400:
+            raise ValueError("extra_deadline_seconds must be from 0 to 86400")
+        with self._write() as db:
+            job = self._required(db, job_id)
+            if job.status != "paused" or job.cleanup_status != "cleaned":
+                raise SandboxQueueError("only a paused job with verified cleanup can be resumed")
+            limits = job.request.limits
+            limits = replace(limits, max_steps=limits.max_steps + extra_steps,
+                             deadline_seconds=limits.deadline_seconds + extra_deadline_seconds,
+                             max_cost_usd=limits.max_cost_usd if max_cost_usd is None else max_cost_usd)
+            db.execute(
+                """UPDATE sandbox_jobs SET status='queued', cleanup_status='pending', updated_at=?, limits_json=?,
+                   resume_count=resume_count+1, started_at=NULL, finished_at=NULL, runner_id=NULL, last_heartbeat_at=NULL,
+                   lease_expires_at=NULL, sandbox_id=NULL, vm_id=NULL, session_status=NULL, error_code=NULL WHERE job_id=?""",
+                (time.time(), _json(asdict(limits)), job_id),
+            )
+            return self._required(db, job_id)
 
     def complete_job(self, job_id: str, runner_id: str, *, status: TerminalStatus, cleanup_status: TerminalCleanup,
                      session_status: str | None = None, error_code: str | None = None) -> SandboxJob:

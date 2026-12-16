@@ -84,7 +84,12 @@ other Gate A/B/C VMs. Keep unknown receipts and runner artifacts for diagnosis.
   Exclude sensitive files; filename checks are not a secret scan. An explicit
   filename override is bound to the reviewed snapshot and shown in F9.
 - `sandbox_status` reports progress and cleanup state. `sandbox_cancel` cancels
-  a queued job or requests a cooperative stop for a running one.
+  a queued or paused job or requests a cooperative stop for a running one.
+- `sandbox_steer(job_id, message)` queues a note for an approved job. The
+  worker consumes pending notes at a steering boundary. Do not include secrets.
+- `sandbox_resume(job_id, extra_steps?, extra_deadline_seconds?, max_cost_usd?)`
+  re-queues a paused job after verified VM cleanup and requests supervisor
+  startup. It does not retry an uncertain VM.
 - `sandbox_review` shows bounded excerpts and file lists from completed or
   partial review bundles. Guest text and patches are untrusted; submitting or
   reviewing a job never applies a patch to your checkout. The tools redact
@@ -111,3 +116,29 @@ The detached supervisor exits if cleanup holds the queue. After the operator
 reconciles that exact job, run `python -m night_shifts.sandbox_runner serve`
 against the same database to resume already queued jobs. Neither the chat tools
 nor the supervisor reconciles or retries an uncertain VM automatically.
+
+### Long-horizon runs
+
+Proposals support up to 86,400 seconds, 2,400 model steps, and 10,000 tool
+calls. For new runs longer than an hour, an omitted or zero `max_cost_usd`
+becomes a $10 estimated-cost cap. When capacity permits, jobs can run in
+parallel even if their write scopes overlap. Set `allow_overlap=false` on
+one job to serialize it against overlapping scopes. The jobs still edit
+independent guest workspaces; applying their exports remains an F9 approval.
+
+At Gate C epoch boundaries, the runner saves the continuation metadata and
+validated guest changes in `<review_dir>/checkpoints`, retaining five epochs.
+Quota, stall, budget, and low-disk pauses release their VMs. After fixing the
+pause cause, resume boots a fresh VM from the same approved preview and verifies
+that its replayed changes match the latest published checkpoint before calling
+the model. Work since the last checkpoint may need to be redone. If no epoch
+was published (for example, a pre-start disk pause), resume starts from the
+approved snapshot. Older Gate C versions can still run compatible jobs but
+lack the new epoch, steering, and budget hooks.
+
+Windows runners request that the host stay awake while jobs are active. The
+runner checks for at least 15 GiB of free space before starting and at epoch
+checkpoints on the work and review volumes and, by default, the broker install
+volume. If the broker's protected VM storage is on a different volume, set
+`AI_AGENT_SANDBOX_STORAGE_ROOT` to that location (for example,
+`D:\AiAgentSandbox`) in the supervisor's environment.

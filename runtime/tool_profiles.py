@@ -61,6 +61,8 @@ _PROFILE_TOOLS: dict[AgentProfile, tuple[str, ...]] = {
         "propose_sandbox_apply",
         "sandbox_status",
         "sandbox_cancel",
+        "sandbox_steer",
+        "sandbox_resume",
         "sandbox_review",
         "run_elevated_shell_command",
     ),

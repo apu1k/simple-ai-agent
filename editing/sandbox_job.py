@@ -169,10 +169,18 @@ def _check_task(task_prompt: str) -> None:
 
 def prepare_sandbox_job(
     display_path: Path, profile: Profile, *, provider: str, model: str, task_prompt: str,
-    limits: SandboxLimits, depends_on_job_id: str | None = None, allow_sensitive_names: bool = False,
+    limits: SandboxLimits | None = None, depends_on_job_id: str | None = None, allow_sensitive_names: bool = False,
     model_settings: dict[str, Any] | None = None,
     allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
+    max_steps: int | None = None, max_tool_calls: int | None = None, deadline_seconds: float | None = None,
+    keep_recent_steps: int | None = None, compact_every_steps: int | None = None, max_cost_usd: float | None = None,
+    max_stalled_epochs: int | None = None, allow_overlap: bool | None = None,
 ) -> tuple[Path, SandboxJobPlan, str]:
+    overrides = {'max_steps': max_steps, 'max_tool_calls': max_tool_calls, 'deadline_seconds': deadline_seconds,
+                     'keep_recent_steps': keep_recent_steps, 'compact_every_steps': compact_every_steps,
+                     'max_cost_usd': max_cost_usd, 'max_stalled_epochs': max_stalled_epochs, 'allow_overlap': allow_overlap}
+    limits = replace(limits or SandboxLimits(), **{key: value for key, value in overrides.items() if value is not None})
+    limits = limits.with_default_run_budget()
     model = _target(provider, model)
     _check_task(task_prompt)
     if type(allow_sensitive_names) is not bool:
@@ -285,8 +293,12 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
         job_root = runs_root / plan.job_id
         if os.path.lexists(job_root):
             raise ValueError('Job output directory already exists')
-        limits = SandboxLimits(plan.max_steps, plan.max_tool_calls, plan.deadline_seconds,
-                               plan.compact_trigger_bytes, plan.keep_recent_steps, plan.memory_mb, plan.cpus)
+        limits = SandboxLimits(
+            max_steps=plan.max_steps, max_tool_calls=plan.max_tool_calls, deadline_seconds=plan.deadline_seconds,
+            compact_trigger_bytes=plan.compact_trigger_bytes, keep_recent_steps=plan.keep_recent_steps,
+            memory_mb=plan.memory_mb, cpus=plan.cpus, compact_every_steps=plan.compact_every_steps,
+            max_cost_usd=plan.max_cost_usd, max_stalled_epochs=plan.max_stalled_epochs, allow_overlap=plan.allow_overlap,
+        )
         job = SandboxQueue(db_path).enqueue(ApprovedSandboxJob(
             profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
             model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',

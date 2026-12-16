@@ -153,18 +153,19 @@ def test_duplicate_keys_and_large_task_are_rejected(tmp_path: Path) -> None:
 
 
 def _scoped_request(root: Path, name: str, scope: str, *, repo: str = 'repo', memory: int = 4096,
-                    cpus: int = 2, depends_on: str | None = None) -> ApprovedSandboxJob:
+                    cpus: int = 2, depends_on: str | None = None, allow_overlap: bool = True) -> ApprovedSandboxJob:
     profile = json.dumps({'version': 1, 'sources': [
         {'name': 'code', 'path': str(root / repo), 'access': 'writable', 'kind': 'folder'},
     ]})
     return replace(_request(root, name, depends_on=depends_on), profile_json=profile,
-                   policy=SandboxPolicy((scope,)), limits=SandboxLimits(memory_mb=memory, cpus=cpus))
+                   policy=SandboxPolicy((scope,)),
+                   limits=SandboxLimits(memory_mb=memory, cpus=cpus, allow_overlap=allow_overlap))
 
 
 def test_parallel_fifo_skips_overlap_capacity_and_dependencies(tmp_path: Path) -> None:
     queue = SandboxQueue(tmp_path / 'queue.db')
     first = queue.enqueue(_scoped_request(tmp_path, 'first', 'core/**'))
-    queue.enqueue(_scoped_request(tmp_path, 'conflict', 'core/tests/**'))
+    queue.enqueue(_scoped_request(tmp_path, 'conflict', 'core/tests/**', allow_overlap=False))
     queue.enqueue(_scoped_request(tmp_path, 'memory', 'docs/**', memory=8192))
     queue.enqueue(_scoped_request(tmp_path, 'cpu', 'docs/**', cpus=3))
     queue.enqueue(_scoped_request(tmp_path, 'dependency', 'docs/**', depends_on=first.job_id))
@@ -191,7 +192,7 @@ def test_parallel_atomic_claim_uses_scope_under_contention(tmp_path: Path) -> No
     db = tmp_path / 'queue.db'
     queue = SandboxQueue(db)
     first = queue.enqueue(_scoped_request(tmp_path, 'first', 'src/**'))
-    queue.enqueue(_scoped_request(tmp_path, 'overlap', 'src/sub/**'))
+    queue.enqueue(_scoped_request(tmp_path, 'overlap', 'src/sub/**', allow_overlap=False))
     second = queue.enqueue(_scoped_request(tmp_path, 'second', 'tests/**'))
     gate = Barrier(2, timeout=5)
 

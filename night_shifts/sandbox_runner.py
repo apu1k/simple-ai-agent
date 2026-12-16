@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import inspect
 import json
 import os
 import sys
@@ -15,10 +16,11 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Protocol, Self
+from typing import Any, Literal, Protocol, Self
 
 from editing.model import validate_worker_model_settings
 from llm.base import LLMClient
+from night_shifts.backends.hyperv_socket import FramedSocketTransport
 from night_shifts.gate_b_iso import build_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import Profile, parse_profile
@@ -35,7 +37,16 @@ from night_shifts.sandbox_broker_client import (
     BrokerRejected,
     SandboxBrokerClient,
 )
+from night_shifts.sandbox_checkpoints import (
+    WindowsSleepInhibitor,
+    check_free_disk_bytes,
+    load_latest_checkpoint,
+    replay_checkpoint_into_guest,
+    save_epoch_checkpoint,
+    verify_export_sources,
+)
 from night_shifts.sandbox_queue import (
+    PAUSE_SESSION_STATUSES,
     ApprovedSandboxJob,
     SandboxJob,
     SandboxLimits,
@@ -70,6 +81,31 @@ class RunnerBroker(Protocol):
 
 
 ClientFactory = Callable[[str, str], LLMClient]
+_RunStatus = TerminalStatus | Literal["paused"]
+
+
+def _broker_job_id(job: SandboxJob) -> str:
+    # The broker permanently fences a registered job ID, even after destroy.
+    # Reconcile must target the same attempt ID if the resumed VM is uncertain.
+    return f"{job.job_id}-r{job.resume_count}" if job.resume_count else job.job_id
+
+
+class _DiskPause(RuntimeError):
+    """Unwind an epoch callback after saving its checkpoint on low disk space."""
+
+
+def _broker_storage_root(broker: RunnerBroker) -> Path | None:
+    # The broker's config and VM storage directories are SYSTEM-only.
+    # With a split deployment, the operator can name the VM volume separately
+    # from the (always checked) runs/work volumes, without needing elevation.
+    override = os.environ.get("AI_AGENT_SANDBOX_STORAGE_ROOT")
+    if override:
+        path = Path(override).expanduser().absolute()
+    elif isinstance(broker, SandboxBrokerClient):
+        path = broker.root
+    else:
+        return None
+    return Path(path.anchor) if sys.platform == "win32" else path
 
 
 def _configure_worker_client(client: LLMClient, model_settings: dict[str, Any] | None) -> LLMClient:
@@ -177,9 +213,9 @@ class SandboxRunner:
         self.runner_id = runner_id or f"pid-{os.getpid()}-{uuid.uuid4().hex}"
         self.lock_file = queue.path.resolve().with_name(queue.path.name + ".runner.lock")
 
-    def _run_job(self, job: SandboxJob, lease: _Lease) -> tuple[TerminalStatus, TerminalCleanup, str | None, str | None]:
+    def _run_job(self, job: SandboxJob, lease: _Lease) -> tuple[_RunStatus, TerminalCleanup, str | None, str | None]:
         request = job.request
-        status: TerminalStatus = "failed"
+        status: _RunStatus = "failed"
         cleanup: TerminalCleanup = "cleaned"
         session_status = None
         error_code: str | None = "workspace_validation_failed"
@@ -191,9 +227,28 @@ class SandboxRunner:
             profile = parse_profile(request.profile_json.encode("ascii"))
             work, review = request.work_root.resolve(), request.review_dir.resolve()
             _check_output_paths(_source_paths(profile), work, review)
-            if review.exists():
+            if os.path.lexists(request.review_dir) and (review != request.review_dir or not review.is_dir()):
+                raise SandboxQueueError("unsafe review directory")
+            error_code = "checkpoint_load_failed"
+            checkpoint = load_latest_checkpoint(review)
+            if review.exists() and not job.resume_count and checkpoint is None:
                 raise SandboxQueueError("review directory already exists")
+            writable = {source.name: source.kind for source in profile.sources if source.access == "writable"}
+            if checkpoint is not None and checkpoint["exported"] is not None:
+                verify_export_sources(checkpoint["exported"], writable)
+            error_code = "workspace_validation_failed"
             preview = _verified_preview(profile, request.preview_sha256, allow_sensitive_names=request.allow_sensitive_names)
+            error_code = "disk_guard_failed"
+            storage = _broker_storage_root(self.broker)
+            disk_paths = {work, review}
+            if storage is not None:
+                disk_paths.add(storage)
+
+            def disk_has_space() -> bool:
+                return all(check_free_disk_bytes(path)[0] for path in disk_paths)
+
+            if not disk_has_space():
+                return "paused", "cleaned", "paused_disk_low", None
             work.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f"{job.job_id}-", dir=work, ignore_cleanup_errors=True) as name:
                 root = Path(name)
@@ -218,21 +273,83 @@ class SandboxRunner:
                         )
                     except Exception:  # noqa: BLE001
                         watcher = None
+                epoch = checkpoint["epoch"] if checkpoint is not None else 0
+                disk_low = False
+                active_transport: FramedSocketTransport | None = None
+                checkpoint_failed = False
+
+                def on_epoch_checkpoint(metadata: dict[str, Any]) -> None:
+                    nonlocal epoch, disk_low, checkpoint_failed, error_code
+                    assert active_transport is not None
+                    error_code = "checkpoint_save_failed"
+                    checkpoint_failed = True
+                    lease.cancellation_requested()  # Verify we still hold the lease before publishing.
+                    exported = active_transport.request_json({"op": "export_results"}, timeout_seconds=120.0)
+                    if not exported.get("ok"):
+                        raise SandboxQueueError("checkpoint export failed")
+                    verify_export_sources(exported["data"], writable)
+                    save_epoch_checkpoint(review, epoch=epoch + 1, metadata=metadata, exported=exported["data"])
+                    epoch += 1
+                    disk_low = not disk_has_space()
+                    checkpoint_failed = False
+                    error_code = "workspace_session_failed"
+                    if disk_low:
+                        raise _DiskPause
+
+                def stop_requested() -> bool:
+                    return lease.cancellation_requested() or disk_low or checkpoint_failed
+
+                optional = {
+                    "compact_every_steps": limits.compact_every_steps,
+                    "max_cost_usd": limits.max_cost_usd,
+                    "max_stalled_epochs": limits.max_stalled_epochs,
+                    "initial_checkpoint": checkpoint["metadata"] if checkpoint is not None else None,
+                    "on_epoch_checkpoint": on_epoch_checkpoint,
+                    "drain_steering_notes": lambda: self.queue.drain_steering_notes(job.job_id),
+                    "model_name": request.model,
+                }
+                supported = inspect.signature(make_gate_c_session).parameters
+                if limits.max_cost_usd and "max_cost_usd" not in supported:
+                    error_code = "gate_c_budget_unsupported"
+                    raise SandboxQueueError("installed Gate C cannot enforce the approved budget")
                 session = make_gate_c_session(
                     client=client, task_prompt=request.task_prompt,
                     max_steps=limits.max_steps, max_tool_calls=limits.max_tool_calls,
                     deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
-                    keep_recent_steps=limits.keep_recent_steps, cancellation_requested=lease.cancellation_requested,
+                    keep_recent_steps=limits.keep_recent_steps, cancellation_requested=stop_requested,
                     on_progress=lease.progress, policy=request.policy,
                     on_turn=watcher.on_turn if watcher is not None else None,
                     halt_requested=watcher.halt_requested if watcher is not None else None,
+                    **{key: value for key, value in optional.items() if key in supported},
                 )
+
+                def run_session(transport: FramedSocketTransport, hello: dict[str, Any]) -> dict[str, Any] | None:
+                    nonlocal active_transport, error_code
+                    active_transport = transport
+                    try:
+                        if checkpoint is not None:
+                            error_code = "checkpoint_replay_failed"
+                            replay_checkpoint_into_guest(transport, checkpoint)
+                            error_code = "workspace_session_failed"
+                        output = session(transport, hello)
+                    except (_DiskPause, GateCError):
+                        if not disk_low:
+                            raise
+                        output = None
+                    finally:
+                        active_transport = None
+                    if checkpoint_failed:
+                        raise SandboxQueueError("checkpoint could not be saved")
+                    if disk_low and (output or {}).get("status") != "safety_halted":
+                        return {**(output or {}), "status": "paused_disk_low"}
+                    return output
+
                 if lease.cancellation_requested():
                     return "cancelled", "cleaned", None, None
                 error_code = "vm_start_unconfirmed"
                 cleanup = "unknown"
                 try:
-                    started = self.broker.start_vm(job.job_id, iso_path, memory_mb=limits.memory_mb,
+                    started = self.broker.start_vm(_broker_job_id(job), iso_path, memory_mb=limits.memory_mb,
                                                    cpus=limits.cpus, iso_sha256=iso_info["iso_sha256"])
                 except BrokerRejected as exc:
                     if exc.error_code in {"invalid_media", "broker_busy"}:
@@ -245,7 +362,8 @@ class SandboxRunner:
                 error_code = "workspace_session_failed"
                 result = run_attached_workspace_session(
                     job_id=job.job_id, sandbox_id=sandbox_id, vm_id=vm_id, profile=profile, iso_info=iso_info,
-                    review_dir=review, transport_factory=self.transport_factory, session_fn=session,
+                    review_dir=review, transport_factory=self.transport_factory, session_fn=run_session,
+                    allow_existing_review=True,
                 )
                 output = result.session_output or {}
                 session_status = output.get("status")
@@ -283,6 +401,8 @@ class SandboxRunner:
                         status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
                     else:
                         status, error_code = "completed", None
+                elif session_status in PAUSE_SESSION_STATUSES:
+                    status, error_code = "paused", None
                 elif session_status == "cancelled":
                     status, error_code = "cancelled", None
                 else:
@@ -304,7 +424,7 @@ class SandboxRunner:
             if watcher is not None:
                 try:
                     watcher.close()
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001, S110 - cleanup must continue even if the watcher fails
                     pass
             if sandbox_id is not None:
                 try:
@@ -314,7 +434,7 @@ class SandboxRunner:
                     cleanup, error_code = "unknown", "vm_cleanup_unconfirmed"
                 except Exception:  # noqa: BLE001 - any unverified cleanup places a hold
                     cleanup, error_code = "cleanup_failed", "vm_cleanup_failed"
-        if cleanup != "cleaned" and status == "completed":
+        if cleanup != "cleaned" and status in ("completed", "paused"):
             status = "failed"
         return status, cleanup, session_status, error_code
 
@@ -328,13 +448,17 @@ class SandboxRunner:
             )
 
     def _execute(self, job: SandboxJob) -> SandboxJob:
-        with _Lease(self.queue, job, self.runner_id, self.lease_seconds) as lease:
+        with WindowsSleepInhibitor(), _Lease(self.queue, job, self.runner_id, self.lease_seconds) as lease:
             status, cleanup, session_status, code = self._run_job(job, lease)
         if self.max_concurrent > 1 and code == "broker_busy" and cleanup == "cleaned":
             with self._claim_lock:
                 # Prevent a hot retry loop against the legacy single-slot broker.
                 self._retry_after = time.monotonic() + self.poll_interval
                 return self.queue.requeue_busy_job(job.job_id, self.runner_id)
+        if status == "paused":
+            assert session_status is not None
+            return self.queue.pause_job(job.job_id, self.runner_id, cleanup_status=cleanup,
+                                        session_status=session_status, error_code=code)
         completed = self.queue.complete_job(job.job_id, self.runner_id, status=status, cleanup_status=cleanup,
                                             session_status=session_status, error_code=code)
         try:
@@ -407,7 +531,7 @@ class SandboxRunner:
                 "unknown", "cleanup_failed",
             ):
                 raise SandboxQueueError("no uncertain cleanup for this job")
-            self.broker.reconcile(job_id)
+            self.broker.reconcile(_broker_job_id(job))
             return self.queue.record_verified_cleanup(job_id)
 
 
@@ -419,7 +543,8 @@ def _status(job: SandboxJob) -> dict[str, Any]:
             "compactions": job.compactions, "created_at": job.created_at, "started_at": job.started_at,
             "finished_at": job.finished_at, "cancellation_requested": job.cancellation_requested,
             "last_heartbeat_at": job.last_heartbeat_at, "session_status": job.session_status, "error_code": job.error_code,
-            "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id}
+            "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id,
+            "resume_count": job.resume_count}
 
 
 def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
@@ -438,8 +563,10 @@ def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
         work_root=work, review_dir=review, preview_summary_json=canonical(summary).decode("ascii"),
         depends_on_job_id=args.depends_on, limits=SandboxLimits(
             max_steps=args.max_steps, max_tool_calls=args.max_tool_calls, deadline_seconds=args.deadline_seconds,
-            memory_mb=args.memory_mb, cpus=args.cpus,
-        ),
+            memory_mb=args.memory_mb, cpus=args.cpus, keep_recent_steps=args.keep_recent_steps,
+            compact_every_steps=args.compact_every_steps, max_cost_usd=args.max_cost_usd,
+            max_stalled_epochs=args.max_stalled_epochs, allow_overlap=args.allow_overlap,
+        ).with_default_run_budget(),
     ))
 
 
@@ -458,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
     enqueue.add_argument("--max-steps", type=int, default=defaults.max_steps)
     enqueue.add_argument("--max-tool-calls", type=int, default=defaults.max_tool_calls)
     enqueue.add_argument("--deadline-seconds", type=float, default=defaults.deadline_seconds)
+    enqueue.add_argument("--keep-recent-steps", type=int, default=defaults.keep_recent_steps)
+    enqueue.add_argument("--compact-every-steps", type=int, default=defaults.compact_every_steps)
+    enqueue.add_argument("--max-cost-usd", type=float, default=defaults.max_cost_usd)
+    enqueue.add_argument("--max-stalled-epochs", type=int, default=defaults.max_stalled_epochs)
+    enqueue.add_argument("--allow-overlap", action=argparse.BooleanOptionalAction, default=defaults.allow_overlap)
     enqueue.add_argument("--cpus", type=int, default=defaults.cpus)
     enqueue.add_argument("--memory-mb", type=int, default=defaults.memory_mb)
     serve = commands.add_parser("serve", help="run a supervisor independent of chat")

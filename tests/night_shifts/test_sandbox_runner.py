@@ -33,6 +33,12 @@ _SBX = "2" * 32
 _VM = "11111111-2222-3333-4444-555555555555"
 
 
+@pytest.fixture(autouse=True)
+def _sufficient_disk_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise lifecycle code independently of the test host's disk capacity.
+    monkeypatch.setattr(sandbox_runner, "check_free_disk_bytes", lambda _: (True, 20 * 1024**3))
+
+
 class FakeBroker:
     def __init__(self) -> None:
         self.events: list[tuple[str, str]] = []
