@@ -26,7 +26,7 @@ from night_shifts.sandbox_compaction import (
     collect_ground_truth,
     estimate_cost_usd,
     fallback_checkpoint,
-    generate_semantic_checkpoint,
+    generate_semantic_checkpoint_with_status,
     is_quota_or_billing_error,
     read_usage,
 )
@@ -710,13 +710,15 @@ def make_gate_c_session(
         completed_steps = steps
         tool_offset = saved.get("tool_calls", 0)
         compactions = saved.get("compactions", epoch)
+        compaction_fallbacks = saved.get("compaction_fallbacks", 0)
         total_tokens = saved.get("total_tokens", 0)
         estimated_cost_usd = saved.get("estimated_cost_usd", 0.0)
         notes = saved.get("steering_notes", working_checkpoint.steering_notes if working_checkpoint else [])
         stalled_epochs = saved.get("stalled_epochs", 0)
         error_epochs = saved.get("error_epochs", 0)
         for name, value in (("epoch", epoch), ("step", steps), ("tool_calls", tool_offset),
-                            ("compactions", compactions), ("total_tokens", total_tokens),
+                            ("compactions", compactions), ("compaction_fallbacks", compaction_fallbacks),
+                            ("total_tokens", total_tokens),
                             ("stalled_epochs", stalled_epochs), ("error_epochs", error_epochs)):
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid checkpoint counter: {name}")
@@ -832,6 +834,7 @@ def make_gate_c_session(
             last_checkpoint_event = event
             payload = {
                 "epoch": epoch, "step": completed_steps, "tool_calls": event[2], "compactions": compactions,
+                "compaction_fallbacks": compaction_fallbacks,
                 "working_checkpoint": working_checkpoint.to_dict() if working_checkpoint else None,
                 "git_status_short": git_status_short, "git_diff_stat": git_diff_stat,
                 "estimated_cost_usd": estimated_cost_usd, "total_tokens": total_tokens,
@@ -862,6 +865,7 @@ def make_gate_c_session(
             report_progress()
             result = {"status": status, "steps": steps, "tool_calls": tool_offset + len(audit),
                       "final_response": final_response, "transcript": audit, "compactions": compactions,
+                      "compaction_fallbacks": compaction_fallbacks,
                       "estimated_cost_usd": estimated_cost_usd, "total_tokens": total_tokens,
                       "last_checkpoint": working_checkpoint.to_dict() if working_checkpoint else None}
             if guard is not None:
@@ -902,9 +906,9 @@ def make_gate_c_session(
             return None
 
         def semantic_compact() -> str | None:
-            nonlocal epoch, working_checkpoint, turns, retained_turns, compactions, meaningful_progress
-            nonlocal git_status_short, git_diff_stat, initial, initial_bytes, history_bytes, pending
-            nonlocal needs_replay, reset_pending, last_error_signature, edited_in_epoch
+            nonlocal epoch, working_checkpoint, turns, retained_turns, compactions, compaction_fallbacks
+            nonlocal meaningful_progress, git_status_short, git_diff_stat, initial, initial_bytes, history_bytes
+            nonlocal pending, needs_replay, reset_pending, last_error_signature, edited_in_epoch
             git_status_short, git_diff_stat, digest = collect_ground_truth(
                 transport, writable_sources, timeout=min(15.0, deadline - time.monotonic()),
             )
@@ -917,9 +921,16 @@ def make_gate_c_session(
             anchors = {"epoch": epoch + 1, "step": steps, "steering_notes": steering_notes,
                        "git_status_short": git_status_short, "git_diff_stat": git_diff_stat}
             recent = turns[-1].context_messages()
+            # Reset the provider thread BEFORE summarizing so stateful APIs
+            # (such as OpenAI Responses API with unanswered function_call items)
+            # receive a clean stateless local transcript instead of rejecting
+            # a continuation on an open tool call.
+            if callable(reset):
+                reset()
             prior_usage = getattr(client, "last_usage", None)
+            used_fallback = False
             try:
-                checkpoint = generate_semantic_checkpoint(
+                checkpoint, used_fallback = generate_semantic_checkpoint_with_status(
                     client=client, model_messages_or_prompt=[*initial, *turn_messages(context_only=True)],
                     previous_checkpoint=working_checkpoint, recent_turns=recent, task_prompt=task_prompt, **anchors,
                 )
@@ -930,8 +941,13 @@ def make_gate_c_session(
                     working_checkpoint = fallback_checkpoint(working_checkpoint, recent, **{**anchors, "epoch": epoch})
                     return "paused_quota"
                 checkpoint = fallback_checkpoint(working_checkpoint, recent, **anchors)
+                used_fallback = True
             else:
                 meter_usage()
+            if used_fallback:
+                compaction_fallbacks += 1
+            # Reset again so the next epoch starts a brand-new provider thread
+            # instead of chaining onto the JSON summarization response.
             if callable(reset):
                 reset()
             epoch += 1

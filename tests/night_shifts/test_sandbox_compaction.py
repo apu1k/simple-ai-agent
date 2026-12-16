@@ -108,7 +108,8 @@ class Worker:
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
              tool_choice: str | None = None) -> str | LLMResponse:
         if tools is None:
-            assert self.pending_id == (None if self.step == self.finish_at else f"call{self.step}")
+            # Real Responses API rejects continuing a thread that still has an unanswered tool call.
+            assert self.pending_id is None
             self.events.append(("summary", self.step, self.thread))
             self.summaries.append(messages)
             self.last_usage = None
@@ -155,12 +156,13 @@ def test_compaction_anchors_after_raw_turn_and_resets_with_exact_recent_window()
                         drain_steering_notes=lambda: [NOTE] if worker.step == 0 else [])
     assert result["status"] == "completed"
     start = events.index(("raw", 8))
-    assert events[start:start + 6] == [("raw", 8), ("ground_truth", 8), ("summary", 8, 0),
-                                      ("reset", 8, 0), ("checkpoint", 8), ("chat", 9, 1)]
+    assert events[start:start + 7] == [("raw", 8), ("ground_truth", 8), ("reset", 8, 0),
+                                      ("summary", 8, 1), ("reset", 8, 1), ("checkpoint", 8), ("chat", 9, 2)]
     assert [turn["step"] for turn in raw_turns] == list(range(1, 11))
     assert json.loads(raw_turns[7]["tool_outputs"][0]["output"])["stdout"] == "raw-result-0008"
     assert raw_turns[7]["tool_calls"][0]["arguments"]["path"] == "file-0008.py"
-    assert "raw-result-0008" in worker.summaries[0][-1]["content"]
+    assert "raw-result-0008" in json.dumps(worker.summaries[0])
+    assert result["compaction_fallbacks"] == 0
     assert len(worker.chat_prefixes) == 2 and len(worker.summaries) == 1
     initial, fresh = worker.chat_prefixes
     assert fresh[:2] == initial
@@ -178,7 +180,7 @@ def test_compaction_anchors_after_raw_turn_and_resets_with_exact_recent_window()
 
 
 @pytest.mark.parametrize("reject_summary", [False, True])
-def test_responses_sdk_keeps_previous_response_id_for_summary_only(
+def test_responses_sdk_resets_before_and_after_summary_avoiding_open_tool_call(
     monkeypatch: pytest.MonkeyPatch, reject_summary: bool,
 ) -> None:
     client = OpenAIResponsesClient(ProviderConfig(
@@ -186,17 +188,25 @@ def test_responses_sdk_keeps_previous_response_id_for_summary_only(
         default_model="gpt-6.2-sol", supports_model_listing=False,
     ))
     requests = []
+    open_calls: dict[str, str] = {}
 
     def request(**kwargs: Any) -> Any:
         requests.append(kwargs)
+        prev = kwargs.get("previous_response_id")
+        if prev in open_calls:
+            inputs = kwargs.get("input") or []
+            answered = {item.get("call_id") for item in inputs if isinstance(item, dict) and item.get("type") == "function_call_output"}
+            if open_calls[prev] not in answered:
+                raise ProviderError(400, f"No tool output found for function call {open_calls[prev]}")
         n = len(requests)
         if n <= 8:
+            open_calls[f"r{n}"] = f"c{n}"
             return SimpleNamespace(id=f"r{n}", output=[SimpleNamespace(
                 type="function_call", call_id=f"c{n}", name="read_file",
                 arguments='{"source":"code","path":"calc.py"}',
             )])
         if n == 9 and reject_summary:
-            raise ProviderError(400, "Provider rejected the tools-disabled continuation")
+            raise ProviderError(400, "Provider rejected the summary request")
         return SimpleNamespace(id=f"r{n}", output=[], output_text=json.dumps(checkpoint().to_dict()) if n == 9 else "Done.")
 
     monkeypatch.setattr(client, "_client", SimpleNamespace(
@@ -205,13 +215,14 @@ def test_responses_sdk_keeps_previous_response_id_for_summary_only(
     result = make_gate_c_session(client=client, task_prompt=TASK, compact_every_steps=8)(FakeTransport([]), HELLO)
     assert result["status"] == "completed" and len(requests) == 10
     summary, fresh = requests[-2:]
-    assert summary["previous_response_id"] == "r8" and "tools" not in summary
-    assert "raw-result-0008" in summary["input"][-1]["content"]
+    assert "previous_response_id" not in summary and "tools" not in summary
+    assert "raw-result-0008" in json.dumps(summary["input"])
     assert "previous_response_id" not in fresh
     assert fresh["input"][0]["content"] == TASK
     assert fresh["input"][1]["content"].startswith("<working_checkpoint>")
     expected = [] if reject_summary else checkpoint().verified_state
     assert result["last_checkpoint"]["verified_state"] == expected
+    assert result["compaction_fallbacks"] == (1 if reject_summary else 0)
 
 
 def test_terminal_text_turn_at_epoch_boundary_is_also_compacted() -> None:
@@ -219,7 +230,7 @@ def test_terminal_text_turn_at_epoch_boundary_is_also_compacted() -> None:
     worker = Worker(events, finish_at=8)
     result = run_worker(worker, FakeTransport(events), on_turn=lambda turn: events.append(("raw", turn["step"])))
     assert (result["status"], result["steps"], result["compactions"]) == ("completed", 8, 1)
-    assert events[-4:] == [("raw", 8), ("ground_truth", 7), ("summary", 8, 0), ("reset", 8, 0)]
+    assert events[-5:] == [("raw", 8), ("ground_truth", 7), ("reset", 8, 0), ("summary", 8, 1), ("reset", 8, 1)]
 
 
 def test_steering_injected_when_tool_continuation_is_pending_and_no_recent_turns() -> None:
@@ -281,7 +292,8 @@ def test_quota_pauses_without_retry_and_publishes_resumable_step(at_summary: boo
         "paused_quota", 8 if at_summary else 4, 8 if at_summary else 4,
     )
     assert worker.step == (8 if at_summary else 5)
-    assert not [event for event in events if event[0] == "reset"]
+    resets = [event for event in events if event[0] == "reset"]
+    assert resets == ([("reset", 8, 0)] if at_summary else [])
     [receipt] = saved
     assert receipt["step"] == result["steps"] and receipt["working_checkpoint"] == result["last_checkpoint"]
 

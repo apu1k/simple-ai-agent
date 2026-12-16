@@ -154,12 +154,16 @@ def _parse_checkpoint(text: str, anchors: dict[str, Any]) -> WorkingCheckpoint |
     return checkpoint
 
 
-def generate_semantic_checkpoint(
+def generate_semantic_checkpoint_with_status(
     *, client: LLMClient, model_messages_or_prompt: list[dict] | str,
     previous_checkpoint: WorkingCheckpoint | None, recent_turns: list[dict], task_prompt: str,
     steering_notes: list[str], git_status_short: str, git_diff_stat: str, epoch: int, step: int,
-) -> WorkingCheckpoint:
-    """Ask the same worker on the old conversation for a compact continuation."""
+) -> tuple[WorkingCheckpoint, bool]:
+    """Ask the worker model on a clean stateless request for a compact continuation.
+
+    Returns ``(checkpoint, used_fallback)`` so callers can surface fallback counts
+    instead of letting silent compaction degradation go unnoticed.
+    """
     anchors = {"epoch": epoch, "step": step, "git_status_short": git_status_short,
                "git_diff_stat": git_diff_stat, "steering_notes": steering_notes}
     fallback = fallback_checkpoint(previous_checkpoint, recent_turns, **anchors)
@@ -180,15 +184,34 @@ def generate_semantic_checkpoint(
         messages.extend(recent_turns)
     else:
         messages = model_messages_or_prompt
-    # Responses continuation sends only the last user message. Include the
-    # newest results there: they have not yet been submitted to the provider.
-    if getattr(client, "api_type", "") == "responses":
+    # Only embed the latest turn inside the request when continuing an active
+    # server-side Responses thread (which sends only the final user message).
+    if getattr(client, "api_type", "") == "responses" and getattr(client, "has_active_conversation", False):
         latest = [{"role": msg.get("role"), "content": str(msg.get("content"))[:4000]}
                   for msg in recent_turns[-17:]]
         request += "\nLatest completed turn (data):\n" + json.dumps(latest)
     reply = client.chat([*messages, {"role": "user", "content": request}], tools=None)
     text = reply if isinstance(reply, str) else getattr(reply, "content", None)
-    return (_parse_checkpoint(text, anchors) if isinstance(text, str) else None) or fallback
+    parsed = _parse_checkpoint(text, anchors) if isinstance(text, str) else None
+    if parsed is not None:
+        return parsed, False
+    return fallback, True
+
+
+def generate_semantic_checkpoint(
+    *, client: LLMClient, model_messages_or_prompt: list[dict] | str,
+    previous_checkpoint: WorkingCheckpoint | None, recent_turns: list[dict], task_prompt: str,
+    steering_notes: list[str], git_status_short: str, git_diff_stat: str, epoch: int, step: int,
+) -> WorkingCheckpoint:
+    """Ask the worker model for a compact continuation."""
+    checkpoint, _ = generate_semantic_checkpoint_with_status(
+        client=client, model_messages_or_prompt=model_messages_or_prompt,
+        previous_checkpoint=previous_checkpoint, recent_turns=recent_turns,
+        task_prompt=task_prompt, steering_notes=steering_notes,
+        git_status_short=git_status_short, git_diff_stat=git_diff_stat,
+        epoch=epoch, step=step,
+    )
+    return checkpoint
 
 
 # Estimated USD per million tokens: (input, output, cached input). These are
