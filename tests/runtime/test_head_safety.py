@@ -1,7 +1,9 @@
 """Offline Head safety integration; never call a provider or a live Git remote."""
 
+import json
 from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -213,10 +215,80 @@ def test_auto_approval_uses_conflict_checks_and_durable_history(tmp_path, monkey
         assert "Auto-apply failed" in output and "stale" in output
         assert path.read_text() == "concurrent change"
     with closing(open_runtime()) as recovered:
-        assert recovered.safety_status()["auto_apply_override"] is None
+        assert recovered.safety_status()["auto_apply_override"] == "all_safe"
         assert recovered.state.edit_store.get(1).status == "applied"
         assert recovered.state.edit_store.get(2).status == "outcome_unknown"
         assert not recovered.pending()
+
+
+@pytest.mark.parametrize("mode", ["off", "trusted_only", "all_safe"])
+def test_preference_is_stored_beside_supplied_incident_db(tmp_path, mode):
+    db_path = tmp_path / "custom" / "reviews.db"
+    config = SafetyConfig(auto_apply=AutoApplyConfig(enabled_by_default=True))
+    with closing(SafetyIncidentStore(db_path)) as store, closing(
+        HeadSafetyController(tmp_path, store=store, config=config)
+    ) as controller:
+        assert controller.auto_apply_override is None
+        controller.set_auto_apply_mode(mode)
+        store.record_incident(source="head", verdict=HALT, task_prompt="test")
+
+    [preference] = db_path.parent.glob("*.json")
+    assert json.loads(preference.read_bytes()) == {"auto_apply_mode": mode}
+    assert not list(tmp_path.glob("*.json"))
+    with closing(SafetyIncidentStore(db_path)) as store, closing(
+        HeadSafetyController(tmp_path, store=store, config=config)
+    ) as recovered:
+        assert recovered.auto_apply_override == recovered.auto_apply_mode == mode
+        assert recovered.store.open_count() == 1
+        decision = recovered.evaluate_auto_apply("create", ["docs/blocked"])
+        assert not decision.allowed
+        assert decision.reason == ("auto-apply off" if mode == "off" else "open safety incident")
+        recovered.resolve_incident(store.list_incidents()[0].incident_id, "confirmed")
+        assert recovered.evaluate_auto_apply("create", ["docs/allowed"]).allowed is (mode != "off")
+        assert not recovered.evaluate_auto_apply("replace", ["safety/watcher.py"]).allowed
+        assert not recovered.evaluate_auto_apply("replace", [str(preference)]).allowed
+
+
+@pytest.mark.parametrize("payload", [
+    None, b"{", b"\xff", b'"all_safe"', b'{"auto_apply_mode": true}', b'{"auto_apply_mode": "on"}',
+    b'{"auto_apply_mode": "all_safe"}' + b" " * 4096,
+])
+def test_missing_or_invalid_preference_falls_back_to_config(tmp_path, payload):
+    state = tmp_path / "preference.json"
+    if payload is not None:
+        state.write_bytes(payload)
+    config = SafetyConfig(auto_apply=AutoApplyConfig(enabled_by_default=True))
+    with closing(HeadSafetyController(tmp_path, config=config, state_path=state)) as controller:
+        assert controller.auto_apply_override is None
+        assert controller.auto_apply_mode == "trusted_only"
+
+
+def test_preference_updates_are_atomic_and_shared_by_controllers(tmp_path, monkeypatch):
+    state = tmp_path / "preference.json"
+    with closing(HeadSafetyController(tmp_path, state_path=state)) as first, closing(
+        HeadSafetyController(tmp_path, state_path=state)
+    ) as second:
+        first.set_auto_apply_mode("all_safe")
+        assert second.auto_apply_mode == "all_safe"
+        assert second.evaluate_auto_apply("replace", [str(state)]).reason == "protected path"
+        before = state.read_bytes()
+        with pytest.raises(ValueError, match="Invalid auto-apply mode"):
+            second.set_auto_apply_mode("unsafe")
+        assert state.read_bytes() == before
+
+        def fail_replace(temp, target):
+            assert temp.parent == state.parent and temp != state and target == state
+            assert json.loads(temp.read_bytes()) == {"auto_apply_mode": "off"}
+            assert state.read_bytes() == before
+            raise OSError("simulated failed rename")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "replace", fail_replace)
+            with pytest.raises(OSError, match="simulated failed rename"):
+                second.set_auto_apply_mode("off")
+        assert state.read_bytes() == before and list(tmp_path.glob("preference.json*")) == [state]
+        second.set_auto_apply_mode("off")
+        assert first.auto_apply_mode == "off"
 
 
 def test_worker_with_shared_state_cannot_auto_apply(runtime, tmp_path):

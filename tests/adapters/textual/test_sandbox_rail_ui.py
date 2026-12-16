@@ -60,7 +60,7 @@ def test_empty_rail_collapses_and_queued_dot_shows_status(sandbox_ui):
             assert await pilot.click(".sandbox-running")
             role, message = app._messages[-1]
             assert role == "System" and f"{job_id} · running · 2/36 steps · 5 tool calls" in message
-            assert f"Use \\sandbox_dismiss {job_id}" in message
+            assert f"Queue a note with \\steer {job_id} <message>." in message
             await pilot.press("f8")
             assert dot.styles.color == Color.parse("#8B5300")
 

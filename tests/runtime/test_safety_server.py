@@ -1,15 +1,20 @@
 """Safety HTTP contract with the standalone store and with a runtime service."""
+import asyncio
 from contextlib import closing
 from unittest.mock import Mock
+from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import safety
+from night_shifts.sandbox_queue import SandboxQueue
 from runtime.remote import RemoteRuntimeClient
 from runtime.server import create_server
 from tests.runtime.conversation_helpers import make_manager
+from tests.runtime.test_sandbox_rail import enqueue
+from tests.runtime_helpers import make_runtime
 
 TOKEN = "safety-test-token-" + "x" * 32
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
@@ -178,3 +183,95 @@ def test_remote_delegates_to_selected_chat_service(tmp_path, monkeypatch):
         service.get_safety_incident.assert_called_once_with("test-id")
         assert remote.resolve_safety_incident("test-id", "confirmed")["status"] == "confirmed"
         service.resolve_safety_incident.assert_called_once_with("test-id", "confirmed", "")
+
+
+def test_auto_apply_preference_survives_runtime_server_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_AGENT_SAFETY_DB", str(tmp_path / "safety.sqlite3"))
+    runtime, _ = make_runtime(tmp_path)
+    with TestClient(create_server(runtime, token=TOKEN), base_url=URL, headers=HEADERS) as client:
+        response = client.post("/safety/auto-apply", json={"mode": "all_safe"})
+        assert response.status_code == 200
+        item = record(runtime.head_safety.store, "head")
+
+    recovered, _ = make_runtime(tmp_path)
+    with TestClient(create_server(recovered, token=TOKEN), base_url=URL, headers=HEADERS) as client:
+        status = client.get("/safety/status").json()
+        assert status["auto_apply_mode"] == "all_safe"
+        assert status["open_incident_count"] == 1
+        assert recovered.head_safety.evaluate_auto_apply("create", ["docs/new.md"]).reason == "open safety incident"
+        assert client.post(f"/safety/incidents/{item.incident_id}/resolve", json={"status": "dismissed"}).status_code == 200
+        assert recovered.head_safety.evaluate_auto_apply("create", ["docs/new.md"]).allowed
+        assert not recovered.head_safety.evaluate_auto_apply("replace", ["runtime/head_safety.py"]).allowed
+
+
+def test_remote_sandbox_commands_route_through_selected_chat(tmp_path, monkeypatch):
+    queue = SandboxQueue(tmp_path / "queue.sqlite3")
+    monkeypatch.setenv("AI_AGENT_SANDBOX_QUEUE_DB", str(queue.path))
+    job_id = enqueue(queue, "paused", max_cost_usd=5.0)
+    queue.claim_next_job("fixture")
+    queue.pause_job(job_id, "fixture", cleanup_status="cleaned", session_status="paused_budget")
+    manager, _ = make_manager(tmp_path)
+    identity = manager.new_chat()
+    runtime = manager.get(identity)
+    app = create_server(manager, token=TOKEN)
+    path = "/v1/commands"
+    with TestClient(app, base_url=URL, headers=HEADERS) as client:
+        remote = RemoteRuntimeClient(URL, TOKEN)
+        remote._ingest(client.get("/v1/snapshot", params={"session_id": identity}).json())
+        remote._set_connected(True)
+        assert remote.sandbox_workers()[0]["state"] == "paused"
+
+        def post(operation, **arguments):
+            return client.post(path, json={
+                "request_id": uuid4().hex, "server_id": app.state.server_id,
+                "session_id": identity, "operation": operation, "arguments": {"job_id": job_id} | arguments,
+            })
+
+        for bad in ({"job_id": "../invalid", "message": "note"}, {"message": "  "}, {"message": "x" * 4001},
+                    {"message": 12}, {"message": "note", "unexpected": True}):
+            response = post("steer_sandbox_worker", **bad)
+            assert response.status_code == 422 and response.json()["detail"] == "Invalid command arguments"
+        for bad in ({"extra_steps": True}, {"extra_steps": 1.0}, {"extra_steps": -1},
+                    {"extra_deadline_seconds": "3600"}, {"extra_deadline_seconds": 86401},
+                    {"max_cost_usd": -1.0}, {"max_cost_usd": True}):
+            assert post("resume_sandbox_worker", **bad).status_code == 422
+        assert queue.drain_steering_notes(job_id) == [] and queue.get(job_id).status == "paused"
+
+        bodies = []
+        responses = []
+
+        def transport(request):
+            assert request.url.path == path and request.headers["Authorization"] == HEADERS["Authorization"]
+            response = client.post(path, content=request.content, headers={"Content-Type": "application/json"})
+            responses.append(response)
+            return httpx.Response(response.status_code, json=response.json())
+
+        async def send_commands():
+            async with httpx.AsyncClient(headers=HEADERS, transport=httpx.MockTransport(transport)) as http:
+                remote.steer_sandbox_worker(job_id, "private operator note")
+                remote.resume_sandbox_worker(job_id, extra_steps=4, extra_deadline_seconds=900, max_cost_usd=6.0)
+                for _ in range(2):
+                    body = remote._jobs.get_nowait()["body"]
+                    assert body["session_id"] == identity
+                    bodies.append(body)
+                    await remote._post(http, body)
+
+        cursor = runtime.snapshot().sequence
+        asyncio.run(send_commands())
+        assert [response.status_code for response in responses] == [200, 200]
+        assert [event.kind for event in runtime.events_since(cursor)] == ["state_changed", "state_changed"]
+        assert ("System", f"Queued steering note for {job_id}.") in remote.snapshot().messages
+        assert ("System", f"Resumed {job_id}; worker is queued.") in remote.snapshot().messages
+        assert set(responses[0].json()["result"]) == {"job_id", "note_id", "created_at"}
+        assert responses[1].json()["result"] == {
+            "job_id": job_id, "status": "queued", "resume_count": 1, "max_steps": 40,
+            "deadline_seconds": 1800.0, "max_cost_usd": 6.0,
+        }
+        for body, response in zip(bodies, responses, strict=True):
+            assert client.post(path, json=body).json() == response.json()  # Same ID never repeats a mutation.
+            assert "private" not in response.text
+        assert queue.drain_steering_notes(job_id) == ["private operator note"]
+        assert post("resume_sandbox_worker").status_code == 409
+        frame = client.get("/v1/snapshot", params={"session_id": identity}).json()
+        assert frame["sandbox_workers"][0]["resume_count"] == 1
+        assert "private" not in str(frame)

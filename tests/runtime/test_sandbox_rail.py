@@ -2,15 +2,16 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from editing.model import SandboxApplyPlan, SandboxJobPlan
 from editing.store import EditStore
-from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxLimits, SandboxQueue
+from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxLimits, SandboxQueue, SandboxQueueError
 from runtime.remote import RemoteRuntimeClient
-from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers
+from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers, resume_sandbox_job, steer_sandbox_job
 from runtime.server import create_server
 from runtime.wire import public_frame
 from tests.runtime_helpers import make_runtime
@@ -18,12 +19,12 @@ from tests.runtime_helpers import make_runtime
 PROPOSED_ID = "sbx-" + "a" * 32
 
 
-def enqueue(queue, name):
+def enqueue(queue, name, *, max_cost_usd=0.0):
     root = queue.path.parent
     return queue.enqueue(ApprovedSandboxJob(
         profile_json='{"private": "profile-secret"}', preview_sha256="b" * 64,
         provider="fixture", model="fixture-model", task_prompt="private task prompt",
-        work_root=root / "work", review_dir=root / name, limits=SandboxLimits(max_steps=36),
+        work_root=root / "work", review_dir=root / name, limits=SandboxLimits(max_steps=36, max_cost_usd=max_cost_usd),
     )).job_id
 
 
@@ -68,11 +69,101 @@ def test_projection_and_sorting(tmp_path):
     assert workers[0] == {
         "key": running, "job_id": running, "state": "running", "provider": "fixture", "model": "fixture-model",
         "steps": 18, "max_steps": 36, "tool_calls": 7, "pending_id": None, "error_code": None,
-        "cleanup_status": "pending", "tooltip": f"{running} · running (18/36) · fixture-model",
+        "cleanup_status": "pending", "session_status": None, "epoch": 0, "estimated_cost_usd": 0.0,
+        "max_cost_usd": 0.0, "resume_count": 0, "tooltip": f"{running} · running (18/36) · fixture-model",
     }
     assert workers[2]["key"] == f"pending:{proposal.id}"
     assert workers[2]["pending_id"] == proposal.id
     assert "private" not in json.dumps(workers)
+
+
+@pytest.mark.parametrize(("session_status", "reason"), [
+    ("paused_quota", "quota"), ("paused_stall", "stalled"),
+    ("paused_budget", "budget"), ("paused_disk_low", "disk low"),
+])
+def test_paused_visibility_and_legacy_telemetry(tmp_path, session_status, reason):
+    queue = SandboxQueue(tmp_path / "queue.sqlite3")
+    job_id = enqueue(queue, "paused", max_cost_usd=12.34567)
+    queue.claim_next_job("fixture")
+    queue.renew_lease(job_id, "fixture", compactions=3)
+    queue.pause_job(job_id, "fixture", cleanup_status="cleaned", session_status=session_status)
+    enqueue(queue, "newer")
+    paused, queued = list_sandbox_workers(None, db_path=queue.path, limit=1)
+    assert paused["job_id"] == job_id and paused["state"] == "paused" and queued["state"] == "queued"
+    assert paused["session_status"] == session_status
+    assert paused["epoch"] == 3 and paused["resume_count"] == 0
+    assert paused["estimated_cost_usd"] == 0.0 and paused["max_cost_usd"] == 12.3457
+    assert f"paused ({reason})" in paused["tooltip"]
+    assert "epoch 3" in paused["tooltip"] and "$0.00/$12.35" in paused["tooltip"]
+    assert dismiss_sandbox_jobs([job_id], db_path=queue.path) == []
+
+
+def test_allowlisted_telemetry_with_optional_queue_fields(tmp_path, monkeypatch):
+    queue = SandboxQueue(tmp_path / "queue.sqlite3")
+    job_id = enqueue(queue, "telemetry")
+    row = vars(queue.get(job_id)) | {"epoch": 8, "estimated_cost_usd": 2.34567, "resume_count": 2, "compactions": 4}
+    monkeypatch.setattr(SandboxQueue, "list_jobs", lambda self, **kwargs: [SimpleNamespace(**row)])
+    worker, = list_sandbox_workers(None, db_path=queue.path)
+    assert worker["epoch"] == 8 and worker["resume_count"] == 2 and worker["estimated_cost_usd"] == 2.3457
+    assert "epoch 8" in worker["tooltip"] and "\u00b7 $2.35" in worker["tooltip"] and "$2.35/" not in worker["tooltip"]
+
+    row.update(session_status="safety_halted", status="failed")
+    assert list_sandbox_workers(None, db_path=queue.path)[0]["session_status"] == "safety_halted"
+    row.update(status="paused", session_status="private-credential", epoch=-3, resume_count=-1)
+    for cost in ("private-credential", float("inf"), float("nan"), -1, None):
+        row["estimated_cost_usd"] = cost
+        worker, = list_sandbox_workers(None, db_path=queue.path)
+        assert worker["session_status"] is None
+        assert worker["epoch"] == worker["resume_count"] == 0
+        assert worker["estimated_cost_usd"] == 0.0
+        assert "\u00b7 paused (0/36)" in worker["tooltip"]
+        assert "private" not in json.dumps(worker, allow_nan=False)
+
+
+def test_safe_controls_and_queue_transitions(tmp_path):
+    path = tmp_path / "queue.sqlite3"
+    with pytest.raises(ValueError, match="job ID"):
+        steer_sandbox_job("../bad-id", "note", db_path=path)
+    with pytest.raises(ValueError, match="job ID"):
+        resume_sandbox_job("../bad-id", db_path=path)
+    with pytest.raises(SandboxQueueError, match="does not exist"):
+        resume_sandbox_job(PROPOSED_ID, db_path=path)
+    assert not path.exists()
+
+    queue = SandboxQueue(path)
+    job_id = enqueue(queue, "controlled", max_cost_usd=5.0)
+    with pytest.raises(SandboxQueueError, match="unknown sandbox job"):
+        steer_sandbox_job(PROPOSED_ID, "note", db_path=path)
+    for message in ("", " \t", "x" * 4001):
+        with pytest.raises(ValueError, match="message"):
+            steer_sandbox_job(job_id, message, db_path=path)
+    assert queue.drain_steering_notes(job_id) == []
+    with pytest.raises(SandboxQueueError, match="only a paused job"):
+        resume_sandbox_job(job_id, db_path=path)
+    messages = ["x" * 4000, "Keep   This Case", "private paused note"]
+    for state, message in zip(("queued", "running", "paused"), messages, strict=True):
+        assert queue.get(job_id).status == state
+        ack = steer_sandbox_job(job_id, message, db_path=path)
+        assert set(ack) == {"job_id", "note_id", "created_at"} and ack["job_id"] == job_id
+        if state == "queued":
+            queue.claim_next_job("fixture")
+            queue.mark_running(job_id, "fixture", sandbox_id="a" * 32, vm_id="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+        elif state == "running":
+            queue.pause_job(job_id, "fixture", cleanup_status="cleaned", session_status="paused_budget")
+
+    with pytest.raises(ValueError, match="max_steps"):
+        resume_sandbox_job(job_id, extra_steps=2400, db_path=path)
+    assert queue.get(job_id).status == "paused"
+    assert resume_sandbox_job(job_id, extra_steps=6, extra_deadline_seconds=3600.0, max_cost_usd=7.5, db_path=path) == {
+        "job_id": job_id, "status": "queued", "resume_count": 1, "max_steps": 42,
+        "deadline_seconds": 4500.0, "max_cost_usd": 7.5,
+    }
+    assert queue.drain_steering_notes(job_id) == messages
+    worker, = list_sandbox_workers(None, db_path=path)
+    assert worker["state"] == "queued" and worker["session_status"] is None and worker["resume_count"] == 1
+    queue.request_cancel(job_id)
+    with pytest.raises(SandboxQueueError, match="terminal"):
+        steer_sandbox_job(job_id, "late", db_path=path)
 
 
 @pytest.mark.parametrize("decision", ["applied", "rejected"])

@@ -67,6 +67,11 @@ Screen {
     background: $boost;
 }
 
+.sandbox-paused {
+    color: $warning;
+    text-style: bold;
+}
+
 #chat {
     height: auto;
     width: 100%;

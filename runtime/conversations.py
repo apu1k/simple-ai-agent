@@ -170,7 +170,8 @@ class ConversationManager:
                 return runtime.decide_file_pending(**arguments)
             if operation not in {"reset_context", "reload_context", "compact_context",
                                  "change_directory", "switch_model", "set_model_setting",
-                                 "set_desktop_elevation", "dismiss_sandbox_workers"}:
+                                 "set_desktop_elevation", "dismiss_sandbox_workers",
+                                 "steer_sandbox_worker", "resume_sandbox_worker"}:
                 raise ValueError("Unknown conversation operation")
             return getattr(runtime, operation)(**arguments)
 

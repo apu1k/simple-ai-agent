@@ -20,6 +20,10 @@ Screen.theme-light .sandbox-running {
     color: #8B5300;
 }
 
+Screen.theme-light .sandbox-paused {
+    color: #B34500;
+}
+
 Screen.theme-light .sandbox-completed,
 Screen.theme-light .sandbox-apply_pending {
     color: #1C713B;

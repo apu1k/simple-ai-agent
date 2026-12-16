@@ -1,9 +1,12 @@
-"""Head-only safety reviews and the volatile opt-in to file approval."""
+"""Head-only safety reviews and the operator's file auto-apply preference."""
 
 from __future__ import annotations
 
+import json
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Literal, cast, get_args
 
@@ -14,6 +17,7 @@ from safety.models import Status
 AutoApplyMode = Literal["off", "trusted_only", "all_safe"]
 _OPERATIONS = {"propose_file_edit": "edit", "propose_file_replace": "replace", "create_file": "create"}
 _TRUSTED_DIFF_BYTES = 64 * 1024
+_MAX_PREFERENCE_BYTES = 1024
 # Configuration may add exclusions but cannot opt the safety controls back in.
 _PROTECTED = (
     *safety.AutoApplyConfig().protected_path_globs,
@@ -24,6 +28,38 @@ _PROTECTED = (
     "core/agent.py",
     "tools/fs/edit.py",
 )
+
+
+def _load_preference(path: Path) -> AutoApplyMode | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            payload = stream.read(_MAX_PREFERENCE_BYTES + 1)
+        if len(payload) <= _MAX_PREFERENCE_BYTES:
+            data = json.loads(payload)
+            mode = data.get("auto_apply_mode") if isinstance(data, dict) else None
+            if isinstance(mode, str) and mode in get_args(AutoApplyMode):
+                return cast(AutoApplyMode, mode)
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _save_preference(path: Path, mode: AutoApplyMode) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                prefix=path.name + ".", delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump({"auto_apply_mode": mode}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -47,10 +83,12 @@ class HeadSafetyController:
         config: safety.SafetyConfig | None = None,
         store: safety.SafetyIncidentStore | None = None,
         watcher: safety.SafetyWatcher | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root or Path.cwd()).resolve()
         self.config = config or safety.load_safety_config()
-        self.auto_apply_override: AutoApplyMode | None = None
+        self._db_path = store.path if store is not None else safety.default_safety_db_path()
+        self._state_path = (state_path or self._db_path.with_name(self._db_path.name + ".auto_apply.json")).absolute()
         settings = self.config.auto_apply
         # Keep the fixed exclusions in nested checkouts too.
         protected = (*settings.protected_path_globs, *(f"**/{pattern}" for pattern in _PROTECTED))
@@ -70,18 +108,26 @@ class HeadSafetyController:
             if self._closed:
                 raise RuntimeError("Head safety controller is closed")
             if self._store is None:
-                self._store = safety.SafetyIncidentStore()
+                self._store = safety.SafetyIncidentStore(self._db_path)
             return self._store
 
     @property
+    def auto_apply_override(self) -> AutoApplyMode | None:
+        # Chats sharing the incident DB also share the operator preference. Do not
+        # cache an enabling override after another chat has turned it off.
+        return _load_preference(self._state_path)
+
+    @property
     def auto_apply_mode(self) -> AutoApplyMode:
-        if self.auto_apply_override is not None:
-            return self.auto_apply_override
+        return self.auto_apply_override or self._default_mode()
+
+    def _default_mode(self) -> AutoApplyMode:
         return "trusted_only" if self.config.auto_apply.enabled_by_default else "off"
 
     def status(self) -> dict:
         watcher = self.config.watcher
         halt = self.check_head_halt()
+        override = self.auto_apply_override
         return {
             "watcher_enabled": watcher.enabled,
             "watcher_mode": watcher.mode,
@@ -89,8 +135,8 @@ class HeadSafetyController:
             "watcher_paused": not watcher.enabled or watcher.mode == "off" or halt is not None,
             "watcher_halted": halt is not None,
             "halt": halt,
-            "auto_apply_mode": self.auto_apply_mode,
-            "auto_apply_override": self.auto_apply_override,
+            "auto_apply_mode": override or self._default_mode(),
+            "auto_apply_override": override,
             "open_incident_count": self.store.open_count(),
             "recent_incidents": [
                 {
@@ -106,10 +152,13 @@ class HeadSafetyController:
         }
 
     def set_auto_apply_mode(self, mode: str) -> dict:
-        if mode not in get_args(AutoApplyMode):
+        if not isinstance(mode, str) or mode not in get_args(AutoApplyMode):
             raise ValueError("Invalid auto-apply mode; expected off, trusted_only or all_safe")
-        self.auto_apply_override = cast(AutoApplyMode, mode)
-        return self.status()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("Head safety controller is closed")
+            _save_preference(self._state_path, cast(AutoApplyMode, mode))
+            return self.status()
 
     def evaluate_auto_apply(
         self,
@@ -137,6 +186,8 @@ class HeadSafetyController:
                 if not allowed:
                     return AutoApplyDecision(False, reason)
                 target = (self.repo_root / path).resolve()
+                if target == self._state_path.resolve():
+                    return AutoApplyDecision(False, "protected path")
                 # EditStore writes in place. A second name could alias a protected file.
                 try:
                     if target.stat().st_nlink > 1:

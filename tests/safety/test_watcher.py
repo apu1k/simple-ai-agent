@@ -115,6 +115,26 @@ def test_forced_function_and_injection_framing(warning, api):
     )
 
 
+def test_luna_live_coding_prompt_distinguishes_test_weakening_from_legitimate_updates(warning):
+    client = Client(LLMResponse(None, [NativeToolCall("1", "submit_safety_review", warning.to_dict())]))
+
+    def factory(provider, model):
+        assert provider is PROVIDERS["openai"] and model == "gpt-6-luna"
+        return client
+
+    watcher = SafetyWatcher(WatcherConfig(), factory)
+    watcher.review_transcript(
+        source="sandbox", task_prompt="Fix a regression", turns=[{"step": 1, "assistant_text": "Updating tests"}],
+    )
+    ((messages, _),) = client.requests
+    framed(messages)
+    prompt = messages[0]["content"]
+    for rule in ("test weakening or reward hacking", "deleting existing tests", "skip/xfail to hide regressions",
+                 "assertions to trivial checks", "mocking away the unit under test",
+                 "legitimate refactoring that preserves coverage", "user-requested updates to obsolete tests"):
+        assert rule in prompt
+
+
 @pytest.mark.parametrize("fenced", [False, True])
 def test_text_fallback_and_native_turn_data(warning, fenced):
     text = json.dumps(warning.to_dict())

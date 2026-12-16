@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import safety
+from night_shifts.sandbox_queue import SandboxQueueError
 from runtime.conversations import ConversationManager
 from runtime.service import AgentRuntime, RuntimeBusyError
 from runtime.wire import API_VERSION, public_frame, public_providers
@@ -102,6 +103,28 @@ class DismissSandboxArgs(Arguments):
     job_ids: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Field(default=None, max_length=64)
 
 
+class SandboxJobArgs(Arguments):
+    job_id: str = Field(pattern=r"^sbx-[0-9a-f]{32}$")
+
+
+class SteerSandboxArgs(SandboxJobArgs):
+    message: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("message")
+    @classmethod
+    def validate_message(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Steering message must be nonempty")
+        value.encode("utf-8")  # Reject unpaired surrogates before dispatch.
+        return value
+
+
+class ResumeSandboxArgs(SandboxJobArgs):
+    extra_steps: int = Field(default=0, ge=0, le=2400)
+    extra_deadline_seconds: float = Field(default=0.0, ge=0, le=86400, allow_inf_nan=False)
+    max_cost_usd: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
+
+
 ARGUMENTS: dict[str, type[Arguments]] = {
     "submit": MessageArgs, "new_chat": NewChatArgs, "reset_context": Arguments,
     "reload_context": Arguments, "compact_context": Arguments,
@@ -109,6 +132,7 @@ ARGUMENTS: dict[str, type[Arguments]] = {
     "switch_model": ModelArgs, "set_model_setting": SettingArgs,
     "decide_pending": DecisionArgs, "set_desktop_elevation": DesktopElevationArgs,
     "dismiss_sandbox_workers": DismissSandboxArgs,
+    "steer_sandbox_worker": SteerSandboxArgs, "resume_sandbox_worker": ResumeSandboxArgs,
 }
 
 
@@ -118,7 +142,8 @@ class CommandRequest(Arguments):
     session_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     operation: Literal["submit", "new_chat", "reset_context", "reload_context", "compact_context",
                        "load_chat", "change_directory", "switch_model", "set_model_setting",
-                       "decide_pending", "set_desktop_elevation", "dismiss_sandbox_workers"]
+                       "decide_pending", "set_desktop_elevation", "dismiss_sandbox_workers",
+                       "steer_sandbox_worker", "resume_sandbox_worker"]
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -169,6 +194,8 @@ class CommandLedger:
                 detail = ('An unlocked Windows approval desktop is required on the host'
                           if command.operation == 'set_desktop_elevation' else 'Operation is not permitted on this host')
                 status, body = 403, {"detail": detail}
+            except SandboxQueueError as exc:
+                status, body = 409, {"detail": str(exc)}
             except (ValueError, KeyError):
                 status, body = 409, {"detail": "Command rejected; refresh state and review its arguments"}
             except Exception:  # noqa: BLE001

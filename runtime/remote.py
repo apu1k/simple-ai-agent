@@ -158,6 +158,15 @@ class RemoteRuntimeClient:
     def dismiss_sandbox_workers(self, job_ids: list[str] | None = None) -> None:
         self._command("dismiss_sandbox_workers", job_ids=job_ids)
 
+    def steer_sandbox_worker(self, job_id: str, message: str) -> None:
+        self._command("steer_sandbox_worker", job_id=job_id, message=message)
+
+    def resume_sandbox_worker(
+        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+    ) -> None:
+        self._command("resume_sandbox_worker", job_id=job_id, extra_steps=extra_steps,
+                      extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd)
+
     def _safety_request(self, path: str, *, body: dict | None = None, **params: Any) -> dict:
         """Synchronous request/reply for safety UI workers. Never retry a decision."""
         with self._lock:
@@ -541,6 +550,11 @@ class RemoteRuntimeClient:
                                 role="System",
                                 session_id=body.get("session_id"),
                             )
+                        elif body["operation"] in ("steer_sandbox_worker", "resume_sandbox_worker"):
+                            job_id = body["arguments"]["job_id"]
+                            text = (f"Queued steering note for {job_id}." if body["operation"] == "steer_sandbox_worker"
+                                    else f"Resumed {job_id}; worker is queued.")
+                            self._notice(text, role="System", session_id=body.get("session_id"))
                         with self._lock:
                             if (self.supports_multi_chat and body["operation"] == "new_chat"
                                     and self._navigation_request == body["request_id"] and self._connected

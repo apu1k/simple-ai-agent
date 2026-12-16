@@ -31,7 +31,7 @@ from adapters.textual.widgets import ClipboardInput as ClipboardInput  # noqa: P
 from adapters.textual.widgets import SandboxWorkerDot as SandboxWorkerDot  # noqa: PLC0414
 from runtime.events import EventHistoryExpired
 from runtime.reload import RuntimeReloadError, run_reload_check, trigger_runtime_reload
-from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers
+from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers, paused_label, worker_cost_label
 from runtime.state import ModelSettingValue
 
 if TYPE_CHECKING:
@@ -313,10 +313,10 @@ class AgentTextualApp(App):
         allowed_while_running = {"\\pending", "\\settings"}
         if getattr(self.runtime, "supports_multi_chat", False):
             allowed_while_running.update({"\\chats", "\\new_chat", "\\history", "\\help", "\\state", "\\pwd", "\\theme", "\\quit"})
-        # Safety accepts arguments; let reload explain why a busy runtime cannot restart.
+        # Safety and sandbox controls are available during a head run too.
         command = text.split(maxsplit=1)[0].lower()
         if (self._processing and text.lower() not in allowed_while_running
-                and command not in {"\\reload_runtime", "\\safety", "\\autoapply"}):
+                and command not in {"\\reload_runtime", "\\safety", "\\autoapply", "\\steer", "\\resume"}):
             return
 
         input_widget.value = ""
@@ -694,12 +694,14 @@ class AgentTextualApp(App):
                 self._known_sandbox_states = {worker["key"]: worker["state"] for worker in workers}
                 for worker in workers:
                     state = worker["state"]
-                    if (known.get(worker["key"]) in ("queued", "running")
-                            and state in ("completed", "failed", "cancelled", "cleanup_hold")):
+                    if (known.get(worker["key"]) in ("queued", "running", "paused")
+                            and known[worker["key"]] != state
+                            and state in ("paused", "completed", "failed", "cancelled", "cleanup_hold")):
+                        label = paused_label(worker.get("session_status")) if state == "paused" else state.replace("_", " ")
                         detail = " Ask to review or apply it." if state == "completed" else ""
                         self._append_chat(
                             "System",
-                            f"Sandbox job {worker['job_id']} {state.replace('_', ' ')} "
+                            f"Sandbox job {worker['job_id']} {label} "
                             f"({worker['steps']}/{worker['max_steps']} steps, {worker['model']}).{detail}",
                         )
         finally:
@@ -710,19 +712,57 @@ class AgentTextualApp(App):
         if self._mode != "chat":
             return
         worker = event.worker
-        if worker["state"] in ("proposed", "apply_pending"):
+        state = worker["state"]
+        if state in ("proposed", "apply_pending"):
             self._selected_pending_id = worker["pending_id"]
             self._enter_pending_select_mode()
+            return
+
+        job_id = worker["job_id"]
+        label = paused_label(worker.get("session_status")) if state == "paused" else state.replace("_", " ")
+        details = [f"Sandbox job {job_id}", label, f"{worker['steps']}/{worker['max_steps']} steps",
+                   f"{worker['tool_calls']} tool calls"]
+        if epoch := worker.get("epoch"):
+            details.append(f"epoch {epoch}")
+        if cost := worker_cost_label(worker.get("estimated_cost_usd", 0.0), worker.get("max_cost_usd", 0.0), separator=" / "):
+            details.append(cost)
+        if state == "cleanup_hold":
+            hint = "Cleanup must be reconciled before dismissal."
+        elif state in ("queued", "running", "paused"):
+            hint = f"Queue a note with \\steer {job_id} <message>."
+            if state == "paused":
+                hint += f" Resume with \\resume {job_id} {commands.RESUME_OPTIONS}."
         else:
-            hint = (
-                "Cleanup must be reconciled before dismissal." if worker["state"] == "cleanup_hold" else
-                f"Use \\sandbox_dismiss {worker['job_id']} to hide finished workers."
-            )
-            self._append_chat(
-                "System",
-                f"Sandbox job {worker['job_id']} · {worker['state']} · "
-                f"{worker['steps']}/{worker['max_steps']} steps · {worker['tool_calls']} tool calls. {hint}",
-            )
+            hint = f"Use \\sandbox_dismiss {job_id} to hide this finished worker."
+        self._append_chat("System", " · ".join(details) + f". {hint}")
+
+    @work(group="sandbox-control")
+    async def _control_sandbox_worker(
+        self, session_id: str | None, job_id: str, *, message: str | None = None,
+        extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+    ) -> None:
+        if self.state.chat_session_id != session_id:
+            return
+        try:
+            if message is not None:
+                action, arguments = self.runtime.steer_sandbox_worker, {"message": message}
+                notice = f"Queued steering note for {job_id}."
+            else:
+                action = self.runtime.resume_sandbox_worker
+                arguments = {"extra_steps": extra_steps, "extra_deadline_seconds": extra_deadline_seconds,
+                             "max_cost_usd": max_cost_usd}
+                notice = f"Resumed {job_id}; worker is queued."
+            if getattr(self.runtime, "sandbox_workers", None) is not None:
+                action(job_id, **arguments)  # Remote client enqueues; acknowledgement arrives as a notice.
+                return
+            await asyncio.to_thread(action, job_id, **arguments)
+        except Exception as error:  # noqa: BLE001
+            if self.state.chat_session_id == session_id:
+                self._append_chat("Error", f"Sandbox: {error}")
+        else:
+            if self.state.chat_session_id == session_id:
+                self._append_chat("System", notice)
+            self._refresh_sandbox_rail()
 
     @work(group="sandbox-dismiss")
     async def _dismiss_sandbox_workers(self, job_ids: list[str] | None) -> None:

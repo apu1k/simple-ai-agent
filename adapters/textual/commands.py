@@ -21,6 +21,8 @@ INPUT_COMMANDS = [
     "\\safety",
     "\\autoapply",
     "\\sandbox_dismiss",
+    "\\steer",
+    "\\resume",
     "\\chats",
     "\\new_chat",
     "\\history",
@@ -34,6 +36,31 @@ INPUT_COMMANDS = [
     "\\theme",
     "\\quit",
 ]
+
+
+RESUME_OPTIONS = "[--steps N] [--hours H] [--cost USD]"
+
+
+def _resume_args(options: list[str]) -> dict[str, int | float]:
+    arguments: dict[str, int | float] = {}
+    flags = {
+        "--steps": ("extra_steps", 2400),
+        "--hours": ("extra_deadline_seconds", 24),
+        "--cost": ("max_cost_usd", 1000),
+    }
+    if len(options) % 2:
+        raise ValueError("Missing option value")
+    for flag, raw in zip(options[::2], options[1::2], strict=True):
+        if flag not in flags:
+            raise ValueError("Unknown resume option")
+        key, maximum = flags[flag]
+        if key in arguments:
+            raise ValueError("Duplicate resume option")
+        value = int(raw) if flag == "--steps" else float(raw)
+        if not 0 <= value <= maximum:
+            raise ValueError("Resume option out of range")
+        arguments[key] = value * 3600 if flag == "--hours" else value
+    return arguments
 
 
 @work(group="safety-command")
@@ -67,7 +94,7 @@ def _handle_command(self: AgentTextualApp, text: str) -> None:
             "Supported Textual commands: \\help, \\models, \\settings, \\pending, \\chats, \\new_chat, "
             "\\history, \\reload_context, \\reload_runtime, \\compact, \\reset, \\pwd, \\cd, \\state, \\theme, \\quit\n"
             "\\safety (F6): review incidents; \\safety status: show watcher, mode and open count.\n"
-            "\\autoapply [off|trusted_only|all_safe|status]: change or show Head Auto-Apply mode.\n"
+            "\\autoapply [off|trusted_only|all_safe|status]: change or show the saved Head Auto-Apply mode.\n"
             "\\reload_context: reload the last 32 saved turns without intermediate tool exchanges; "
             "start a fresh provider conversation on the next message.\n"
             "\\compact: elide large tool output older than the last 3 turns now; "
@@ -77,7 +104,10 @@ def _handle_command(self: AgentTextualApp, text: str) -> None:
             "refresh your browser after they come back up.\n"
             "\\reload_runtime --check: verify the stack without draining or restarting it.\n"
             "\\sandbox_dismiss [job_id]: hide one finished worker or all "
-            "visible finished workers with no pending apply or cleanup hold.",
+            "visible finished workers with no pending apply or cleanup hold.\n"
+            "\\steer <job_id> <message>: queue a live note for a queued, running or paused sandbox worker.\n"
+            f"\\resume <job_id> {RESUME_OPTIONS}: resume a paused worker. "
+            "Steps and hours add to the current limits; cost sets the USD cap.",
         )
         return
 
@@ -104,6 +134,26 @@ def _handle_command(self: AgentTextualApp, text: str) -> None:
             self._append_chat("System", "Usage: \\sandbox_dismiss [job_id]")
         else:
             self._dismiss_sandbox_workers(text.strip().split()[1:] or None)
+        return
+
+    if parts[:1] == ["\\steer"]:
+        words = text.strip().split(maxsplit=2)
+        if len(words) != 3 or len(words[2]) > 4000:
+            self._append_chat("System", "Usage: \\steer <job_id> <message> (up to 4000 characters)")
+        else:
+            self._control_sandbox_worker(self.state.chat_session_id, words[1], message=words[2])
+        return
+
+    if parts[:1] == ["\\resume"]:
+        words = text.split()
+        try:
+            if len(words) < 2 or words[1].startswith("--"):
+                raise ValueError("Missing job ID")
+            arguments = _resume_args(parts[2:])
+        except ValueError:
+            self._append_chat("System", f"Usage: \\resume <job_id> {RESUME_OPTIONS}")
+        else:
+            self._control_sandbox_worker(self.state.chat_session_id, words[1], **arguments)
         return
 
     if parts[:1] == ["\\reload_runtime"]:

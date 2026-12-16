@@ -39,7 +39,7 @@ from runtime.head_safety import HeadSafetyController
 from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.prompt import build_system_prompt
-from runtime.sandbox_rail import dismiss_sandbox_jobs
+from runtime.sandbox_rail import dismiss_sandbox_jobs, resume_sandbox_job, steer_sandbox_job
 from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
     GEMINI_THINKING_LEVELS,
@@ -146,6 +146,24 @@ class AgentRuntime:
             self._require_open()
             edit_store = self.state.edit_store
         return dismiss_sandbox_jobs(job_ids, edit_store=edit_store)
+
+    def steer_sandbox_worker(self, job_id: str, message: str) -> dict:
+        with self._condition:
+            self._require_open()
+            result = steer_sandbox_job(job_id, message)
+            self._publish("state_changed")
+            return result
+
+    def resume_sandbox_worker(
+        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+    ) -> dict:
+        with self._condition:
+            self._require_open()
+            result = resume_sandbox_job(
+                job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd,
+            )
+            self._publish("state_changed")
+            return result
 
     def safety_status(self) -> dict:
         return self.head_safety.status()
