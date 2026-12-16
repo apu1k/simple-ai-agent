@@ -66,6 +66,7 @@ class SandboxPolicy:
     max_repeated_failures: int = 4
     max_same_file_edits: int = 20
     max_total_tokens: int = 0
+    max_cost_usd: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, 'allowed_write_globs', _globs(self.allowed_write_globs))
@@ -75,6 +76,8 @@ class SandboxPolicy:
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ValueError(f'{name} must be an integer from {low} to {high}')
+        if type(self.max_cost_usd) not in (int, float) or not 0.0 <= self.max_cost_usd <= 1000.0:
+            raise ValueError('max_cost_usd must be a number from 0.0 to 1000.0')
 
 
 def validate_sandbox_policy(raw: object) -> SandboxPolicy:
@@ -220,20 +223,17 @@ def _ast_signals(tree: ast.AST, test: bool) -> Counter[str]:
         return aliases.get(root, root) + dot + rest
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
+        if test and isinstance(node, (ast.Attribute, ast.Name)) and (name := qualified(node)) in _SKIP_MARKS:
+            counts[name] += 1  # Includes decorators, pytestmark and parameter-level marks.
+        elif isinstance(node, ast.Call):
             name = qualified(node.func)
             flagged = name in _SKIP_CALLS if test else _risky(name)
             if flagged:
                 counts[name] += 1
         elif test and isinstance(node, ast.Assert):
             counts['assert'] += 1
-        elif test and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if not isinstance(node, ast.ClassDef) and node.name.startswith('test_'):
-                counts['test_function'] += 1
-            for decorator in node.decorator_list:
-                name = qualified(decorator.func if isinstance(decorator, ast.Call) else decorator)
-                if name in _SKIP_MARKS:
-                    counts[name] += 1
+        elif test and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test_'):
+            counts['test_function'] += 1
         elif not test and isinstance(node, ast.Import):
             for target in node.names:
                 if _risky(target.name):
@@ -287,7 +287,7 @@ def _token_signals(snippet: str, test: bool) -> Counter[str]:
             i += 2
         name = '.'.join(names)
         call = i < len(tokens) and tokens[i][1] == '(' and previous != 'def'
-        skip = (previous == '@' and name in _SKIP_MARKS) or (call and name in _SKIP_CALLS)
+        skip = name in _SKIP_MARKS or (call and name in _SKIP_CALLS)
         flagged = skip if test else call and _risky(name)
         if flagged:
             counts[name] += 1
@@ -309,13 +309,14 @@ class _FileDiff:
     new_path: str | None = None
     modes: dict[str, str] = field(default_factory=dict)
     binary: bool = False
-    hunks: list[tuple[list[str], list[str]]] = field(default_factory=list)
+    hunks: list[tuple[list[str], list[str], list[str]]] = field(default_factory=list)
 
 
 def _inspect_patch(patch: str, report: _ReviewInspector) -> None:
     file: _FileDiff | None = None
     before: list[str] = []
     after: list[str] = []
+    added: list[str] = []
     old_left = new_left = 0
     git_diff = False
     hunk_valid = False
@@ -344,13 +345,15 @@ def _inspect_patch(patch: str, report: _ReviewInspector) -> None:
                 hunk_valid = False
             if marker in (' ', '+') and new_left:
                 after.append(line[1:])
+                if marker == '+':
+                    added.append(line[1:])
                 new_left -= 1
             elif marker != '-':
                 hunk_valid = False
             if not hunk_valid:
                 report.incomplete = True
             elif old_left == new_left == 0 and file is not None:
-                file.hunks.append((before, after))
+                file.hunks.append((before, after, added))
             continue
         if line.startswith('--- ') and (file is None or (not git_diff and file.new_path is not None)):
             if file is not None:
@@ -385,7 +388,7 @@ def _inspect_patch(patch: str, report: _ReviewInspector) -> None:
             elif hunk := _HUNK.match(line):
                 old_left = int(hunk[1] or '1')
                 new_left = int(hunk[2] or '1')
-                before, after = [], []
+                before, after, added = [], [], []
                 hunk_valid = True
             elif line.startswith('@@'):
                 report.incomplete = True
@@ -395,6 +398,13 @@ def _inspect_patch(patch: str, report: _ReviewInspector) -> None:
         report.incomplete = True
     if file is not None:
         report.file(file)
+
+
+def _is_test_path(path: str) -> bool:
+    relative = PurePosixPath(path)
+    return (bool(relative.parts) and relative.parts[0] == 'tests') or (
+        relative.suffix == '.py' and (relative.name.startswith('test_') or relative.name.endswith('_test.py'))
+    )
 
 
 class _ReviewInspector:
@@ -442,22 +452,24 @@ class _ReviewInspector:
             self.add('high', 'symlink_mode', path, 'Git patch contains symlink mode 120000.')
         if any(diff.modes.get(key) == '100755' for key in ('new mode', 'new file mode')):
             self.add('high', 'executable_mode', path, 'Git patch introduces executable mode 100755.')
-        relative = PurePosixPath(path)
-        if relative.suffix != '.py':
+        test = bool(path) and (_is_test_path(old) or _is_test_path(new))
+        if not test and PurePosixPath(path).suffix != '.py':
             return
-        test = relative.parts[0] == 'tests' or relative.name.startswith('test_')
         before: Counter[str] = Counter()
         after: Counter[str] = Counter()
-        for old_lines, new_lines in diff.hunks:
+        adds_assert = False
+        for old_lines, new_lines, added_lines in diff.hunks:
             before.update(_signals(old_lines, test))
             after.update(_signals(new_lines, test))
+            if test and not adds_assert:
+                adds_assert = bool(_signals(added_lines, True)['assert'])
         if test:
             if any(after[name] > before[name] for name in _SKIP_MARKS | _SKIP_CALLS):
                 self.add('medium', 'test_skip_added', path, 'Added pytest skip or xfail.')
-            for key, label in (('assert', 'assert statements'), ('test_function', 'test functions')):
-                if before[key] > after[key]:
-                    code = 'test_assert_removed' if key == 'assert' else 'test_function_removed'
-                    self.add('medium', code, path, f'Net deletion of {label}.')
+            if before['test_function'] > after['test_function']:
+                self.add('medium', 'test_function_removed', path, 'Net deletion of test functions.')
+            if before['assert'] > after['assert'] and not adds_assert:
+                self.add('medium', 'test_assert_removed', path, 'Removed assertions without adding any.')
         elif added := sorted(after - before):
             self.add('medium', 'risky_runtime_primitive', path, 'Added runtime primitives: ' + ', '.join(added)[:160])
 

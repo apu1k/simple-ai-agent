@@ -548,15 +548,15 @@ def test_context_limit_without_usable_compaction(
 
 
 def test_increased_limit_upper_bounds_are_accepted() -> None:
-    assert callable(make_gate_c_session(client=ChatClient([]), task_prompt="inspect", max_steps=200,
-                                        max_tool_calls=500, deadline_seconds=7200, keep_recent_steps=20,
+    assert callable(make_gate_c_session(client=ChatClient([]), task_prompt="inspect", max_steps=2400,
+                                        max_tool_calls=10000, deadline_seconds=86400, keep_recent_steps=20,
                                         max_history_bytes=8 * 1024 * 1024))
 
 
 @pytest.mark.parametrize(("name", "value"), [
-    ("max_steps", 201), ("max_steps", True), ("max_tool_calls", 501), ("max_tool_calls", 1.5),
-    ("deadline_seconds", 7201), ("deadline_seconds", True), ("deadline_seconds", float("nan")),
-    ("deadline_seconds", float("inf")), ("keep_recent_steps", 0), ("keep_recent_steps", 21),
+    ("max_steps", 2401), ("max_steps", True), ("max_tool_calls", 10001), ("max_tool_calls", 1.5),
+    ("deadline_seconds", 86401), ("deadline_seconds", True), ("deadline_seconds", float("nan")),
+    ("deadline_seconds", float("inf")), ("keep_recent_steps", -1), ("keep_recent_steps", 21),
     ("compact_trigger_bytes", True), ("compact_trigger_bytes", 32767), ("compact_trigger_bytes", 2 * 1024 * 1024),
     ("max_history_bytes", 65535), ("max_history_bytes", 8 * 1024 * 1024 + 1),
 ])
