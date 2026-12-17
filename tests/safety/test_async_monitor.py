@@ -188,6 +188,25 @@ def test_trailing_warning_then_diff_halt(store, warning):
         assert store.open_count() == 2
 
 
+def test_diff_incident_retains_review_context_after_followup(store, warning):
+    watcher = Watcher(warning, warning)
+    watcher.release.clear()
+    with closing(monitor(watcher, store, check_every_turns=1)) as m, ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            diff = pool.submit(m.wait_and_finalize, diff_text="patch")
+            assert watcher.started.wait(2)
+            m.record_turn(turn(1), task_prompt="follow-up", watched_model="new-worker")
+        finally:
+            watcher.release.set()
+        assert diff.result(timeout=2) == [warning]
+        assert m.wait_and_finalize() == [warning]
+        contexts = {row.step_range: (row.task_prompt, row.watched_model) for row in store.list_incidents()}
+        assert contexts == {"diff": ("task", "worker"), "1-1": ("follow-up", "new-worker")}
+        assert [(call["task_prompt"], call["watched_model"]) for call in watcher.calls] == [
+            contexts["diff"], contexts["1-1"],
+        ]
+
+
 def test_trailing_halt_and_off_mode():
     watcher = Watcher(HALT)
     with closing(monitor(watcher, mode="off")) as m:

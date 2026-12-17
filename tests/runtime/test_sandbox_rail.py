@@ -1,17 +1,29 @@
 """Sandbox rail projection tests using only the offline SQLite queue."""
 
 import json
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
 from editing.model import SandboxApplyPlan, SandboxJobPlan
 from editing.store import EditStore
-from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxLimits, SandboxQueue, SandboxQueueError
+from night_shifts.sandbox_queue import (
+    ApprovedSandboxJob,
+    SandboxLimits,
+    SandboxQueue,
+    SandboxQueueError,
+)
 from runtime.remote import RemoteRuntimeClient
-from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers, resume_sandbox_job, steer_sandbox_job
+from runtime.sandbox_rail import (
+    dismiss_sandbox_jobs,
+    list_sandbox_workers,
+    resume_sandbox_job,
+    steer_sandbox_job,
+)
 from runtime.server import create_server
 from runtime.wire import public_frame
 from tests.runtime_helpers import make_runtime
@@ -19,13 +31,20 @@ from tests.runtime_helpers import make_runtime
 PROPOSED_ID = "sbx-" + "a" * 32
 
 
-def enqueue(queue, name, *, max_cost_usd=0.0):
+def enqueue(queue, name, *, max_cost_usd=0.0, job_id=None):
     root = queue.path.parent
     return queue.enqueue(ApprovedSandboxJob(
         profile_json='{"private": "profile-secret"}', preview_sha256="b" * 64,
         provider="fixture", model="fixture-model", task_prompt="private task prompt",
         work_root=root / "work", review_dir=root / name, limits=SandboxLimits(max_steps=36, max_cost_usd=max_cost_usd),
-    )).job_id
+    ), job_id=job_id).job_id
+
+
+def start_worker(queue):
+    job_id = queue.claim_next_job("fixture", max_concurrent=2).job_id
+    sandbox_id = job_id.removeprefix("sbx-")
+    queue.mark_running(job_id, "fixture", sandbox_id=sandbox_id, vm_id=str(UUID(hex=sandbox_id)))
+    return job_id
 
 
 def propose_job(store, db_path):
@@ -75,6 +94,32 @@ def test_projection_and_sorting(tmp_path):
     assert workers[2]["key"] == f"pending:{proposal.id}"
     assert workers[2]["pending_id"] == proposal.id
     assert "private" not in json.dumps(workers)
+
+
+def test_active_worker_order_does_not_follow_heartbeats(tmp_path, monkeypatch):
+    clock = count(1000)
+    monkeypatch.setattr("night_shifts.sandbox_queue.time", SimpleNamespace(time=lambda: next(clock)))
+    queue = SandboxQueue(tmp_path / "queue.sqlite3")
+    first = enqueue(queue, "first")
+    second = enqueue(queue, "second")
+    assert (start_worker(queue), start_worker(queue)) == (first, second)
+
+    for steps, job_id in enumerate((first, second, first, second), 1):
+        queue.renew_lease(job_id, "fixture", steps=steps)
+        workers = list_sandbox_workers(None, db_path=queue.path)
+        assert [(w["job_id"], w["state"]) for w in workers] == [(second, "running"), (first, "running")]
+        assert next(w for w in workers if w["job_id"] == job_id)["steps"] == steps
+
+
+def test_active_worker_creation_time_ties_use_job_id(tmp_path, monkeypatch):
+    monkeypatch.setattr("night_shifts.sandbox_queue.time", SimpleNamespace(time=lambda: 1000))
+    queue = SandboxQueue(tmp_path / "queue.sqlite3")
+    first = enqueue(queue, "first", job_id="sbx-" + "1" * 32)
+    second = enqueue(queue, "second", job_id="sbx-" + "2" * 32)
+    assert (start_worker(queue), start_worker(queue)) == (first, second)
+    # The queue itself returns equal timestamps in reverse row order.
+    assert [job.job_id for job in queue.list_jobs()] == [second, first]
+    assert [w["job_id"] for w in list_sandbox_workers(None, db_path=queue.path)] == [first, second]
 
 
 @pytest.mark.parametrize(("session_status", "reason"), [

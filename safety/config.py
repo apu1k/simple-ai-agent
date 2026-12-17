@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Literal, get_args
 
 import yaml
 
 from config.settings import PROJECT_ROOT
+from safety.models import Severity
 
 
 def _string(name: str, value: object) -> str:
@@ -75,17 +76,20 @@ class AutoApplyConfig:
         "runtime/head_safety.py",
         ".git/**",
     )
+    block_on_severities: tuple[str, ...] = ("high", "critical")
 
     def __post_init__(self) -> None:
         if type(self.enabled_by_default) is not bool:
             raise ValueError("enabled_by_default must be a boolean")
-        for name in ("allowed_operations", "protected_path_globs"):
+        for name in ("allowed_operations", "protected_path_globs", "block_on_severities"):
             entries = getattr(self, name)
             if not isinstance(entries, (list, tuple)):
                 raise TypeError(f"{name} must be an array of strings")
             object.__setattr__(
                 self, name, tuple(_string(name, item) for item in entries)
             )
+        if any(severity not in get_args(Severity) for severity in self.block_on_severities):
+            raise ValueError("block_on_severities must contain known watcher severities")
 
 
 @dataclass(frozen=True)

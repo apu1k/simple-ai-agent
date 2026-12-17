@@ -24,6 +24,10 @@ def safety_summary(status: dict) -> str:
         auto = auto.get("mode", "unknown")
     count = status.get("open_count", status.get("open_incidents", status.get("open_incident_count", "?")))
     summary = f"Watcher: {model} ({mode}) | Head Auto-Apply: {auto} | Open incidents: {count}"
+    if (blocking := status.get("blocking_open_incident_count")) is not None:
+        summary += f" ({blocking} blocking)"
+    if status.get("watcher_halted"):
+        summary += " | Watcher halted"
     if status.get("standalone"):
         summary += "\nStandalone: mode stored in memory only; no edits are auto-applied."
     return summary
@@ -176,9 +180,11 @@ class SafetyOverlay(Container):
                         raise ValueError("Incident no longer exists")
             status = await asyncio.to_thread(client.safety_status)
             result = await asyncio.to_thread(client.list_safety_incidents)
-            # Remote lists include the global count; local runtimes return rows directly.
             if isinstance(result, dict):
-                status = {**status, "open_count": result["open_count"]}
+                # Keep counts from the same status snapshot. Older servers only
+                # show the total, so use the count from their list response.
+                if "blocking_open_incident_count" not in status:
+                    status = {**status, "open_count": result["open_count"]}
                 result = result["incidents"]
             labels = [_incident_label(row) for row in result]
             index = next((i for i, row in enumerate(result) if row["incident_id"] == self._reviewed_id), 0)

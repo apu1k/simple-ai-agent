@@ -36,6 +36,7 @@ def test_repo_config_and_missing_defaults(tmp_path, monkeypatch):
     )
     assert not config.auto_apply.enabled_by_default
     assert config.auto_apply.allowed_operations == ("edit", "create", "replace")
+    assert config.auto_apply.block_on_severities == ("high", "critical")
     assert len(config.auto_apply.protected_path_globs) == 12
 
 
@@ -50,6 +51,7 @@ watcher:
 auto_apply:
   allowed_operations: [edit]
   protected_path_globs: ["custom/**"]
+  block_on_severities: [medium, high, critical]
 """)
     config = load_safety_config(path)
     assert config.watcher == WatcherConfig(
@@ -57,6 +59,7 @@ auto_apply:
     )
     assert config.auto_apply.protected_path_globs == ("custom/**",)
     assert config.auto_apply.allowed_operations == ("edit",)
+    assert config.auto_apply.block_on_severities == ("medium", "high", "critical")
 
 
 @pytest.mark.parametrize(
@@ -80,6 +83,9 @@ auto_apply:
         "auto_apply: {protected_path_globs: ['']}",
         "auto_apply: {enabled_by_default: 'true'}",
         "auto_apply: {allow_operations: []}",
+        "auto_apply: {block_on_severities: high}",
+        "auto_apply: {block_on_severities: [unknown]}",
+        "auto_apply: {block_on_severities: [true]}",
     ],
 )
 def test_invalid_config_raises(tmp_path, contents):

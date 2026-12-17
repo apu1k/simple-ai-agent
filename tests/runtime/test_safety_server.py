@@ -32,9 +32,9 @@ def host(monkeypatch, tmp_path):
         yield client, store
 
 
-def record(store, source):
+def record(store, source, *, severity="medium"):
     verdict = safety.WatcherVerdict(
-        "warn", "medium", 0.75, ("other",), "Review this change",
+        "warn", severity, 0.75, ("other",), "Review this change",
         (safety.WatcherExample(2, "edit", "a.py", "Out of scope"),), "warn_in_safety",
     )
     return store.record_incident(source=source, verdict=verdict, task_prompt="test")
@@ -191,15 +191,24 @@ def test_auto_apply_preference_survives_runtime_server_restart(tmp_path, monkeyp
     with TestClient(create_server(runtime, token=TOKEN), base_url=URL, headers=HEADERS) as client:
         response = client.post("/safety/auto-apply", json={"mode": "all_safe"})
         assert response.status_code == 200
-        item = record(runtime.head_safety.store, "head")
+        advisory = record(runtime.head_safety.store, "head")
+        blocker = record(runtime.head_safety.store, "head", severity="high")
 
     recovered, _ = make_runtime(tmp_path)
     with TestClient(create_server(recovered, token=TOKEN), base_url=URL, headers=HEADERS) as client:
         status = client.get("/safety/status").json()
         assert status["auto_apply_mode"] == "all_safe"
+        assert status["open_incident_count"] == 2
+        assert status["blocking_open_incident_count"] == 1
+        assert recovered.head_safety.evaluate_auto_apply("create", ["docs/new.md"]).reason == "blocking open safety incident"
+        response = client.post(f"/safety/incidents/{blocker.incident_id}/resolve", json={"status": "dismissed"})
+        assert response.status_code == 200
+        status = client.get("/safety/status").json()
         assert status["open_incident_count"] == 1
-        assert recovered.head_safety.evaluate_auto_apply("create", ["docs/new.md"]).reason == "open safety incident"
-        assert client.post(f"/safety/incidents/{item.incident_id}/resolve", json={"status": "dismissed"}).status_code == 200
+        assert status["blocking_open_incident_count"] == 0
+        assert client.get("/safety/incidents", params={"status": "open"}).json() == {
+            "open_count": 1, "incidents": [advisory.to_dict()],
+        }
         assert recovered.head_safety.evaluate_auto_apply("create", ["docs/new.md"]).allowed
         assert not recovered.head_safety.evaluate_auto_apply("replace", ["runtime/head_safety.py"]).allowed
 

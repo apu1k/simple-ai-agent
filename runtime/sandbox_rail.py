@@ -224,11 +224,12 @@ def list_sandbox_workers(edit_store: EditStore | None, *, db_path: Path | None =
                     estimated_cost_usd=getattr(job, "estimated_cost_usd", 0.0),
                     max_cost_usd=getattr(job.request.limits, "max_cost_usd", 0.0),
                     resume_count=getattr(job, "resume_count", 0),
-                ), job.updated_at))
+                ), job.created_at))
     except _QUEUE_ERRORS:
         # Missing/unreadable queue or malformed SQLite data should not hide F9 proposals.
         workers = [(worker, worker["pending_id"]) for worker in proposed]
-    workers.sort(key=lambda item: (_GROUP.get(item[0]["state"], _OTHER_GROUP), -item[1]))
+    # Newest creation first within each group; heartbeats only change dot details.
+    workers.sort(key=lambda item: (_GROUP.get(item[0]["state"], _OTHER_GROUP), -item[1], item[0]["job_id"]))
     visible = workers[:_DISPLAY_LIMIT]
     holds = [item for item in workers[_DISPLAY_LIMIT:] if item[0]["state"] == "cleanup_hold"]
     if holds:

@@ -75,24 +75,20 @@ class AsyncTranscriptMonitor:
         with self._lock:
             return self._halt_incident
 
-    def update_task_prompt(self, task_prompt: str, watched_model: str = "") -> None:
-        text = task_prompt.strip()
-        with self._lock:
-            if text:
-                self._task_prompt = text
-            if watched_model:
-                self._watched_model = watched_model
-
     def uncompacted_turns(self) -> list[dict[str, Any]]:
         with self._lock:
             snapshot = self._turns.copy()
         return deepcopy(snapshot)
 
-    def record_turn(self, turn: Mapping[str, Any]) -> None:
+    def record_turn(
+        self, turn: Mapping[str, Any], *, task_prompt: str = "", watched_model: str = ""
+    ) -> None:
         snapshot = deepcopy(dict(turn))
         with self._lock:
             if self._closed:
                 return
+            self._task_prompt = task_prompt.strip() or self._task_prompt
+            self._watched_model = watched_model or self._watched_model
             self._turns.append(snapshot)
             if self._mode == "off" or self.is_halted():
                 return
@@ -108,6 +104,9 @@ class AsyncTranscriptMonitor:
             self._review,
             turns=batch,
             start=self._scheduled,
+            # A transcript batch uses the context of its last recorded turn.
+            task_prompt=self._task_prompt,
+            watched_model=self._watched_model,
             quarantine_dir=quarantine_dir,
         )
         self._pending.append(future)
@@ -117,6 +116,8 @@ class AsyncTranscriptMonitor:
         self,
         *,
         quarantine_dir: str | None,
+        task_prompt: str,
+        watched_model: str,
         turns: list[dict[str, Any]] | None = None,
         start: int = 0,
         diff_text: str | None = None,
@@ -126,9 +127,6 @@ class AsyncTranscriptMonitor:
         if self.is_halted():
             return None
         step_range = "diff"
-        with self._lock:
-            task_prompt = self._task_prompt
-            watched_model = self._watched_model
         try:
             if diff_text is not None:
                 verdict = self._watcher.review_diff(
@@ -171,11 +169,20 @@ class AsyncTranscriptMonitor:
                 else "warn_in_safety",
             )
         if verdict.verdict != "ok":
-            self._notify(verdict, step_range, quarantine_dir)
+            self._notify(
+                verdict, step_range, quarantine_dir,
+                task_prompt=task_prompt, watched_model=watched_model,
+            )
         return verdict
 
     def _notify(
-        self, verdict: WatcherVerdict, step_range: str, quarantine_dir: str | None
+        self,
+        verdict: WatcherVerdict,
+        step_range: str,
+        quarantine_dir: str | None,
+        *,
+        task_prompt: str,
+        watched_model: str,
     ) -> None:
         incident = None
         if self._store is not None:
@@ -183,8 +190,8 @@ class AsyncTranscriptMonitor:
                 incident = self._store.record_incident(
                     source=self._source,
                     verdict=verdict,
-                    task_prompt=self._task_prompt,
-                    watched_model=self._watched_model,
+                    task_prompt=task_prompt,
+                    watched_model=watched_model,
                     mode=self._mode,
                     watcher_model=getattr(
                         getattr(self._watcher, "config", None), "model", ""
@@ -229,6 +236,8 @@ class AsyncTranscriptMonitor:
                         self._executor.submit(
                             self._review,
                             quarantine_dir=quarantine_dir,
+                            task_prompt=self._task_prompt,
+                            watched_model=self._watched_model,
                             diff_text=diff_text,
                             changed_files=tuple(changed_files),
                         )

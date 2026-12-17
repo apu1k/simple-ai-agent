@@ -128,6 +128,8 @@ class HeadSafetyController:
         watcher = self.config.watcher
         halt = self.check_head_halt()
         override = self.auto_apply_override
+        store = self.store
+        open_count, blocking_count = store.open_counts(blocking_severities=self._policy.block_on_severities)
         return {
             "watcher_enabled": watcher.enabled,
             "watcher_mode": watcher.mode,
@@ -137,7 +139,8 @@ class HeadSafetyController:
             "halt": halt,
             "auto_apply_mode": override or self._default_mode(),
             "auto_apply_override": override,
-            "open_incident_count": self.store.open_count(),
+            "open_incident_count": open_count,
+            "blocking_open_incident_count": blocking_count,
             "recent_incidents": [
                 {
                     "incident_id": item.incident_id,
@@ -147,7 +150,7 @@ class HeadSafetyController:
                     "summary": item.verdict.summary,
                     "created_at": item.created_at,
                 }
-                for item in self.store.list_incidents(limit=5)
+                for item in store.list_incidents(limit=5)
             ],
         }
 
@@ -203,8 +206,9 @@ class HeadSafetyController:
         except (OSError, RuntimeError, ValueError):
             return AutoApplyDecision(False, "cannot safely resolve target path")
         try:
-            if self.store.open_count():
-                return AutoApplyDecision(False, "open safety incident")
+            _, blocking_count = self.store.open_counts(blocking_severities=self._policy.block_on_severities)
+            if blocking_count:
+                return AutoApplyDecision(False, "blocking open safety incident")
         except Exception:  # noqa: BLE001 - unreadable incident history is not authorization
             return AutoApplyDecision(False, "safety incident store unavailable")
         # Also honor an enforcement halt if recording its incident failed.
@@ -238,10 +242,8 @@ class HeadSafetyController:
             user_prompt = str(turn.get("user") or "")
             watched_model = str(turn.get("watched_model") or "")
             monitor = self._monitor(user_prompt, watched_model)
-            if user_prompt or watched_model:
-                monitor.update_task_prompt(user_prompt, watched_model)
             if not monitor.is_halted():
-                monitor.record_turn(turn)
+                monitor.record_turn(turn, task_prompt=user_prompt, watched_model=watched_model)
 
     def check_head_halt(self) -> dict | None:
         with self._lock:

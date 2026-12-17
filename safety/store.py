@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from threading import RLock
 from typing import get_args
@@ -167,6 +168,22 @@ class SafetyIncidentStore:
             return self._db.execute(
                 "SELECT count(*) FROM incidents WHERE status='open'"
             ).fetchone()[0]
+
+    def open_counts(self, *, blocking_severities: Sequence[str]) -> tuple[int, int]:
+        """Return (total, blocking) from one snapshot of all open incidents.
+
+        Halts always block. Invalid stored verdicts raise so callers can fail closed.
+        """
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT verdict FROM incidents WHERE status='open'"
+            ).fetchall()
+        blocking = 0
+        for row in rows:
+            verdict = WatcherVerdict.from_dict(json.loads(row["verdict"]))
+            if verdict.verdict == "halt" or verdict.severity in blocking_severities:
+                blocking += 1
+        return len(rows), blocking
 
     def update_status(
         self, incident_id: str, status: Status, note: str = ""

@@ -15,6 +15,8 @@ watcher:
 auto_apply:
   enabled_by_default: false
   allowed_operations: ["edit", "create", "replace"]
+  # Open halt verdicts always block, regardless of severity.
+  block_on_severities: ["high", "critical"]
   protected_path_globs:
     - "safety/**"
     - "config/safety.yaml"

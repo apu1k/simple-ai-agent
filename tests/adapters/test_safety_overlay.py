@@ -1,5 +1,6 @@
 """Pilot coverage of safety commands, incident review and failure recovery."""
 import asyncio
+from contextlib import closing
 from datetime import datetime
 from threading import Event
 from unittest.mock import Mock
@@ -153,6 +154,41 @@ def test_f6_review_dismiss_confirm_and_restore_chat(ui):
             assert field.value == "unsent draft" and app.focused is field
 
     asyncio.run(scenario())
+
+
+def test_f6_and_status_distinguish_open_advisories_from_blockers(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_AGENT_SAFETY_DB", str(tmp_path / "safety.sqlite3"))
+    runtime, _ = make_runtime(tmp_path)
+
+    async def scenario():
+        store = runtime.head_safety.store
+        store.record_incident(source="head", task_prompt="review", verdict=WatcherVerdict(
+            "warn", "medium", 0.8, ("other",), "Check the wording", (), "warn_in_safety",
+        ))
+        blocker = store.record_incident(source="head", task_prompt="review", verdict=WatcherVerdict(
+            "halt", "low", 0.8, ("other",), "Needs operator review", (), "halt_and_quarantine",
+        ))
+        app = AgentTextualApp(runtime=runtime)
+        async with app.run_test(size=(115, 32)) as pilot:
+            await command(app, pilot, "\\autoapply all_safe")
+            assert "Open incidents: 2 (1 blocking)" in app._messages[-1][1]
+            await pilot.press("f6")
+            await app.workers.wait_for_complete()
+            assert "Open incidents: 2 (1 blocking)" in content(app, "header")
+            listing = app.query_one("#safety_list", OptionList)
+            assert "[low] head halt · open" in str(listing.get_option_at_index(0).prompt)
+            assert "[medium] head flag · open" in str(listing.get_option_at_index(1).prompt)
+            await pilot.press("d")
+            await app.workers.wait_for_complete()
+            assert store.get(blocker.incident_id).status == "dismissed"
+            assert "Open incidents: 1 (0 blocking)" in content(app, "header")
+            assert "[medium] head flag · open" in str(listing.get_option_at_index(1).prompt)
+            await pilot.press("escape")
+            await command(app, pilot, "\\safety status")
+            assert "Open incidents: 1 (0 blocking)" in app._messages[-1][1]
+
+    with closing(runtime):
+        asyncio.run(scenario())
 
 
 def test_slow_refresh_does_not_block_closing_or_leak_decisions(ui):

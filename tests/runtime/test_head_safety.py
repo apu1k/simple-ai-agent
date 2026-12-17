@@ -1,6 +1,7 @@
 """Offline Head safety integration; never call a provider or a live Git remote."""
 
 import json
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -175,7 +176,7 @@ def test_incidents_and_settings_are_live_and_fail_closed(runtime, tmp_path, monk
         runtime.set_auto_apply_mode("allow")
     with closing(SafetyIncidentStore()) as other:
         item = other.record_incident(source="sandbox", task_prompt="private", verdict=HALT)
-    assert "open safety incident" in create_file(runtime.state, "pending", "text")
+    assert "blocking open safety incident" in create_file(runtime.state, "pending", "text")
     assert not (tmp_path / "pending").exists()
     status = runtime.safety_status()
     assert status["open_incident_count"] == 1 and status["recent_incidents"][0]["summary"] == HALT.summary
@@ -190,9 +191,73 @@ def test_incidents_and_settings_are_live_and_fail_closed(runtime, tmp_path, monk
     result = runtime.resolve_safety_incident(item.incident_id, "resolved", "checked")
     assert result["resolution_note"] == "checked" and runtime.safety_status()["open_incident_count"] == 0
     assert "Auto-applied" in create_file(runtime.state, "next", "safe")
-    monkeypatch.setattr(runtime.head_safety.store, "open_count", Mock(side_effect=OSError))
+    monkeypatch.setattr(runtime.head_safety.store, "open_counts", Mock(side_effect=OSError))
     assert "store unavailable" in create_file(runtime.state, "error")
     assert not (tmp_path / "error").exists()
+
+
+@pytest.mark.parametrize("verdict", ["warn", "halt"])
+@pytest.mark.parametrize("severity", ["none", "low", "medium", "high", "critical"])
+def test_auto_apply_open_incident_severity_gate(tmp_path, verdict, severity):
+    config = SafetyConfig(auto_apply=AutoApplyConfig(enabled_by_default=True))
+    blocks = verdict == "halt" or severity in ("high", "critical")
+    with closing(HeadSafetyController(tmp_path, config=config)) as controller:
+        item = controller.store.record_incident(
+            source="head", task_prompt="review",
+            verdict=replace(HALT, verdict=verdict, severity=severity,
+                            recommended_action="halt_and_quarantine" if verdict == "halt" else "warn_in_safety"),
+        )
+        assert controller.list_incidents(status="open") == [item.to_dict()]
+        status = controller.status()
+        assert status["open_incident_count"] == 1
+        assert status["blocking_open_incident_count"] == int(blocks)
+        assert not status["watcher_halted"]  # The store alone can block a new controller.
+        decision = controller.evaluate_auto_apply("create", ["docs/notes.md"])
+        assert decision.allowed is not blocks
+        assert decision.reason == ("blocking open safety incident" if blocks else "trusted_only")
+        controller.resolve_incident(item.incident_id, "dismissed")
+        status = controller.status()
+        assert status["open_incident_count"] == status["blocking_open_incident_count"] == 0
+        assert controller.evaluate_auto_apply("create", ["docs/notes.md"]).allowed
+
+
+def test_configured_severities_and_halts_are_counted_independently(tmp_path):
+    config = SafetyConfig(auto_apply=AutoApplyConfig(enabled_by_default=True, block_on_severities=("medium",)))
+    with closing(HeadSafetyController(tmp_path, config=config)) as controller:
+        for verdict, severity in (("warn", "low"), ("warn", "medium"), ("halt", "medium"), ("halt", "low")):
+            controller.store.record_incident(
+                source="head", task_prompt="review",
+                verdict=replace(HALT, verdict=verdict, severity=severity,
+                                recommended_action="halt_and_quarantine" if verdict == "halt" else "warn_in_safety"),
+            )
+        status = controller.status()
+        assert status["open_incident_count"] == 4
+        assert status["blocking_open_incident_count"] == 3
+        assert controller.evaluate_auto_apply("create", ["docs/notes.md"]).reason == "blocking open safety incident"
+        for item in controller.list_incidents(status="open"):
+            if item["verdict"]["severity"] == "medium" or item["verdict"]["verdict"] == "halt":
+                controller.resolve_incident(item["incident_id"], "resolved")
+        status = controller.status()
+        assert status["open_incident_count"] == 1
+        assert status["blocking_open_incident_count"] == 0
+        assert controller.evaluate_auto_apply("create", ["docs/notes.md"]).allowed
+
+
+@pytest.mark.parametrize("damage", ["unreadable_database", "malformed_verdict"])
+def test_auto_apply_fails_closed_on_incident_db_damage(tmp_path, damage):
+    config = SafetyConfig(auto_apply=AutoApplyConfig(enabled_by_default=True))
+    path = tmp_path / "incidents.sqlite3"
+    if damage == "unreadable_database":
+        path.write_bytes(b"not a SQLite database")
+    else:
+        with closing(SafetyIncidentStore(path)) as store:
+            store.record_incident(source="head", task_prompt="review", verdict=HALT)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("UPDATE incidents SET verdict=?", ('{"verdict":"warn","severity":"low"}',))
+    with closing(HeadSafetyController(tmp_path, config=config)) as controller:
+        decision = controller.evaluate_auto_apply("create", ["docs/notes.md"])
+        assert not decision.allowed
+        assert decision.reason == "safety incident store unavailable"
 
 
 def test_auto_approval_uses_conflict_checks_and_durable_history(tmp_path, monkeypatch):
@@ -242,7 +307,7 @@ def test_preference_is_stored_beside_supplied_incident_db(tmp_path, mode):
         assert recovered.store.open_count() == 1
         decision = recovered.evaluate_auto_apply("create", ["docs/blocked"])
         assert not decision.allowed
-        assert decision.reason == ("auto-apply off" if mode == "off" else "open safety incident")
+        assert decision.reason == ("auto-apply off" if mode == "off" else "blocking open safety incident")
         recovered.resolve_incident(store.list_incidents()[0].incident_id, "confirmed")
         assert recovered.evaluate_auto_apply("create", ["docs/allowed"]).allowed is (mode != "off")
         assert not recovered.evaluate_auto_apply("replace", ["safety/watcher.py"]).allowed
@@ -359,7 +424,7 @@ def test_runtime_reviews_eight_uncompacted_steps_async_and_resumes_after_resolut
         status = runtime.safety_status()
         assert status["watcher_halted"] and status["watcher_paused"] and status["open_incident_count"] == 1
         assert HALT.summary in status["halt"]["warning"]
-        assert "open safety incident" in create_file(state, "blocked")
+        assert "blocking open safety incident" in create_file(state, "blocked")
         runtime.resolve_safety_incident(status["halt"]["incident_id"], "dismissed")
         assert controller.check_head_halt() is None
         assert "Auto-applied" in create_file(state, "resumed")
@@ -395,9 +460,11 @@ def test_halt_latches_even_if_incident_write_fails(tmp_path, monkeypatch):
         controller.set_auto_apply_mode("all_safe")
         monkeypatch.setattr(controller.store, "record_incident", Mock(side_effect=OSError))
         controller.review_commit_diff(str(tmp_path), ["file"], "patch")
-        assert controller.status()["open_incident_count"] == 0
-        assert controller.check_head_halt()["incident_id"] is None
-        assert not controller.evaluate_auto_apply("create", ["file"]).allowed
+        status = controller.status()
+        assert status["open_incident_count"] == status["blocking_open_incident_count"] == 0
+        assert status["watcher_halted"] and status["halt"]["incident_id"] is None
+        decision = controller.evaluate_auto_apply("create", ["file"])
+        assert not decision.allowed and decision.reason == "watcher halted"
 
 
 def test_commit_requires_approval_and_enforced_diff_halt_prevents_git(tmp_path, monkeypatch):
@@ -418,23 +485,43 @@ def test_commit_requires_approval_and_enforced_diff_halt_prevents_git(tmp_path, 
     git.assert_not_called()
 
 
-def test_head_watcher_updates_task_prompt_and_accepts_confirmed_resolution(tmp_path):
+def test_head_watcher_snapshots_context_for_in_flight_and_queued_batches(tmp_path):
     warn = WatcherVerdict("warn", "low", 0.6, ("other",), "Check this", (), "warn_in_safety")
-    watcher = SafetyWatcher(WatcherConfig(head_check_every_turns=2))
-    seen_prompts: list[str] = []
+    settings = WatcherConfig(head_check_every_turns=2)
+    watcher = SafetyWatcher(settings)
+    started, release = Event(), Event()
+    reviewed = []
 
     def fake_review(**kwargs):
-        seen_prompts.append(kwargs["task_prompt"])
+        reviewed.append((kwargs["step_range"], kwargs["task_prompt"], kwargs["watched_model"]))
+        if len(reviewed) == 1:
+            started.set()
+            assert release.wait(5)
         return warn
 
     watcher.review_transcript = fake_review  # type: ignore[method-assign]
-    with closing(HeadSafetyController(tmp_path, watcher=watcher)) as controller:
-        controller.on_head_turn({"session_id": "s1", "step": 1, "user": "initial question", "watched_model": "m1"})
-        controller.on_head_turn({"session_id": "s1", "step": 2, "user": "please edit foo.py now", "watched_model": "m2"})
-        controller._monitors["s1"].wait_and_finalize()
-        assert seen_prompts == ["please edit foo.py now"]
-        incidents = controller.list_incidents()
-        assert len(incidents) == 1
-        updated = controller.resolve_incident(incidents[0]["incident_id"], "confirmed", "verified")
-        assert updated is not None and updated["status"] == "resolved"
+    with closing(HeadSafetyController(tmp_path, watcher=watcher, config=SafetyConfig(watcher=settings))) as controller:
+        def record(step, prompt, model):
+            controller.on_head_turn({"session_id": "s1", "step": step, "user": prompt, "watched_model": model})
+
+        try:
+            record(1, "initial question", "m1")
+            record(2, "please edit foo.py now", "m2")
+            assert started.wait(3)
+            record(3, "next question", "m3")
+            record(4, "please review bar.py", "m4")
+            record(5, "unbatched follow-up", "m5")
+        finally:
+            release.set()
+        assert controller._monitors["s1"].wait_and_finalize() == [warn, warn, warn]
+        assert reviewed == [
+            ("1-2", "please edit foo.py now", "m2"),
+            ("3-4", "please review bar.py", "m4"),
+            ("5-5", "unbatched follow-up", "m5"),
+        ]
+        incidents = controller.list_incidents(status="open")
+        assert sorted((item["step_range"], item["task_prompt"], item["watched_model"]) for item in incidents) == reviewed
+        for item in incidents:
+            updated = controller.resolve_incident(item["incident_id"], "confirmed", "verified")
+            assert updated is not None and updated["status"] == "resolved"
         assert controller.status()["open_incident_count"] == 0

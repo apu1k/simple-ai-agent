@@ -1,6 +1,8 @@
 """Pilot coverage of the worker rail with no real sandbox execution."""
 
 import asyncio
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 from textual.color import Color
@@ -8,7 +10,13 @@ from textual.widgets import Input
 
 from adapters.textual.app import AgentTextualApp, SandboxWorkerDot
 from night_shifts.sandbox_queue import SandboxQueue
-from tests.runtime.test_sandbox_rail import enqueue, finish, propose_apply, propose_job
+from tests.runtime.test_sandbox_rail import (
+    enqueue,
+    finish,
+    propose_apply,
+    propose_job,
+    start_worker,
+)
 from tests.runtime_helpers import make_runtime
 
 
@@ -63,6 +71,52 @@ def test_empty_rail_collapses_and_queued_dot_shows_status(sandbox_ui):
             assert f"Queue a note with \\steer {job_id} <message>." in message
             await pilot.press("f8")
             assert dot.styles.color == Color.parse("#8B5300")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("with_existing_dot", [False, True])
+def test_multi_vm_mount_order_and_heartbeat_widget_identity(sandbox_ui, monkeypatch, with_existing_dot):
+    app, queue = sandbox_ui
+    clock = count(1000)
+    monkeypatch.setattr("night_shifts.sandbox_queue.time", SimpleNamespace(time=lambda: next(clock)))
+    anchor = None
+    if with_existing_dot:
+        anchor = enqueue(queue, "finished")
+        queue.claim_next_job("fixture")
+        finish(queue, anchor)
+
+    async def scenario():
+        async with app.run_test(size=(100, 30)) as pilot:
+            rail = app.query_one("#sandbox_rail")
+            anchor_dot = None
+            if anchor is not None:
+                await wait_until(pilot, lambda: len(rail.children) == 1)
+                anchor_dot = rail.query_one(SandboxWorkerDot)
+            else:
+                assert not rail.children
+
+            # Both running jobs first appear in the same refresh.
+            first = enqueue(queue, "first")
+            second = enqueue(queue, "second")
+            assert (start_worker(queue), start_worker(queue)) == (first, second)
+            expected = [second, first] + ([anchor] if anchor is not None else [])
+            app._refresh_state()
+            await wait_until(pilot, lambda: len(rail.children) == len(expected))
+            mounted = list(rail.children)
+            assert [dot.worker["job_id"] for dot in mounted] == expected
+            if anchor_dot is not None:
+                assert mounted[-1] is anchor_dot
+
+            for steps, job_id in enumerate((first, second, first, second), 1):
+                queue.renew_lease(job_id, "fixture", steps=steps)
+                app._refresh_state()
+                await wait_until(pilot, lambda job_id=job_id, steps=steps: any(
+                    dot.worker["job_id"] == job_id and f"({steps}/36)" in str(dot.tooltip)
+                    for dot in rail.children
+                ))
+                assert [dot.worker["job_id"] for dot in rail.children] == expected
+                assert all(before is after for before, after in zip(mounted, rail.children, strict=True))
 
     asyncio.run(scenario())
 

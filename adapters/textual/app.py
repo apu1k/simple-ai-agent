@@ -31,7 +31,12 @@ from adapters.textual.widgets import ClipboardInput as ClipboardInput  # noqa: P
 from adapters.textual.widgets import SandboxWorkerDot as SandboxWorkerDot  # noqa: PLC0414
 from runtime.events import EventHistoryExpired
 from runtime.reload import RuntimeReloadError, run_reload_check, trigger_runtime_reload
-from runtime.sandbox_rail import dismiss_sandbox_jobs, list_sandbox_workers, paused_label, worker_cost_label
+from runtime.sandbox_rail import (
+    dismiss_sandbox_jobs,
+    list_sandbox_workers,
+    paused_label,
+    worker_cost_label,
+)
 from runtime.state import ModelSettingValue
 
 if TYPE_CHECKING:
@@ -679,16 +684,15 @@ class AgentTextualApp(App):
                         await rail.mount(*(SandboxWorkerDot(worker) for worker in workers))
                 else:
                     # Update existing dots in place so tooltips stay open and never flicker.
-                    next_existing: SandboxWorkerDot | None = None
+                    next_dot: SandboxWorkerDot | None = None
                     for worker in reversed(workers):
                         dot = by_key.get(worker["key"])
                         if dot is not None:
                             dot.update_worker(worker)
-                            next_existing = dot
-                        elif next_existing is not None:
-                            await rail.mount(SandboxWorkerDot(worker), before=next_existing)
                         else:
-                            await rail.mount(SandboxWorkerDot(worker))
+                            dot = SandboxWorkerDot(worker)
+                            await rail.mount(dot, before=next_dot)
+                        next_dot = dot
                 self._sandbox_workers = workers
                 known = self._known_sandbox_states
                 self._known_sandbox_states = {worker["key"]: worker["state"] for worker in workers}
