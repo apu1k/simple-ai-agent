@@ -52,7 +52,7 @@ _MAX_TOOL_OUTPUT = 32 * 1024
 _LEGACY_READ_LIMIT = 256 * 1024  # Whole-file limit in the baked worker-v2 guest.
 _MAX_EDITS = 32
 _WRITE_TOOLS = {"apply_patch", "write_file"}
-DEFAULT_MAX_STEPS = 48
+DEFAULT_MAX_STEPS = 96
 DEFAULT_MAX_TOOL_CALLS = 200
 DEFAULT_DEADLINE_SECONDS = 900.0
 DEFAULT_COMPACT_TRIGGER_BYTES = 512 * 1024
@@ -670,7 +670,7 @@ def make_gate_c_session(
             (compact_trigger_bytes != 0 and not 32 * 1024 <= compact_trigger_bytes < max_history_bytes)):
         raise ValueError("compact_trigger_bytes must be zero or at least 32 KiB and below max_history_bytes")
     if keep_recent_steps is None:
-        keep_recent_steps = 1 if compact_every_steps else DEFAULT_KEEP_RECENT_STEPS
+        keep_recent_steps = 2 if compact_every_steps else DEFAULT_KEEP_RECENT_STEPS
     _bounded_int(keep_recent_steps, 0, 20, "keep_recent_steps")
     if type(deadline_seconds) not in (int, float) or not 0 < deadline_seconds <= 86400:
         raise ValueError("deadline_seconds must be positive and at most 86400")

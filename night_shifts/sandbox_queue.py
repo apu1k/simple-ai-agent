@@ -123,14 +123,14 @@ def _validate_capacity(max_concurrent: int, max_total_memory_mb: int, max_total_
 
 @dataclass(frozen=True)
 class SandboxLimits:
-    max_steps: int = 48
+    max_steps: int = 96
     max_tool_calls: int = 200
     deadline_seconds: float = 900.0
     compact_trigger_bytes: int = 512 * 1024
-    keep_recent_steps: int = 1
+    keep_recent_steps: int = 2
     memory_mb: int = 4096
     cpus: int = 2
-    compact_every_steps: int = 8
+    compact_every_steps: int = 16
     max_cost_usd: float = 0.0
     max_stalled_epochs: int = 3
     allow_overlap: bool = True

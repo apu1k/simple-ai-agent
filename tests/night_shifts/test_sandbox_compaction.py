@@ -135,6 +135,7 @@ class Worker:
 
 
 def run_worker(worker: Worker, transport: FakeTransport, **kwargs: Any) -> dict:
+    kwargs.setdefault("keep_recent_steps", 1)
     return make_gate_c_session(client=worker, task_prompt=TASK, compact_every_steps=8, **kwargs)(transport, HELLO)
 
 

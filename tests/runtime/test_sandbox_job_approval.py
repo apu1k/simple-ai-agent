@@ -114,7 +114,7 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
     frozen = parse_profile(job.request.profile_json.encode('ascii'))
     assert frozen.sources[0].revision == head_oid
     assert job.request.preview_sha256 == exact['preview_sha256'] and job.request.limits.max_tool_calls == 321
-    assert job.request.limits.keep_recent_steps == 1
+    assert job.request.limits.keep_recent_steps == 2
     assert job.request.limits.compact_trigger_bytes == 0 and job.request.review_dir == runs / job.job_id / 'review'
     assert job.request.task_prompt == 'Fix add and run its tests.'
     assert rt.state.edit_store.all()[entry['id']].status == 'applied', rt.snapshot().messages
@@ -438,12 +438,14 @@ def test_runner_launch_is_requested_only_after_queue_commit(tmp_path, workspace,
 
 
 def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
+    from night_shifts import sandbox_runner
+
     calls = []
     no_window, group = 0x08000000, 512
     process = SimpleNamespace(Popen=lambda *args, **kw: calls.append((args, kw)), DEVNULL=-3,
                               CREATE_NO_WINDOW=no_window, CREATE_NEW_PROCESS_GROUP=group)
-    monkeypatch.setattr(sandbox_job, 'subprocess', process)
-    monkeypatch.setattr(sandbox_job, 'sys', SimpleNamespace(platform='win32', executable='trusted-python'))
+    monkeypatch.setattr(sandbox_runner, 'subprocess', process)
+    monkeypatch.setattr(sandbox_runner, 'sys', SimpleNamespace(platform='win32', executable='trusted-python'))
     db = tmp_path / 'queue.db'
     monkeypatch.setattr(sandbox_job, 'broker_installed', lambda: False)
     monkeypatch.setenv('AI_AGENT_SANDBOX_AUTO_START_RUNNER', '1')
@@ -464,7 +466,7 @@ def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     pyw = tmp_path / 'pythonw.exe'
     py.write_bytes(b'')
     pyw.write_bytes(b'')
-    monkeypatch.setattr(sandbox_job, 'sys', SimpleNamespace(platform='win32', executable=str(py)))
+    monkeypatch.setattr(sandbox_runner, 'sys', SimpleNamespace(platform='win32', executable=str(py)))
     assert 'launch requested' in sandbox_job.ensure_background_runner(db)
     [(args, options)] = calls
     assert args[0][0] == str(pyw) and options['creationflags'] == no_window | group

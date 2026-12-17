@@ -212,10 +212,10 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
 
     def make_session(*, initial_checkpoint, on_epoch_checkpoint, read_steering_notes, model_name,
                      compact_every_steps, max_cost_usd, max_stalled_epochs, **settings):
-        assert model_name == 'gpt-6.2-sol' and (compact_every_steps, max_stalled_epochs) == (8, 3)
+        assert model_name == 'gpt-6.2-sol' and (compact_every_steps, max_stalled_epochs) == (16, 3)
         if phase:
             assert (initial_checkpoint, max_cost_usd) == ({**metadata, 'estimated_cost_usd': 0.0}, 12.0)
-            assert (settings['max_steps'], settings['deadline_seconds']) == (60, 960)
+            assert (settings['max_steps'], settings['deadline_seconds']) == (108, 960)
         else:
             assert initial_checkpoint is None and max_cost_usd == 0
 

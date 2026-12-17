@@ -103,11 +103,11 @@ class SandboxJobPlan:
     queue_db_path: str
     runs_root: str
     depends_on_job_id: str | None = None
-    max_steps: int = 48
+    max_steps: int = 96
     max_tool_calls: int = 200
     deadline_seconds: float = 900.0
     compact_trigger_bytes: int = 512 * 1024
-    keep_recent_steps: int = 1
+    keep_recent_steps: int = 2
     memory_mb: int = 4096
     cpus: int = 2
     allow_sensitive_names: bool = False
@@ -115,7 +115,7 @@ class SandboxJobPlan:
 
     allowed_write_globs: tuple[str, ...] | list[str] | None = ()
     denied_write_globs: tuple[str, ...] | list[str] | None = ()
-    compact_every_steps: int = 8
+    compact_every_steps: int = 16
     max_cost_usd: float = 0.0
     max_stalled_epochs: int = 3
     allow_overlap: bool = True
