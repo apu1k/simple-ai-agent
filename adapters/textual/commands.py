@@ -38,13 +38,14 @@ INPUT_COMMANDS = [
 ]
 
 
-RESUME_OPTIONS = "[--steps N] [--hours H] [--cost USD]"
+RESUME_OPTIONS = "[--steps N] [--tools N] [--hours H] [--cost USD]"
 
 
 def _resume_args(options: list[str]) -> dict[str, int | float]:
     arguments: dict[str, int | float] = {}
     flags = {
         "--steps": ("extra_steps", 2400),
+        "--tools": ("extra_tool_calls", 10000),
         "--hours": ("extra_deadline_seconds", 24),
         "--cost": ("max_cost_usd", 1000),
     }
@@ -56,7 +57,7 @@ def _resume_args(options: list[str]) -> dict[str, int | float]:
         key, maximum = flags[flag]
         if key in arguments:
             raise ValueError("Duplicate resume option")
-        value = int(raw) if flag == "--steps" else float(raw)
+        value = int(raw) if flag in {"--steps", "--tools"} else float(raw)
         if not 0 <= value <= maximum:
             raise ValueError("Resume option out of range")
         arguments[key] = value * 3600 if flag == "--hours" else value

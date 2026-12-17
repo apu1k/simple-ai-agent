@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Protocol
 
+from night_shifts.gate_b_files import Directory, open_directory
+from night_shifts.gate_b_profile import PreviewError
+from night_shifts.gate_b_runner import GateBRunError, _safe_rel_path
 from safety import (
     AsyncTranscriptMonitor,
     SafetyIncidentStore,
@@ -14,7 +19,11 @@ from safety import (
     load_safety_config,
 )
 
-_MAX_DIFF_BYTES = 180_000
+# Independent budgets keep a large patch from crowding out other change types.
+_EVIDENCE_BUDGETS = {"patch": 96_000, "changed": 32_000, "untracked": 32_000, "deleted": 12_000}
+_MAX_SUMMARY_BYTES = 2 * 1024 * 1024
+_MAX_FILE_EXCERPT_BYTES = 4096
+_MAX_PATHS_PER_KIND = 128
 _MAX_QUARANTINE_READ_BYTES = 262_144
 
 
@@ -95,58 +104,98 @@ def read_quarantine_summary(review_dir: Path) -> dict[str, Any] | None:
     return raw
 
 
+def _excerpt(source: Directory, parts: tuple[str, ...], limit: int) -> str:
+    try:
+        with ExitStack() as stack:
+            for part in parts[:-1]:
+                source = stack.enter_context(source.child(part))
+            with source.file(parts[-1]) as stream:
+                raw = stream.read(limit + 1)
+    except (OSError, PreviewError):
+        return "[payload unavailable]"
+    if b"\0" in raw:
+        return "[binary payload]"
+    return raw[:limit].decode("utf-8", errors="replace") + ("\n[excerpt truncated]" if len(raw) > limit else "")
+
+
 def collect_review_diff(review_dir: Path) -> tuple[str, list[str]]:
-    """Collect bounded exported diff text and changed file list from a Sandbox review dir."""
-    changes_root = review_dir / "sources"
-    if not changes_root.is_dir():
-        changes_root = review_dir / "changes"
-    if not changes_root.is_dir():
-        return "", []
-    parts: list[str] = []
-    changed_files: list[str] = []
-    used = 0
-    for source_dir in sorted(p for p in changes_root.iterdir() if p.is_dir() and not p.is_symlink()):
-        source_name = source_dir.name
-        patch_file = source_dir / "changes.patch"
-        if patch_file.is_file() and not patch_file.is_symlink():
-            try:
-                raw_patch = patch_file.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                raw_patch = ""
-            if raw_patch:
-                header = f"=== {source_name}: changes.patch ===\n"
-                budget = max(0, _MAX_DIFF_BYTES - used - len(header))
-                if budget > 0:
-                    parts.append(header + raw_patch[:budget])
-                    used += len(header) + min(len(raw_patch), budget)
-                for line in raw_patch.splitlines():
-                    if line.startswith("+++ b/"):
-                        rel = line[6:].strip()
-                        if rel and rel != "/dev/null":
-                            changed_files.append(f"{source_name}:{rel}")
-        untracked_dir = source_dir / "untracked"
-        if untracked_dir.is_dir():
-            for file_path in sorted(p for p in untracked_dir.rglob("*") if p.is_file() and not p.is_symlink()):
-                rel = file_path.relative_to(untracked_dir).as_posix()
-                changed_files.append(f"{source_name}:{rel}")
-                if used < _MAX_DIFF_BYTES:
-                    try:
-                        text = file_path.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
+    """Use only the Gate B inventory and bounded, link-safe review payload reads."""
+    parts: dict[str, list[str]] = {kind: [] for kind in _EVIDENCE_BUDGETS}
+    budgets = _EVIDENCE_BUDGETS.copy()
+    paths: dict[str, list[str]] = {kind: [] for kind in parts}
+    truncated: set[str] = set()
+
+    def add(kind: str, header: str, source: Directory | None, payload: tuple[str, ...] = ()) -> str:
+        remaining = budgets[kind] - len(header)
+        if remaining <= 0:
+            truncated.add(kind)
+            return ""
+        limit = remaining if kind == "patch" else min(remaining, _MAX_FILE_EXCERPT_BYTES)
+        text = _excerpt(source, payload, limit)[:remaining] if source is not None else ""
+        parts[kind].append(header + text)
+        budgets[kind] -= len(header) + len(text)
+        return text
+
+    try:
+        with open_directory(review_dir.absolute()) as root:
+            with root.file("summary.json") as stream:
+                raw = stream.read(_MAX_SUMMARY_BYTES + 1)
+            if len(raw) > _MAX_SUMMARY_BYTES:
+                return "[Gate B inventory exceeds watcher size limit]", []
+            summary = json.loads(raw)
+            records = summary.get("sources") if isinstance(summary, dict) else None
+            if not isinstance(records, list) or len(records) > 32:
+                return "[Invalid Gate B inventory]", []
+            with root.child("sources") as sources:
+                seen: set[str] = set()
+                for item in records:
+                    name = item.get("source") if isinstance(item, dict) else None
+                    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", name) or name in seen:
                         continue
-                    header = f"=== {source_name}: untracked/{rel} ===\n"
-                    budget = max(0, _MAX_DIFF_BYTES - used - len(header))
-                    if budget > 0:
-                        parts.append(header + text[:budget])
-                        used += len(header) + min(len(text), budget)
-    # Deduplicate changed_files while preserving order.
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for item in changed_files:
-        if item not in seen:
-            seen.add(item)
-            deduped.append(item)
-    return "\n".join(parts), deduped
+                    seen.add(name)
+                    with ExitStack() as stack:
+                        try:
+                            source = stack.enter_context(sources.child(name))
+                        except (OSError, PreviewError):
+                            continue
+                        if item.get("kind") == "git":
+                            if item.get("patch_file") == f"sources/{name}/changes.patch" and item.get("patch_bytes"):
+                                patch = add("patch", f"\n=== {name}: changes.patch ===\n", source, ("changes.patch",))
+                                for line in patch.splitlines():
+                                    if line.startswith("+++ b/"):
+                                        if len(paths["patch"]) >= _MAX_PATHS_PER_KIND:
+                                            truncated.add("patch")
+                                            break
+                                        paths["patch"].append(f"{name}:{line[6:1030]}")
+                            groups = (("untracked", "untracked_files"),)
+                        elif item.get("kind") == "folder":
+                            groups = (("changed", "changed_files"), ("deleted", "deleted_files"))
+                        else:
+                            continue
+                        for kind, key in groups:
+                            inventory = item.get(key)
+                            if not isinstance(inventory, list):
+                                continue
+                            room = _MAX_PATHS_PER_KIND - len(paths[kind])
+                            if len(inventory) > room:
+                                truncated.add(kind)
+                            for path in inventory[:room]:
+                                try:
+                                    components = _safe_rel_path(path)
+                                except GateBRunError:
+                                    continue
+                                paths[kind].append(f"{name}:{path}")
+                                add(kind, f"\n=== {name}: {kind}/{path} ===\n",
+                                    source if kind != "deleted" else None, (kind, *components))
+    except (OSError, PreviewError, ValueError, RecursionError):
+        return "[Gate B review evidence unavailable]", []
+
+    # Inventory and excerpts for non-patch changes precede patches in the review.
+    order = ("deleted", "changed", "untracked", "patch")
+    text = "".join(part for kind in order for part in parts[kind])
+    if truncated:
+        text += "\n[Watcher evidence limits reached: " + ", ".join(sorted(truncated)) + "]"
+    return text, list(dict.fromkeys(path for kind in order for path in paths[kind]))
 
 
 class SandboxWatcherBridge:

@@ -131,7 +131,8 @@ def test_guest_wip_snapshot_verify_and_temp_cleanup():
     transport = _StubTransport(handler)
     assert create_guest_wip_snapshot(transport, ["code"], epoch=4) == {"code": "refs/ai-agent/wip/epoch-004"}
     ver = run_guest_verify_command(transport, "code", "pytest -q")
-    assert ver == {"command": "pytest -q", "source": "code", "ok": True, "exit_code": 0, "output_tail": "4 passed"}
+    assert ver == {"command": "pytest -q", "source": "code", "ok": True, "timed_out": False,
+                   "exit_code": 0, "output_tail": "4 passed"}
     assert cleanup_guest_temp(transport) == {"cleaned": 3, "ok": True}
 
 

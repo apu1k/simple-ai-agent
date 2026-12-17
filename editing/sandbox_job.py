@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import unicodedata
 from dataclasses import asdict, replace
@@ -33,7 +32,7 @@ from night_shifts.sandbox_queue import (
     SandboxQueue,
     SandboxQueueError,
 )
-from night_shifts.sandbox_runner import _verified_preview, default_queue_db_path
+from night_shifts.sandbox_runner import _verified_preview, default_queue_db_path, spawn_supervisor
 
 
 def default_runs_root() -> Path:
@@ -256,15 +255,6 @@ def prepare_sandbox_job(
     return display_path, plan, review
 
 
-def _background_python() -> str:
-    executable = Path(sys.executable)
-    if executable.name.casefold() == 'python.exe':
-        windowless = executable.with_name('pythonw.exe')
-        if windowless.is_file():
-            return str(windowless)
-    return sys.executable
-
-
 def ensure_background_runner(db_path: Path) -> str:
     if os.environ.get('AI_AGENT_SANDBOX_AUTO_START_RUNNER', '1') != '1':
         return 'runner auto-start disabled'
@@ -273,20 +263,11 @@ def ensure_background_runner(db_path: Path) -> str:
     try:
         # Never start a model or SYSTEM task here. The existing supervisor lock is
         # authoritative; a candidate started while another is active exits harmlessly.
-        # Prefer pythonw.exe + CREATE_NO_WINDOW so the Windows venv launcher stub and
-        # console child processes never allocate a visible command-prompt window.
         max_concurrent = max(1, min(8, int(os.environ.get('AI_AGENT_SANDBOX_MAX_CONCURRENT', '4'))))
         max_memory_mb = max(1024, min(32768, int(os.environ.get('AI_AGENT_SANDBOX_MAX_TOTAL_MEMORY_MB', '12288'))))
         max_cpus = max(1, min(16, int(os.environ.get('AI_AGENT_SANDBOX_MAX_TOTAL_CPUS', '8'))))
-        subprocess.Popen(
-            [_background_python(), '-E', '-m', 'night_shifts.sandbox_runner', '--db-path', str(db_path), 'serve',
-             '--max-concurrent', str(max_concurrent),
-             '--max-total-memory-mb', str(max_memory_mb),
-             '--max-total-cpus', str(max_cpus),
-             '--exit-on-cleanup-hold'], cwd=Path(__file__).resolve().parents[1],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
-        )
+        spawn_supervisor(db_path, max_concurrent=max_concurrent, max_total_memory_mb=max_memory_mb,
+                         max_total_cpus=max_cpus, exit_on_cleanup_hold=True)
     except OSError:
         return 'runner launch failed (job remains queued; start the supervisor manually)'
     return 'runner launch requested; check Sandbox status for progress'
@@ -300,9 +281,9 @@ def submit_sandbox_steering(queue: SandboxQueue, job_id: str, message: str) -> d
 
 def resume_approved_sandbox_job(queue: SandboxQueue, job_id: str, *, extra_steps: int = 0,
                                 extra_deadline_seconds: float = 0.0,
-                                max_cost_usd: float | None = None) -> tuple[SandboxJob, str]:
+                                max_cost_usd: float | None = None, extra_tool_calls: int = 0) -> tuple[SandboxJob, str]:
     job = queue.resume_job(job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds,
-                           max_cost_usd=max_cost_usd)
+                           max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls)
     try:
         runner = ensure_background_runner(queue.path)
     except Exception:  # noqa: BLE001 - the queue write already committed

@@ -7,6 +7,7 @@ import hmac
 import inspect
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -48,6 +49,7 @@ from night_shifts.sandbox_checkpoints import (
     verify_export_sources,
 )
 from night_shifts.sandbox_queue import (
+    LIMIT_PAUSE_REASONS,
     PAUSE_SESSION_STATUSES,
     ApprovedSandboxJob,
     SandboxJob,
@@ -66,6 +68,65 @@ from night_shifts.sandbox_watcher import (
     write_quarantine_bundle,
 )
 from runtime.state import ModelSettings
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_RELOAD_MARKER = Path("logs/runtime-reload.generation")
+
+
+class _SupervisorGeneration:
+    """Watch this process's project sources and the managed runtime reload marker."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        marker = root / _RELOAD_MARKER
+        self.signatures = {marker: self._signature(marker)}
+        self.seen: set[str] = set()
+        self._observe_imports()
+
+    @staticmethod
+    def _signature(path: Path) -> tuple[int, ...] | None:
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    def _observe_imports(self) -> None:
+        for module in sys.modules.copy().values():
+            file = getattr(module, "__file__", None)
+            if not isinstance(file, str) or not file.endswith(".py") or file in self.seen:
+                continue
+            self.seen.add(file)
+            path = Path(os.path.abspath(file))
+            if path.is_relative_to(self.root) and not path.relative_to(self.root).parts[0].startswith("."):
+                self.signatures.setdefault(path, self._signature(path))
+
+    def changed(self) -> bool:
+        self._observe_imports()  # Include lazily imported providers on subsequent polls.
+        return any(self._signature(path) != signature for path, signature in self.signatures.items())
+
+
+def spawn_supervisor(
+    db_path: Path, *, max_concurrent: int, max_total_memory_mb: int, max_total_cpus: int,
+    exit_on_cleanup_hold: bool,
+) -> None:
+    """Start a fresh interpreter; the queue lock arbitrates concurrent launches."""
+    executable = Path(sys.executable)
+    options: dict[str, Any] = {}
+    if sys.platform == "win32":
+        if executable.name.casefold() == "python.exe" and executable.with_name("pythonw.exe").is_file():
+            executable = executable.with_name("pythonw.exe")
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    command = [str(executable), "-E", "-m", "night_shifts.sandbox_runner", "--db-path", str(db_path), "serve",
+               "--max-concurrent", str(max_concurrent), "--max-total-memory-mb", str(max_total_memory_mb),
+               "--max-total-cpus", str(max_total_cpus)]
+    if exit_on_cleanup_hold:
+        command.append("--exit-on-cleanup-hold")
+    subprocess.Popen(command, cwd=_PROJECT_ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, **options)
 
 
 def default_queue_db_path() -> Path:
@@ -436,7 +497,7 @@ class SandboxRunner:
                     output_status = (output or {}).get("status")
                     if output_status == "safety_halted":
                         record_halt()
-                    elif disk_low or output_status in PAUSE_SESSION_STATUSES:
+                    elif disk_low or output_status in PAUSE_SESSION_STATUSES or output_status in LIMIT_PAUSE_REASONS:
                         flush_safety_review()
                     if halt_recorded:
                         return {**(output or {}), "status": "safety_halted"}
@@ -484,7 +545,8 @@ class SandboxRunner:
                         record_halt(final_halt)
                     elif not halt_requested():
                         status, error_code = "completed", None
-                elif session_status in PAUSE_SESSION_STATUSES:
+                elif session_status in PAUSE_SESSION_STATUSES or session_status in LIMIT_PAUSE_REASONS:
+                    session_status = LIMIT_PAUSE_REASONS.get(session_status, session_status)
                     status, error_code = "paused", None
                 elif session_status == "cancelled":
                     status, error_code = "cancelled", None
@@ -585,36 +647,47 @@ class SandboxRunner:
     def serve_forever(self, stop_event: threading.Event | None = None, *, exit_on_cleanup_hold: bool = False) -> None:
         _reject_elevated_host()
         stop = stop_event or threading.Event()
+        generation = _SupervisorGeneration(_PROJECT_ROOT)
         with _supervisor_lock(self.lock_file):
-            if self.max_concurrent > 1:
-                self._serve_parallel(stop, exit_on_cleanup_hold=exit_on_cleanup_hold)
-                return
-            while not stop.is_set():
-                if self._run_once() is None:
-                    if exit_on_cleanup_hold and self.queue.cleanup_hold_job_id() is not None:
-                        return  # Release the lock so the operator can reconcile explicitly.
-                    stop.wait(self.poll_interval)
+            reload_requested = self._serve_workers(stop, generation, exit_on_cleanup_hold=exit_on_cleanup_hold)
+        # Check AFTER unlocking: a producer whose candidate lost the lock before
+        # we released it has already committed its job to the queue.
+        if reload_requested and not stop.is_set() and self.queue.list_jobs(status="queued", limit=1):
+            spawn_supervisor(
+                self.queue.path.resolve(), max_concurrent=self.max_concurrent,
+                max_total_memory_mb=self.max_total_memory_mb, max_total_cpus=self.max_total_cpus,
+                exit_on_cleanup_hold=exit_on_cleanup_hold,
+            )
 
-    def _serve_parallel(self, stop: threading.Event, *, exit_on_cleanup_hold: bool) -> None:
+    def _serve_workers(self, stop: threading.Event, generation: _SupervisorGeneration, *,
+                       exit_on_cleanup_hold: bool) -> bool:
         futures: set[Future[SandboxJob]] = set()
-        # This scope drains workers before releasing the process-level supervisor lock.
+        reload_requested = False
+        # The pool drains without cancelling workers or releasing the supervisor lock.
         with ThreadPoolExecutor(max_workers=self.max_concurrent, thread_name_prefix="sandbox-job") as pool:
             while not stop.is_set():
                 for future in tuple(futures):
                     if future.done():
                         future.result()  # Surface queue/lease errors rather than silently dropping a worker.
                         futures.remove(future)
+                if reload_requested := generation.changed():
+                    break
                 self.queue.recover_interrupted_jobs()
                 if exit_on_cleanup_hold and self.queue.cleanup_hold_job_id() is not None:
                     break
                 while len(futures) < self.max_concurrent and not stop.is_set():
+                    if reload_requested := generation.changed():
+                        break
                     job = self._claim()
                     if job is None:
                         break
                     futures.add(pool.submit(self._execute, job))
+                if reload_requested:
+                    break
                 stop.wait(self.poll_interval)
         for future in futures:
             future.result()
+        return reload_requested
 
     def reconcile(self, job_id: str) -> SandboxJob:
         """Explicit operator action, only for one interrupted/uncertain queue job."""
@@ -635,7 +708,9 @@ def _status(job: SandboxJob) -> dict[str, Any]:
     return {"job_id": job.job_id, "status": job.status, "cleanup_status": job.cleanup_status,
             "depends_on_job_id": job.request.depends_on_job_id, "provider": job.request.provider,
             "model": job.request.model, "steps": job.steps, "tool_calls": job.tool_calls,
-            "compactions": job.compactions, "created_at": job.created_at, "started_at": job.started_at,
+            "compactions": job.compactions, "max_steps": job.request.limits.max_steps,
+            "max_tool_calls": job.request.limits.max_tool_calls, "deadline_seconds": job.request.limits.deadline_seconds,
+            "created_at": job.created_at, "started_at": job.started_at,
             "finished_at": job.finished_at, "cancellation_requested": job.cancellation_requested,
             "last_heartbeat_at": job.last_heartbeat_at, "session_status": job.session_status, "error_code": job.error_code,
             "review_dir": str(job.request.review_dir), "sandbox_id": job.sandbox_id, "vm_id": job.vm_id,

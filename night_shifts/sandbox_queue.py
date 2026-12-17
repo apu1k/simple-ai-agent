@@ -39,7 +39,13 @@ _RUNNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 _PROVIDER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@-]{0,199}")
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
-PAUSE_SESSION_STATUSES = frozenset({"paused_quota", "paused_stall", "paused_budget", "paused_disk_low"})
+LIMIT_PAUSE_REASONS = {
+    "max_steps_reached": "paused_steps",
+    "tool_limit_reached": "paused_tools",
+    "timed_out": "paused_deadline",
+}
+PAUSE_SESSION_STATUSES = frozenset({"paused_quota", "paused_stall", "paused_budget", "paused_disk_low",
+                                    *LIMIT_PAUSE_REASONS.values()})
 _SESSION_STATUSES = PAUSE_SESSION_STATUSES | frozenset({
     "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
     "policy_stopped", "budget_exceeded", "safety_halted",
@@ -612,7 +618,8 @@ class SandboxQueue:
             return self._required(db, job_id)
 
     def resume_job(self, job_id: str, *, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
-                   max_cost_usd: float | None = None) -> SandboxJob:
+                   max_cost_usd: float | None = None, extra_tool_calls: int = 0) -> SandboxJob:
+        _bounded_int(extra_tool_calls, 0, 10000, "extra_tool_calls")
         _bounded_int(extra_steps, 0, 2400, "extra_steps")
         if type(extra_deadline_seconds) not in (int, float) or not 0 <= extra_deadline_seconds <= 86400:
             raise ValueError("extra_deadline_seconds must be from 0 to 86400")
@@ -624,6 +631,7 @@ class SandboxQueue:
                 raise SandboxQueueError("only a paused job with verified cleanup can be resumed")
             limits = job.request.limits
             limits = replace(limits, max_steps=limits.max_steps + extra_steps,
+                             max_tool_calls=limits.max_tool_calls + extra_tool_calls,
                              deadline_seconds=limits.deadline_seconds + extra_deadline_seconds,
                              max_cost_usd=limits.max_cost_usd if max_cost_usd is None else max_cost_usd)
             db.execute(

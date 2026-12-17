@@ -81,6 +81,18 @@ try {
     if ($status -and $replacement.ServerId -ceq $status.ServerId) {
         throw 'Backend epoch did not change. Refusing to report a successful code reload.'
     }
+    # Signal separately managed Sandbox supervisors only on a real reload.
+    # They stop claiming jobs and drain their active VMs before exiting.
+    $generationDir = Join-Path $project 'logs'
+    [IO.Directory]::CreateDirectory($generationDir) | Out-Null
+    $generation = Join-Path $generationDir 'runtime-reload.generation'
+    $temporary = "$generation.$PID.tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, [guid]::NewGuid().ToString())
+        if ([IO.File]::Exists($generation)) { [IO.File]::Replace($temporary, $generation, $null) }
+        else { [IO.File]::Move($temporary, $generation) }
+    }
+    finally { [IO.File]::Delete($temporary) }
     if ($null -ne (Get-AgentRestartPortOwner -Port 8000)) {
         throw 'Port 8000 became occupied; a duplicate Textual server will not be started.'
     }

@@ -57,7 +57,8 @@ class WorkingCheckpoint:
                 )
             elif name == "verification":
                 valid = item is None or (
-                    isinstance(item, dict) and item.keys() == {"command", "source", "ok", "exit_code", "output_tail"}
+                    isinstance(item, dict) and item.keys() - {"timed_out"} == {"command", "source", "ok", "exit_code", "output_tail"}
+                    and type(item.get("timed_out", False)) is bool
                     and all(isinstance(item[k], str) for k in ("command", "source", "output_tail"))
                     and type(item["ok"]) is bool and (item["exit_code"] is None or type(item["exit_code"]) is int)
                 )

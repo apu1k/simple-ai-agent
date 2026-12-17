@@ -200,7 +200,7 @@ def test_atomic_checkpoint_write_and_verified_replay(tmp_path, monkeypatch):
 def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason):
     db = tmp_path / 'queue.db'
     monkeypatch.setenv('AI_AGENT_SANDBOX_QUEUE_DB', str(db))
-    monkeypatch.setattr(sandbox, 'ensure_background_runner', start_runner := Mock(return_value='runner ready'))
+    monkeypatch.setattr('editing.sandbox_job.ensure_background_runner', start_runner := Mock(return_value='runner ready'))
     queue = SandboxQueue(db)
     job_id, host_repo, _ = _enqueue(tmp_path, queue)
     broker = FakeBroker()
@@ -210,7 +210,7 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
     metadata = {'epoch': 1, 'last_step': 8, 'recap': 'Restored work'}
     expected_saved_metadata = {**metadata, 'wip_ref': {'code': 'refs/ai-agent/wip/epoch-001'}}
 
-    def make_session(*, initial_checkpoint, on_epoch_checkpoint, drain_steering_notes, model_name,
+    def make_session(*, initial_checkpoint, on_epoch_checkpoint, read_steering_notes, model_name,
                      compact_every_steps, max_cost_usd, max_stalled_epochs, **settings):
         assert model_name == 'gpt-6.2-sol' and (compact_every_steps, max_stalled_epochs) == (8, 3)
         if phase:
@@ -222,8 +222,9 @@ def test_pause_destroy_and_resume_with_checkpoint(tmp_path, monkeypatch, reason)
         def session(transport, _hello):
             nonlocal has_space
             if phase:
-                assert drain_steering_notes() == ['Verify the checkpointed calculation.']
-                assert drain_steering_notes() == []
+                notes = read_steering_notes(0)
+                assert [note for _, note in notes] == ['Verify the checkpointed calculation.']
+                assert read_steering_notes(notes[-1][0]) == []
                 receipt = transport.request_json({'op': 'read_file', 'args': {'source': 'code', 'path': 'calc.py'}})
                 assert receipt['data']['sha256'] == hashlib.sha256(changed.encode()).hexdigest()
                 on_epoch_checkpoint({'epoch': 2, 'last_step': 9})

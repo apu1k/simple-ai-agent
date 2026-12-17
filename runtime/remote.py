@@ -162,10 +162,10 @@ class RemoteRuntimeClient:
         self._command("steer_sandbox_worker", job_id=job_id, message=message)
 
     def resume_sandbox_worker(
-        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None, extra_tool_calls: int = 0,
     ) -> None:
         self._command("resume_sandbox_worker", job_id=job_id, extra_steps=extra_steps,
-                      extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd)
+                      extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls)
 
     def _safety_request(self, path: str, *, body: dict | None = None, **params: Any) -> dict:
         """Synchronous request/reply for safety UI workers. Never retry a decision."""

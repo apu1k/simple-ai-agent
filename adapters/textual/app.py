@@ -743,7 +743,7 @@ class AgentTextualApp(App):
     @work(group="sandbox-control")
     async def _control_sandbox_worker(
         self, session_id: str | None, job_id: str, *, message: str | None = None,
-        extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+        extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None, extra_tool_calls: int = 0,
     ) -> None:
         if self.state.chat_session_id != session_id:
             return
@@ -754,7 +754,7 @@ class AgentTextualApp(App):
             else:
                 action = self.runtime.resume_sandbox_worker
                 arguments = {"extra_steps": extra_steps, "extra_deadline_seconds": extra_deadline_seconds,
-                             "max_cost_usd": max_cost_usd}
+                             "max_cost_usd": max_cost_usd, "extra_tool_calls": extra_tool_calls}
                 notice = f"Resumed {job_id}; worker is queued."
             if getattr(self.runtime, "sandbox_workers", None) is not None:
                 action(job_id, **arguments)  # Remote client enqueues; acknowledgement arrives as a notice.

@@ -201,7 +201,7 @@ def test_safe_controls_and_queue_transitions(tmp_path):
     assert queue.get(job_id).status == "paused"
     assert resume_sandbox_job(job_id, extra_steps=6, extra_deadline_seconds=3600.0, max_cost_usd=7.5, db_path=path) == {
         "job_id": job_id, "status": "queued", "resume_count": 1, "max_steps": 42,
-        "deadline_seconds": 4500.0, "max_cost_usd": 7.5,
+        "max_tool_calls": 200, "deadline_seconds": 4500.0, "max_cost_usd": 7.5,
     }
     assert queue.drain_steering_notes(job_id) == messages
     worker, = list_sandbox_workers(None, db_path=path)

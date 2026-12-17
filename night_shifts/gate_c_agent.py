@@ -33,6 +33,7 @@ from night_shifts.sandbox_compaction import (
     read_usage,
 )
 from night_shifts.sandbox_policy import SandboxPolicy, write_scope_violation
+from night_shifts.sandbox_queue import LIMIT_PAUSE_REASONS, PAUSE_SESSION_STATUSES
 
 GateCSession = Callable[[FramedSocketTransport, dict[str, Any]], dict[str, Any]]
 
@@ -712,6 +713,9 @@ def make_gate_c_session(
             "The working checkpoint's verification field, if present, is the observed fixed-command result. "
             "For a source listed in wip_ref, use 'git diff <ref>' to compare or "
             "'git checkout <ref> -- <file>' to recover a specific tracked file if needed. "
+            f"Session budget: up to {max_steps} steps and {max_tool_calls} tool calls; "
+            "batch independent read or search calls when helpful, and run final verification "
+            "and report your summary before running out of steps. "
             + environment + "Approved workspace sources: " + _json(sources)
         )}
         saved = initial_checkpoint or {}
@@ -896,7 +900,7 @@ def make_gate_c_session(
             verified_fingerprint = (fingerprint if verification["exit_code"] is not None
                                     and not verification.get("timed_out") else None)
 
-        def finish(status: str, final_response: str = "") -> dict[str, Any]:
+        def finish(status: str, final_response: str = "", *, partial_turn: _Turn | None = None) -> dict[str, Any]:
             nonlocal steps, working_checkpoint, git_status_short, git_diff_stat
             if status == "completed" and verify_command:
                 observe_verification(force=False, fingerprint=export_fingerprint() if not is_halted() else None)
@@ -904,23 +908,32 @@ def make_gate_c_session(
                     status = "safety_halted"
                 elif cancellation_requested is not None and cancellation_requested():
                     status = "cancelled"
-            if status in {"paused_quota", "paused_stall", "paused_budget"} and (
-                is_halted() or (flush_safety_review is not None and flush_safety_review())
-            ):
-                status = "safety_halted"
-            if status in {"paused_quota", "paused_stall", "paused_budget"}:
-                steps = completed_steps  # Don't skip an unexecuted step on resume.
-                if compact_every_steps and turns and (working_checkpoint is None or working_checkpoint.step < steps):
-                    # Preserve work since the last epoch without another billed model call.
-                    git_status_short, git_diff_stat, _ = collect_ground_truth(
-                        transport, writable_git, timeout=min(15.0, deadline - time.monotonic()),
-                    )
-                    working_checkpoint = fallback_checkpoint(
-                        working_checkpoint, [msg for turn in turns[-3:] for msg in turn.context_messages()],
-                        epoch=epoch, step=steps, steering_notes=steering_notes,
-                        git_status_short=git_status_short, git_diff_stat=git_diff_stat,
-                    )
-                publish_checkpoint()
+            resumable = status in LIMIT_PAUSE_REASONS or status in PAUSE_SESSION_STATUSES
+            if resumable:
+                if is_halted() or (flush_safety_review is not None and flush_safety_review()):
+                    status = "safety_halted"
+                elif cancellation_requested is not None and cancellation_requested():
+                    status = "cancelled"
+                else:
+                    if status not in LIMIT_PAUSE_REASONS:
+                        steps = completed_steps
+                    recent = turns[-3:] if partial_turn is None else [*turns[-2:], partial_turn]
+                    if (partial_turn is not None or (recent and (
+                        working_checkpoint is None or working_checkpoint.step < completed_steps
+                        or working_checkpoint.verification != verification
+                    ))):
+                        # The deadline bounds model and tool work, not the host-owned export.
+                        remaining = deadline - time.monotonic()
+                        if writable_git and remaining > 1:
+                            git_status_short, git_diff_stat, _ = collect_ground_truth(
+                                transport, writable_git, timeout=min(15.0, remaining),
+                            )
+                        working_checkpoint = fallback_checkpoint(
+                            working_checkpoint, [msg for turn in recent for msg in turn.context_messages()],
+                            epoch=epoch, step=completed_steps, steering_notes=steering_notes,
+                            git_status_short=git_status_short, git_diff_stat=git_diff_stat, verification=verification,
+                        )
+                    publish_checkpoint()
             report_progress()
             result = {"status": status, "steps": steps, "tool_calls": tool_offset + len(audit),
                       "final_response": final_response, "transcript": audit, "compactions": compactions,
@@ -977,11 +990,11 @@ def make_gate_c_session(
             # Compare the complete export, not Git's sampled status. Capture it
             # before verification because the approved command can change files.
             fingerprint = export_fingerprint()
-            digest = sha256(_json(fingerprint).encode()).hexdigest() if fingerprint is not None else ""
             observe_verification(force=True, fingerprint=fingerprint)
-            git_status_short, git_diff_stat, _ = collect_ground_truth(
+            git_status_short, git_diff_stat, git_digest = collect_ground_truth(
                 transport, writable_git, timeout=min(15.0, deadline - time.monotonic()),
             )
+            digest = sha256(_json(fingerprint).encode()).hexdigest() if fingerprint is not None else git_digest
             if is_halted():
                 return "safety_halted"
             if cancellation_requested is not None and cancellation_requested():
@@ -1076,7 +1089,7 @@ def make_gate_c_session(
                 history_bytes += initial_bytes
                 if history_bytes > max_history_bytes:
                     return finish("context_limit_reached")
-                if structured:
+                if structured and turns:
                     # Stateful continuations cannot receive the updated prefix.
                     needs_replay = reset_pending = True
             steps = next_step
@@ -1100,14 +1113,10 @@ def make_gate_c_session(
                         meter_usage()
                     if is_quota_or_billing_error(exc):
                         return finish("paused_quota")
-                    if status := budget_status():
-                        return finish(status)
                     if cancellation_requested is not None and cancellation_requested():
                         return finish("cancelled")
                     if is_halted():
                         return finish("safety_halted")
-                    if time.monotonic() >= deadline:
-                        return finish("timed_out")
                     delay = _transient_retry_delay(exc, attempt) if attempt < _MAX_TRANSIENT_RETRIES else None
                     if delay is not None and time.monotonic() + delay + 5.0 < deadline:
                         attempt += 1
@@ -1117,7 +1126,6 @@ def make_gate_c_session(
                             return finish("cancelled")
                         if is_halted():
                             return finish("safety_halted")
-                        return finish("timed_out")
                     # Log exception type only; SDK errors may contain request bodies or credentials.
                     raise GateCError(
                         f"Host model request failed ({type(exc).__name__}); no provider payload was logged.",
@@ -1130,8 +1138,6 @@ def make_gate_c_session(
                 return finish("cancelled")
             if is_halted():
                 return finish("safety_halted")
-            if time.monotonic() >= deadline:
-                return finish("timed_out")
             # Usage is only known after a response; never dispatch its tools or
             # make another request once the reported budget is exhausted.
             stop_for_budget = budget_status()
@@ -1147,9 +1153,14 @@ def make_gate_c_session(
                 if all(isinstance(call, NativeToolCall) for call in calls):
                     emit_uncompacted_turn(steps, text, calls, [])
                 return finish(stop_for_budget)
+            if not calls and not text.strip():
+                raise GateCError("Provider returned an empty final response.")
+            if len(calls) > _MAX_BATCH:
+                raise GateCError("Provider exceeded the maximum tool batch size.")
             if not calls:
-                if not text.strip():
-                    raise GateCError("Provider returned an empty final response.")
+                if time.monotonic() >= deadline:
+                    emit_uncompacted_turn(steps, text, [], [])
+                    return finish("timed_out")
                 acknowledge_steering()
                 emit_uncompacted_turn(steps, text, [], [])
                 if is_halted():
@@ -1161,8 +1172,6 @@ def make_gate_c_session(
                     if status := semantic_compact():
                         return finish(status)
                 return finish("completed", _clip(text, _MAX_TOOL_OUTPUT))
-            if len(calls) > _MAX_BATCH or tool_offset + len(audit) + len(calls) > max_tool_calls:
-                return finish("tool_limit_reached")
             wire_calls: list[dict[str, Any]] = []
             for call in calls:
                 if (not isinstance(call, NativeToolCall) or not isinstance(call.id, str)
@@ -1178,9 +1187,18 @@ def make_gate_c_session(
                 raise GateCError("Provider returned invalid tool call metadata.") from exc
             if reply_bytes > _MAX_REPLY_BYTES:
                 return finish("context_limit_reached")
+            if time.monotonic() >= deadline:
+                emit_uncompacted_turn(steps, text, calls, [])
+                return finish("timed_out")
+            if tool_offset + len(audit) + len(calls) > max_tool_calls:
+                emit_uncompacted_turn(steps, text, calls, [])
+                return finish("tool_limit_reached")
             if history_bytes + reply_bytes > max_history_bytes:
                 # Make room before dispatching any side effects from this batch.
                 compact(reserve=reply_bytes)
+                if time.monotonic() >= deadline:
+                    emit_uncompacted_turn(steps, text, calls, [])
+                    return finish("timed_out")
                 if history_bytes + reply_bytes > max_history_bytes:
                     return finish("context_limit_reached")
             pending = []
@@ -1190,7 +1208,13 @@ def make_gate_c_session(
                 if is_halted():
                     return finish("safety_halted")
                 if time.monotonic() >= deadline:
-                    return finish("timed_out")
+                    partial = list(zip(calls[:len(pending)], pending, strict=True))
+                    emit_uncompacted_turn(steps, text, calls, partial)
+                    partial_turn = _Turn(
+                        {**assistant, "tool_calls": wire_calls[:len(pending)]},
+                        [{"name": c.name, "content": out.output} for c, out in partial], [],
+                    ) if partial else None
+                    return finish("timed_out", partial_turn=partial_turn)
                 started = time.monotonic()
                 output = _invoke(transport, registry, call, access, deadline, capabilities, cancellation_requested, guard)
                 pending.append(output)

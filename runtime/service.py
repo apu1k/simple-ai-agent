@@ -155,12 +155,12 @@ class AgentRuntime:
             return result
 
     def resume_sandbox_worker(
-        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None,
+        self, job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0, max_cost_usd: float | None = None, extra_tool_calls: int = 0,
     ) -> dict:
         with self._condition:
             self._require_open()
             result = resume_sandbox_job(
-                job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd,
+                job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls,
             )
             self._publish("state_changed")
             return result
@@ -380,10 +380,10 @@ class AgentRuntime:
             self._message("System", "Conversation context reset.")
 
     def compact_context(self) -> None:
-        """Manually mask old tool output or summarize older turns.
+        """Manually mask old tool I/O or summarize older turns.
 
-        Keeps the chat and proposals. Provider-side chains are left unchanged;
-        local Responses replay only masks result bodies and needs no API call.
+        Keeps the chat and proposals. Legacy provider-side chains are left
+        unchanged; compacting local Responses replay needs no API call.
         The agent's progress callback reports the layer, fallback (if used),
         and estimated tokens freed as a System message.
         """

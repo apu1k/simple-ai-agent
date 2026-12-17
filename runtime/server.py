@@ -121,6 +121,7 @@ class SteerSandboxArgs(SandboxJobArgs):
 
 class ResumeSandboxArgs(SandboxJobArgs):
     extra_steps: int = Field(default=0, ge=0, le=2400)
+    extra_tool_calls: int = Field(default=0, ge=0, le=10000)
     extra_deadline_seconds: float = Field(default=0.0, ge=0, le=86400, allow_inf_nan=False)
     max_cost_usd: float | None = Field(default=None, ge=0, le=1000, allow_inf_nan=False)
 

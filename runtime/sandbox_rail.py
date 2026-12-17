@@ -27,6 +27,9 @@ _PAUSE_REASONS = {
     "paused_stall": "stalled",
     "paused_budget": "budget",
     "paused_disk_low": "disk low",
+    "paused_steps": "step limit",
+    "paused_tools": "tool-call limit",
+    "paused_deadline": "deadline",
 }
 _SESSION_STATUSES = frozenset(_PAUSE_REASONS) | frozenset({
     "completed", "max_steps_reached", "tool_limit_reached", "timed_out", "context_limit_reached", "cancelled",
@@ -285,13 +288,13 @@ def steer_sandbox_job(job_id: str, message: str, *, db_path: Path | None = None)
 
 
 def resume_sandbox_job(job_id: str, *, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
-                       max_cost_usd: float | None = None, db_path: Path | None = None) -> dict[str, Any]:
+                       max_cost_usd: float | None = None, extra_tool_calls: int = 0, db_path: Path | None = None) -> dict[str, Any]:
     """Requeue a paused job through the queue's cleanup and limit checks."""
     job, _ = resume_approved_sandbox_job(
-        _control_queue(job_id, db_path), job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd,
+        _control_queue(job_id, db_path), job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls,
     )
     limits = job.request.limits
     return {
         "job_id": job.job_id, "status": job.status, "resume_count": _nonnegative_int(getattr(job, "resume_count", 0)),
-        "max_steps": limits.max_steps, "deadline_seconds": limits.deadline_seconds, "max_cost_usd": limits.max_cost_usd,
+        "max_steps": limits.max_steps, "max_tool_calls": limits.max_tool_calls, "deadline_seconds": limits.deadline_seconds, "max_cost_usd": limits.max_cost_usd,
     }

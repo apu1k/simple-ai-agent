@@ -257,18 +257,19 @@ def sandbox_steer(job_id: str, message: str) -> str:
 @tool(description=('Re-queue a paused Sandbox job with verified VM cleanup. The runner restores its latest checkpoint '
                    'when available; omitted limits are unchanged.'),
       params={'job_id': 'Exact Sandbox job ID.',
+              'extra_tool_calls': _opt('integer', 'Additional tool calls.', 0, minimum=0, maximum=10000),
               'extra_steps': _opt('integer', 'Additional model steps.', 0, minimum=0, maximum=2400),
               'extra_deadline_seconds': _opt('number', 'Additional deadline seconds.', 0, minimum=0, maximum=86400),
               'max_cost_usd': _opt('number', 'New total estimated cost cap in USD.', minimum=0, maximum=1000)})
 def sandbox_resume(job_id: str, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
-                   max_cost_usd: float | None = None) -> str:
+                   max_cost_usd: float | None = None, extra_tool_calls: int = 0) -> str:
     try:
         path = default_queue_db_path()
         if not path.is_file():
             return 'Error: Unknown Sandbox job.'
         job, runner = resume_approved_sandbox_job(
             SandboxQueue(path), job_id, extra_steps=extra_steps,
-            extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd,
+            extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls,
         )
     except (SandboxQueueError, ValueError) as exc:
         return f'Error: {exc}'

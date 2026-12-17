@@ -420,9 +420,8 @@ def test_large_batch_does_not_partially_execute(tmp_path: Path) -> None:
         NativeToolCall(f"c{i}", "write_file", {"source": "code", "path": f"{i}.txt", "content": "x"})
         for i in range(17)
     ])])
-    with _guest(tmp_path) as (transport, hello):
-        output = make_gate_c_session(client=client, task_prompt="inspect")(transport, hello)
-    assert output and output["status"] == "tool_limit_reached" and output["tool_calls"] == 0
+    with _guest(tmp_path) as (transport, hello), pytest.raises(GateCError, match="maximum tool batch size"):
+        make_gate_c_session(client=client, task_prompt="inspect")(transport, hello)
     assert list((tmp_path / "guest").glob("*.txt")) == []
 
 
