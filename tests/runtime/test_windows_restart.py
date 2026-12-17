@@ -272,11 +272,12 @@ function Get-CimInstance {
         [pscustomobject]@{ ProcessId = $PID; ParentProcessId = -102; CreationDate = $now }
         [pscustomobject]@{ ProcessId = -103; ParentProcessId = $PID; CreationDate = $now }
         [pscustomobject]@{ ProcessId = -104; ParentProcessId = -102; CreationDate = $now }
+        [pscustomobject]@{ ProcessId = -105; ParentProcessId = -102; CreationDate = $now.AddHours(-2) }
     )
 }
 function Open-AgentRestartProcess {
     param($Record)
-    if ($Record.ProcessId -in @($PID, -103)) { throw 'Controller or its child was opened' }
+    if ($Record.ProcessId -in @($PID, -103, -105)) { throw 'Controller, its child, or PID-reused process was opened' }
     return [pscustomobject]@{ Id = $Record.ProcessId }
 }
 $tree = @(Get-AgentRestartTree -Target $target)

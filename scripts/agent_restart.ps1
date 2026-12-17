@@ -155,7 +155,9 @@ function Get-AgentRestartTree {
                 foreach ($child in @($all | Where-Object ParentProcessId -eq $parent.ProcessId)) {
                     # A UI-initiated restart controller is itself a Textual descendant.
                     if ([int]$child.ProcessId -eq $PID) { continue }
-                    if ($child.CreationDate -lt $parent.CreationDate -or $handles.Count -ge 256) {
+                    # Ignore unrelated older processes whose dead parent's PID Windows later recycled.
+                    if ($child.CreationDate -lt $parent.CreationDate) { continue }
+                    if ($handles.Count -ge 256) {
                         throw 'Ambiguous or oversized Textual process tree; refusing restart.'
                     }
                     $handles.Add((Open-AgentRestartProcess -Record $child))
