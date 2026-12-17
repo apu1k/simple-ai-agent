@@ -16,6 +16,7 @@ _MAX_SUMMARY_BYTES = 2 * 1024 * 1024
 _MAX_PATCH_BYTES = 32 * 1024
 _MAX_PATH_LIST_BYTES = 16 * 1024
 _MAX_FINAL_BYTES = 32 * 1024
+_MAX_VERIFY_BYTES = 16 * 1024
 
 
 def _bounded_paths(paths: object, remaining: int) -> tuple[list[str], int, bool]:
@@ -32,6 +33,27 @@ def _bounded_paths(paths: object, remaining: int) -> tuple[list[str], int, bool]
         excerpt.append(name)
         remaining -= cost
     return excerpt, remaining, False
+
+
+def _verification_receipt(job: SandboxJob, session: object) -> dict[str, Any]:
+    limits = job.request.limits
+    receipt = session.get('verification') if isinstance(session, dict) else None
+    if not isinstance(receipt, dict):
+        return {'command': limits.verify_command, 'source': limits.verify_source, 'status': 'not_run'}
+    output = receipt.get('output_tail')
+    encoded = output.encode('utf-8', errors='replace') if isinstance(output, str) else b''
+    exit_code = receipt.get('exit_code')
+    source = limits.verify_source or receipt.get('source')
+    timed_out = receipt.get('timed_out') is True
+    ok = receipt.get('ok') is True and not timed_out and type(exit_code) is int and exit_code == 0
+    return {
+        'command': limits.verify_command, 'source': source[:63] if isinstance(source, str) else '',
+        'status': 'timeout' if timed_out else 'pass' if ok else 'fail',
+        'exit_code': exit_code if type(exit_code) is int else None,
+        'ok': ok, 'timed_out': timed_out,
+        'output_tail': encoded[-_MAX_VERIFY_BYTES:].decode('utf-8', errors='ignore'),
+        'output_truncated': len(encoded) > _MAX_VERIFY_BYTES,
+    }
 
 
 def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
@@ -106,6 +128,8 @@ def read_review(job: SandboxJob, *, max_patch_chars: int) -> dict[str, Any]:
         'sources': sources,
         'policy_findings': inspect_review_changes({'sources': inspected_sources}, job.request.policy),
     }
+    if job.request.limits.verify_command:
+        result['verification'] = _verification_receipt(job, session)
     quarantine = read_quarantine_summary(job.request.review_dir)
     if quarantine is not None:
         result['safety_quarantine'] = quarantine

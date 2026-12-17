@@ -28,6 +28,7 @@ from night_shifts.sandbox_excludes import (
 )
 from night_shifts.sandbox_queue import (
     ApprovedSandboxJob,
+    SandboxJob,
     SandboxLimits,
     SandboxQueue,
     SandboxQueueError,
@@ -289,6 +290,24 @@ def ensure_background_runner(db_path: Path) -> str:
     except OSError:
         return 'runner launch failed (job remains queued; start the supervisor manually)'
     return 'runner launch requested; check Sandbox status for progress'
+
+
+def submit_sandbox_steering(queue: SandboxQueue, job_id: str, message: str) -> dict[str, Any]:
+    if isinstance(message, str) and any(secret in message for secret in configured_credentials()):
+        raise ValueError('Steering note contains a configured credential.')
+    return queue.add_steering_note(job_id, message)
+
+
+def resume_approved_sandbox_job(queue: SandboxQueue, job_id: str, *, extra_steps: int = 0,
+                                extra_deadline_seconds: float = 0.0,
+                                max_cost_usd: float | None = None) -> tuple[SandboxJob, str]:
+    job = queue.resume_job(job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds,
+                           max_cost_usd=max_cost_usd)
+    try:
+        runner = ensure_background_runner(queue.path)
+    except Exception:  # noqa: BLE001 - the queue write already committed
+        runner = 'runner launch not confirmed; the job is queued'
+    return job, runner
 
 
 def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:

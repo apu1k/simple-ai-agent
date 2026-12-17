@@ -188,6 +188,11 @@ class SandboxWatcherBridge:
     def uncompacted_turns(self) -> list[dict[str, Any]]:
         return self._monitor.uncompacted_turns()
 
+    def flush_transcript(self) -> dict[str, Any] | None:
+        """Review the trailing turns without scheduling a final diff check."""
+        self._monitor.wait_and_finalize(quarantine_dir=str(self._review_dir / "quarantine"))
+        return self.halt_details()
+
     def finalize_review(
         self,
         *,

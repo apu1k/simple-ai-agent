@@ -96,6 +96,10 @@ class _DiskPause(RuntimeError):
     """Unwind an epoch callback after saving its checkpoint on low disk space."""
 
 
+class _CheckpointSafetyHalt(RuntimeError):
+    """Abort publication after the watcher halts the job."""
+
+
 def _broker_storage_root(broker: RunnerBroker) -> Path | None:
     # The broker's config and VM storage directories are SYSTEM-only.
     # With a split deployment, the operator can name the VM volume separately
@@ -224,6 +228,43 @@ class SandboxRunner:
         error_code: str | None = "workspace_validation_failed"
         sandbox_id = None
         watcher: SandboxWatcherHook | None = None
+        halt_recorded = False
+        halt_details: dict[str, Any] | None = None
+        pause_review_flushed = False
+
+        def record_halt(details: dict[str, Any] | None = None) -> None:
+            nonlocal halt_recorded, halt_details, status, session_status, error_code
+            if not halt_recorded:
+                self.queue.record_safety_halt(job.job_id, self.runner_id)
+                halt_recorded = True
+            if details is not None:
+                halt_details = details
+            status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
+
+        def halt_requested() -> bool:
+            if not halt_recorded and watcher is not None and watcher.halt_requested():
+                record_halt()
+            return halt_recorded
+
+        def on_turn(turn: dict[str, Any]) -> None:
+            nonlocal pause_review_flushed
+            assert watcher is not None
+            pause_review_flushed = False
+            watcher.on_turn(turn)
+
+        def flush_safety_review() -> bool:
+            nonlocal pause_review_flushed
+            if watcher is not None and not pause_review_flushed and not halt_requested():
+                flush = getattr(watcher, "flush_transcript", None)
+                # Older injected hooks expose only finalize_review.
+                details = (flush() if callable(flush) else watcher.finalize_review(
+                    review_dir=review, diff_text="", changed_files=[],
+                ))
+                pause_review_flushed = True
+                if details is not None:
+                    record_halt(details)
+            return halt_requested()
+
         try:
             if lease.cancellation_requested():
                 return "cancelled", "cleaned", None, None
@@ -300,7 +341,7 @@ class SandboxRunner:
                 active_transport: FramedSocketTransport | None = None
                 checkpoint_failed = False
 
-                def on_epoch_checkpoint(metadata: dict[str, Any]) -> dict[str, str]:
+                def on_epoch_checkpoint(metadata: dict[str, Any]) -> dict[str, str] | None:
                     nonlocal generation, milestone_epoch, disk_low, checkpoint_failed, error_code
                     assert active_transport is not None
                     error_code = "checkpoint_save_failed"
@@ -321,10 +362,22 @@ class SandboxRunner:
                     if not exported.get("ok"):
                         raise SandboxQueueError("checkpoint export failed")
                     verify_export_sources(exported["data"], writable)
-                    # Pausing can also publish a checkpoint without advancing the semantic epoch.
-                    save_epoch_checkpoint(review, epoch=generation + 1, metadata=metadata, exported=exported["data"])
+                    def guard_checkpoint() -> None:
+                        nonlocal disk_low
+                        disk_low = disk_low or not disk_has_space()
+                        if halt_requested() or (disk_low and flush_safety_review()):
+                            raise _CheckpointSafetyHalt
+
+                    try:
+                        guard_checkpoint()
+                        # Staging can itself cross the disk floor. Flush any trailing
+                        # review before advancing latest.json, including in that case.
+                        save_epoch_checkpoint(review, epoch=generation + 1, metadata=metadata,
+                                              exported=exported["data"], before_publish=guard_checkpoint)
+                    except _CheckpointSafetyHalt:
+                        checkpoint_failed = False
+                        return None
                     generation += 1
-                    disk_low = not disk_has_space()
                     checkpoint_failed = False
                     error_code = "workspace_session_failed"
                     if disk_low:
@@ -342,7 +395,8 @@ class SandboxRunner:
                     "verify_command": limits.verify_command,
                     "verify_source": limits.verify_source,
                     "on_epoch_checkpoint": on_epoch_checkpoint,
-                    "drain_steering_notes": lambda: self.queue.drain_steering_notes(job.job_id),
+                    "read_steering_notes": lambda cursor: self.queue.read_steering_notes(job.job_id, cursor),
+                    "flush_safety_review": flush_safety_review,
                     "model_name": request.model,
                 }
                 supported = inspect.signature(make_gate_c_session).parameters
@@ -358,8 +412,8 @@ class SandboxRunner:
                     deadline_seconds=limits.deadline_seconds, compact_trigger_bytes=limits.compact_trigger_bytes,
                     keep_recent_steps=limits.keep_recent_steps, cancellation_requested=stop_requested,
                     on_progress=lease.progress, policy=request.policy,
-                    on_turn=watcher.on_turn if watcher is not None else None,
-                    halt_requested=watcher.halt_requested if watcher is not None else None,
+                    on_turn=on_turn if watcher is not None else None,
+                    halt_requested=halt_requested if watcher is not None else None,
                     **{key: value for key, value in optional.items() if key in supported},
                 )
 
@@ -378,9 +432,17 @@ class SandboxRunner:
                         output = None
                     finally:
                         active_transport = None
+                        halt_requested()
+                    output_status = (output or {}).get("status")
+                    if output_status == "safety_halted":
+                        record_halt()
+                    elif disk_low or output_status in PAUSE_SESSION_STATUSES:
+                        flush_safety_review()
+                    if halt_recorded:
+                        return {**(output or {}), "status": "safety_halted"}
                     if checkpoint_failed:
                         raise SandboxQueueError("checkpoint could not be saved")
-                    if disk_low and (output or {}).get("status") != "safety_halted":
+                    if disk_low:
                         return {**(output or {}), "status": "paused_disk_low"}
                     return output
 
@@ -407,21 +469,10 @@ class SandboxRunner:
                 )
                 output = result.session_output or {}
                 session_status = output.get("status")
-                if session_status == "safety_halted" or (watcher is not None and watcher.halt_requested()):
-                    details = (watcher.halt_details() if watcher is not None else None) or {
-                        "verdict": {"verdict": "halt", "summary": "Halted by safety watcher."}
-                    }
-                    write_quarantine_bundle(
-                        review,
-                        job_id=job.job_id,
-                        task_prompt=request.task_prompt,
-                        watched_model=request.model,
-                        halt_details=details,
-                        turns=watcher.uncompacted_turns() if watcher is not None else [],
-                    )
-                    status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
+                if session_status == "safety_halted" or halt_requested():
+                    record_halt()
                 elif session_status == "completed":
-                    final_halt: dict[str, Any] | None = None
+                    final_halt = None
                     if watcher is not None:
                         diff_text, changed_files = collect_review_diff(review)
                         final_halt = watcher.finalize_review(
@@ -430,16 +481,8 @@ class SandboxRunner:
                             changed_files=changed_files,
                         )
                     if final_halt is not None:
-                        write_quarantine_bundle(
-                            review,
-                            job_id=job.job_id,
-                            task_prompt=request.task_prompt,
-                            watched_model=request.model,
-                            halt_details=final_halt,
-                            turns=watcher.uncompacted_turns() if watcher is not None else [],
-                        )
-                        status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
-                    else:
+                        record_halt(final_halt)
+                    elif not halt_requested():
                         status, error_code = "completed", None
                 elif session_status in PAUSE_SESSION_STATUSES:
                     status, error_code = "paused", None
@@ -466,6 +509,18 @@ class SandboxRunner:
                     watcher.close()
                 except Exception:  # noqa: BLE001, S110 - cleanup must continue even if the watcher fails
                     pass
+            try:
+                # Closing also waits for already-scheduled reviews on error paths.
+                if halt_requested():
+                    write_quarantine_bundle(
+                        review, job_id=job.job_id, task_prompt=request.task_prompt, watched_model=request.model,
+                        halt_details=halt_details or (watcher.halt_details() if watcher is not None else None) or {
+                            "verdict": {"verdict": "halt", "summary": "Halted by safety watcher."},
+                        },
+                        turns=watcher.uncompacted_turns() if watcher is not None else [],
+                    )
+            except Exception:  # noqa: BLE001, S110 - the queue marker, not the artifact, fences the job
+                pass
             if sandbox_id is not None:
                 try:
                     self.broker.destroy_vm(sandbox_id)

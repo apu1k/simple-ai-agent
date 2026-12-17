@@ -8,6 +8,7 @@ before clearing an unknown outcome. A lease expiring is not proof a VM stopped.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import time
@@ -203,6 +204,14 @@ class SandboxJob:
     resume_count: int = 0
     estimated_cost_usd: float = 0.0
     epoch: int = 0
+
+    @property
+    def safety_halted(self) -> bool:
+        return self.session_status == "safety_halted" or self.error_code == "safety_watcher_halted"
+
+    @property
+    def safety_quarantined(self) -> bool:
+        return self.safety_halted or os.path.lexists(self.request.review_dir / "quarantine")
 
 
 def _json(value: object) -> str:
@@ -553,6 +562,16 @@ class SandboxQueue:
                               (job_id, message, now))
             return {"job_id": job_id, "note_id": note.lastrowid, "created_at": now}
 
+    def read_steering_notes(self, job_id: str, after_note_id: int = 0) -> list[tuple[int, str]]:
+        """Read in order without acknowledging; the worker's checkpoint owns its cursor."""
+        _bounded_int(after_note_id, 0, 2**63 - 1, "steering cursor")
+        with closing(self._connect()) as db:
+            self._required(db, job_id)
+            return [(row["note_id"], row["message"]) for row in db.execute(
+                "SELECT note_id, message FROM sandbox_steering_notes WHERE job_id=? AND note_id>? "
+                "AND delivered_at IS NULL ORDER BY note_id", (job_id, after_note_id),
+            )]
+
     def drain_steering_notes(self, job_id: str) -> list[str]:
         with self._write() as db:
             self._required(db, job_id)
@@ -561,6 +580,16 @@ class SandboxQueue:
                 "RETURNING note_id, message", (time.time(), job_id),
             ).fetchall()
             return [row["message"] for row in sorted(rows, key=lambda row: row["note_id"])]
+
+    def record_safety_halt(self, job_id: str, runner_id: str) -> None:
+        """Fence applying/resuming immediately, without releasing the VM's cleanup lease."""
+        with self._write() as db:
+            now = time.time()
+            self._changed(db.execute(
+                """UPDATE sandbox_jobs SET session_status='safety_halted', error_code='safety_watcher_halted', updated_at=?
+                   WHERE job_id=? AND runner_id=? AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                (now, job_id, runner_id, now),
+            ))
 
     def pause_job(self, job_id: str, runner_id: str, *, cleanup_status: TerminalCleanup,
                   session_status: str, error_code: str | None = None) -> SandboxJob:
@@ -575,7 +604,8 @@ class SandboxQueue:
                    cleanup_status='cleaned', updated_at=?, finished_at=CASE cancellation_requested WHEN 1 THEN ? END,
                    session_status=CASE cancellation_requested WHEN 1 THEN 'cancelled' ELSE ? END,
                    error_code=CASE cancellation_requested WHEN 0 THEN ? END, lease_expires_at=NULL
-                   WHERE job_id=? AND runner_id=? AND status IN ('provisioning','running') AND lease_expires_at>?""",
+                   WHERE job_id=? AND runner_id=? AND status IN ('provisioning','running') AND lease_expires_at>?
+                   AND session_status IS NOT 'safety_halted' AND error_code IS NOT 'safety_watcher_halted'""",
                 (now, now, session_status, error_code, job_id, runner_id, now),
             ))
             self._resolve_dependencies(db, now)
@@ -588,6 +618,8 @@ class SandboxQueue:
             raise ValueError("extra_deadline_seconds must be from 0 to 86400")
         with self._write() as db:
             job = self._required(db, job_id)
+            if job.safety_quarantined:
+                raise SandboxQueueError("cannot resume a safety-quarantined sandbox job")
             if job.status != "paused" or job.cleanup_status != "cleaned":
                 raise SandboxQueueError("only a paused job with verified cleanup can be resumed")
             limits = job.request.limits
@@ -615,6 +647,8 @@ class SandboxQueue:
         if error_code is not None and not _CODE.fullmatch(error_code):
             raise ValueError("expected a short error code, not exception or tool text")
         with self._write() as db:
+            if self._required(db, job_id).safety_halted or session_status == "safety_halted" or error_code == "safety_watcher_halted":
+                status, session_status, error_code = "failed", "safety_halted", "safety_watcher_halted"
             now = time.time()
             self._changed(db.execute(
                 """UPDATE sandbox_jobs SET status=?, cleanup_status=?, updated_at=?, finished_at=?,
@@ -631,7 +665,9 @@ class SandboxQueue:
             now = time.time()
             ids = [row["job_id"] for row in db.execute(
                 """UPDATE sandbox_jobs SET status='failed', cleanup_status='unknown', updated_at=?, finished_at=?,
-                   error_code='interrupted_before_completion', lease_expires_at=NULL
+                   error_code=CASE WHEN session_status='safety_halted' OR error_code='safety_watcher_halted'
+                                   THEN 'safety_watcher_halted' ELSE 'interrupted_before_completion' END,
+                   lease_expires_at=NULL
                    WHERE status IN ('provisioning','running') AND lease_expires_at<=? RETURNING job_id""",
                 (now, now, now),
             )]

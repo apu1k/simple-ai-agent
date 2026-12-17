@@ -88,6 +88,8 @@ def _load_job(db: Path, job_id: str) -> SandboxJob:
     job = SandboxQueue(db, read_only=True).get(job_id)
     if job is None:
         raise SandboxApplyError('Unknown Sandbox job')
+    if job.safety_quarantined:
+        raise SandboxApplyError('Ordinary F9 apply is refused for safety-quarantined Sandbox jobs')
     if job.status not in ('completed', 'cancelled', 'failed'):
         raise SandboxApplyError('Wait for the Sandbox job to finish before proposing an apply')
     return job
@@ -233,13 +235,15 @@ def _bundle_digest(job: SandboxJob, selections: list[_Selection], allow_overwrit
     }))
 
 
-def _approval_digest(bundle_sha256: str, merges: dict[str, MergeResult]) -> str:
-    if not merges:
+def _approval_digest(bundle_sha256: str, merges: dict[str, MergeResult],
+                     host_preimages: dict[str, str | None]) -> str:
+    if not merges and not host_preimages:
         return bundle_sha256  # Preserve the existing digest for strict applies.
     # A 3-way preview reviews synthesized bytes, not just the export. Bind both
     # sides of that diff so F9 never approves a different merge after host drift.
     return hashlib.sha256(canonical({
         'bundle_sha256': bundle_sha256,
+        **({'host_preimages': host_preimages} if host_preimages else {}),
         'three_way': {source: {path: [hashlib.sha256(merge._preimages[path]).hexdigest(),
                                      hashlib.sha256(data).hexdigest()]
                                for path, data in merge.merged_files.items()}
@@ -258,24 +262,28 @@ def _destinations(root: Directory, sel: _Selection, allow_overwrite: bool) -> di
     return existing
 
 
-def _file_diff(root: Directory, path: str, info: os.stat_result | None, data: bytes | None,
-               *, preimage: bytes | None = None) -> str:
+def _direct_preimage(root: Directory, path: str, *, excerpt: bool = False) -> tuple[str | None, bytes | None]:
+    with _parent(root, path) as (parent, leaf):
+        if parent is None or _stat(parent, leaf) is None:
+            return None, None
+        with parent.file(leaf) as stream:
+            # Keep only enough bytes to render (or mark truncated) the same
+            # preimage we hash. Large and binary host files are still bound.
+            prefix = stream.read(_MAX_PREVIEW + 1) if excerpt else b''
+            digest = hashlib.sha256(prefix)
+            while chunk := stream.read(256 * 1024):
+                digest.update(chunk)
+            return digest.hexdigest(), prefix
+
+
+def _file_diff(path: str, preimage: bytes | None, data: bytes | None) -> str:
     prefix = f'diff --git a/{path} b/{path}\n'
-    old_name, new_name = ('/dev/null' if info is None else f'a/{path}'), ('/dev/null' if data is None else f'b/{path}')
+    old_name = '/dev/null' if preimage is None else f'a/{path}'
+    new_name = '/dev/null' if data is None else f'b/{path}'
     headers = f'--- {old_name}\n+++ {new_name}\n'
-    if info is None and data is None:
+    if preimage is None and data is None:
         return prefix + '[already absent]\n'
-    # Bound both the host read and the cost of producing a synthetic diff.
-    old_size = len(preimage) if preimage is not None else (info.st_size if info is not None else 0)
-    if old_size + len(data or b'') > _MAX_PREVIEW:
-        return prefix + '[file diff truncated: content exceeds preview limit]\n'
     old = preimage or b''
-    if info is not None and preimage is None:
-        with _parent(root, path) as (parent, leaf):
-            if parent is None:
-                raise SandboxApplyError(f'Host file changed during review: {path}')
-            with parent.file(leaf) as stream:
-                old = stream.read(_MAX_PREVIEW + 1)
     if len(old) + len(data or b'') > _MAX_PREVIEW:
         return prefix + '[file diff truncated: content exceeds preview limit]\n'
     try:
@@ -300,6 +308,7 @@ class _Preview:
         self.notes: list[str] = []
         self.diffs: list[str] = []
         self.remaining = _MAX_PREVIEW
+        self.host_preimages: dict[str, str | None] = {}
 
     def file(self, status: str, path: str) -> None:
         self.files.append(f'{status} {path}')
@@ -333,7 +342,8 @@ class _Preview:
 
 
 def _preflight(selections: list[_Selection], allow_overwrite: bool,
-               preview: _Preview | None = None) -> dict[str, MergeResult]:
+               preview: _Preview | None = None, *,
+               expected: dict[str, str | None] | None = None) -> dict[str, MergeResult]:
     # Sources can be nested, but their selected destinations must not collide.
     _validate_paths((sel.source.path / path).as_posix() for sel in selections for path in sel.paths())
     merges: dict[str, MergeResult] = {}
@@ -342,6 +352,9 @@ def _preflight(selections: list[_Selection], allow_overwrite: bool,
         merge = None
         _path('/'.join(source.path.parts[1:]))
         with open_directory(source.path) as root:
+            if expected is not None:
+                for path in (*sel.writes, *sel.deletes):
+                    _verify_direct_preimage(root, source.name, path, expected)
             existing = _destinations(root, sel, allow_overwrite)
             if source.kind == 'git':
                 with root.child('.git'):
@@ -367,6 +380,18 @@ def _preflight(selections: list[_Selection], allow_overwrite: bool,
             if preview is not None:
                 _preview_source(preview, root, sel, existing, merge)
     return merges
+
+
+def _verify_direct_preimage(root: Directory, source: str, path: str, expected: dict[str, str | None]) -> None:
+    key = f'{source}:{path}'
+    if key not in expected:
+        raise SandboxApplyError('Apply preview lacks host file integrity data; re-preview before approving')
+    try:
+        digest, _ = _direct_preimage(root, path)
+    except (SandboxApplyError, OSError, PreviewError):
+        raise SandboxApplyError(f'Host file changed since preview; re-preview: {key}') from None
+    if digest != expected[key]:
+        raise SandboxApplyError(f'Host file changed since preview; re-preview: {key}')
 
 
 def _git_warnings(preview: _Preview, sel: _Selection, existing: dict[str, os.stat_result | None]) -> None:
@@ -399,23 +424,23 @@ def _preview_source(preview: _Preview, root: Directory, sel: _Selection,
         path = section.paths[0]
         if merge is not None and path in merge.merged_files:
             if preview.remaining >= 0:
-                preview.diff(_file_diff(root, path, existing[path], merge.merged_files[path],
-                                        preimage=merge._preimages[path]))
+                preview.diff(_file_diff(path, merge._preimages[path], merge.merged_files[path]))
         else:
             preview.diff(section.data.decode('utf-8', errors='replace'))
     if sel.source.kind == 'folder':
         preview.warnings.append(f'{name}: folder replacements/deletions have no Git conflict check.')
-    for path, data in sel.writes.items():
-        info = existing[path]
-        preview.file('M' if info is not None else 'A', f'{name}:{path}')
-        if info is not None:
-            preview.warnings.append(f'{name}:{path} will overwrite an existing host file.')
+    for path in (*sel.writes, *sel.deletes):
+        key = f'{name}:{path}'
+        digest, before = _direct_preimage(root, path, excerpt=preview.remaining >= 0)
+        preview.host_preimages[key] = digest
+        data = sel.writes.get(path)
+        preview.file('D' if data is None else ('A' if digest is None else 'M'), key)
+        if data is not None and digest is not None:
+            if sel.source.kind == 'git' and existing[path] is None:
+                raise SandboxApplyError(f'Host file changed during preview: {key}; re-preview')
+            preview.warnings.append(f'{key} will overwrite an existing host file.')
         if preview.remaining >= 0:
-            preview.diff(_file_diff(root, path, info, data))
-    for path in sel.deletes:
-        preview.file('D', f'{name}:{path}')
-        if preview.remaining >= 0:
-            preview.diff(_file_diff(root, path, existing[path], None))
+            preview.diff(_file_diff(path, before, data))
 
 
 def _write(root: Directory, path: str, data: bytes, *, overwrite: bool) -> None:
@@ -457,9 +482,9 @@ def prepare_sandbox_apply(job_id: str, *, sources: list[str] | None = None, file
     bundle_sha256 = _bundle_digest(job, selections, allow_overwrite)
     preview = _Preview()
     merges = _preflight(selections, allow_overwrite, preview)
-    plan = SandboxApplyPlan(job.job_id, job.request.preview_sha256, _approval_digest(bundle_sha256, merges),
+    plan = SandboxApplyPlan(job.job_id, job.request.preview_sha256, _approval_digest(bundle_sha256, merges, preview.host_preimages),
                             str(db), str(job.request.review_dir), [sel.source.name for sel in selections],
-                            normalized, allow_overwrite)
+                            normalized, allow_overwrite, preview.host_preimages)
     return selections[0].source.path, plan, preview.render(plan, selections)
 
 
@@ -476,9 +501,9 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
         actual = _bundle_digest(job, selections, plan.allow_overwrite)
         # Reproduce the reviewed result. A strict preview never authorizes a
         # new 3-way merge, even if the original export bytes are unchanged.
-        merges = _preflight(selections, plan.allow_overwrite)
-        if not hmac.compare_digest(_approval_digest(actual, merges), plan.bundle_sha256):
-            if merges and hmac.compare_digest(actual, plan.bundle_sha256):
+        merges = _preflight(selections, plan.allow_overwrite, expected=plan.host_preimages)
+        if not hmac.compare_digest(_approval_digest(actual, merges, plan.host_preimages), plan.bundle_sha256):
+            if merges and hmac.compare_digest(_approval_digest(actual, {}, plan.host_preimages), plan.bundle_sha256):
                 return 'rejected', ('Sandbox apply rejected: host files changed since preview and now require a '
                                     '3-way merge. No host files were changed. Prepare and review a new merged F9 proposal.')
             return 'rejected', ('Sandbox apply rejected: bundle_sha256 mismatch (export or reviewed merge changed); '
@@ -518,12 +543,13 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
             if not (sel.sections or sel.writes or sel.deletes):
                 continue
             with open_directory(sel.source.path, allow_dir_writes=True) as root:
-                for path, data in sel.writes.items():
+                for path in (*sel.writes, *sel.deletes):
+                    _verify_direct_preimage(root, sel.source.name, path, plan.host_preimages)
                     started = True
-                    _write(root, path, data, overwrite=sel.source.kind == 'folder' or plan.allow_overwrite)
-                for path in sel.deletes:
-                    started = True
-                    _delete(root, path)
+                    if path in sel.writes:
+                        _write(root, path, sel.writes[path], overwrite=plan.host_preimages[f'{sel.source.name}:{path}'] is not None)
+                    else:
+                        _delete(root, path)
             sources += 1
             files += sum(len(section.files) for section in sel.sections) + len(sel.writes) + len(sel.deletes)
     except Exception:  # noqa: BLE001 - any failure after writes start makes the outcome uncertain.

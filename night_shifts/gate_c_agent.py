@@ -634,6 +634,8 @@ def make_gate_c_session(
     initial_checkpoint: dict[str, Any] | None = None,
     on_epoch_checkpoint: Callable[[dict[str, Any]], dict[str, str] | None] | None = None,
     drain_steering_notes: Callable[[], list[str]] | None = None,
+    read_steering_notes: Callable[[int], list[tuple[int, str]]] | None = None,
+    flush_safety_review: Callable[[], bool] | None = None,
     model_name: str = "",
     verify_command: str = "",
     verify_source: str = "",
@@ -724,12 +726,15 @@ def make_gate_c_session(
         total_tokens = saved.get("total_tokens", 0)
         estimated_cost_usd = saved.get("estimated_cost_usd", 0.0)
         notes = saved.get("steering_notes", working_checkpoint.steering_notes if working_checkpoint else [])
+        steering_cursor = saved.get("steering_cursor", 0)
+        staged_notes: list[tuple[int, str]] = []
         stalled_epochs = saved.get("stalled_epochs", 0)
         error_epochs = saved.get("error_epochs", 0)
         for name, value in (("epoch", epoch), ("step", steps), ("tool_calls", tool_offset),
                             ("compactions", compactions), ("compaction_fallbacks", compaction_fallbacks),
                             ("total_tokens", total_tokens),
-                            ("stalled_epochs", stalled_epochs), ("error_epochs", error_epochs)):
+                            ("stalled_epochs", stalled_epochs), ("error_epochs", error_epochs),
+                            ("steering_cursor", steering_cursor)):
             if type(value) is not int or value < 0:
                 raise ValueError(f"Invalid checkpoint counter: {name}")
         if type(estimated_cost_usd) not in (int, float) or not 0 <= estimated_cost_usd < float("inf"):
@@ -741,11 +746,12 @@ def make_gate_c_session(
         git_diff_stat = saved.get("git_diff_stat", working_checkpoint.git_diff_stat if working_checkpoint else "")
         stall = StallTracker(max_stalled_epochs)
         stall.stalled_epochs = stalled_epochs
-        stall.git_digest = saved.get("git_digest")
+        stall.git_digest = saved.get("export_digest")
         stall.last_error_signature = saved.get("last_error_signature")
         stall.error_epochs = error_epochs
         writable_kinds = {source["name"]: source["kind"] for source in sources if source["access"] == "writable"}
         writable_sources = list(writable_kinds)
+        writable_git = [name for name, kind in writable_kinds.items() if kind == "git"]
         fixed_verify_source = resolve_sandbox_verify_source(verify_source, writable_sources) if verify_command else ""
         verification = working_checkpoint.verification if working_checkpoint else None
         verified_fingerprint: dict[str, Any] | None = None
@@ -764,12 +770,20 @@ def make_gate_c_session(
 
         def prefix() -> list[dict]:
             task = task_prompt
-            if steering_notes:
-                task += "\n\nOperator steering notes:\n" + "\n\n".join(steering_notes)
+            prompt_notes = [*steering_notes, *(note for _, note in staged_notes)]
+            if prompt_notes:
+                task += "\n\nOperator steering notes:\n" + "\n\n".join(prompt_notes)
             messages = [system, {"role": "user", "content": task}]
             if working_checkpoint is not None:
                 messages.append({"role": "user", "content": working_checkpoint.render_prompt_block()})
             return messages
+
+        def acknowledge_steering() -> None:
+            nonlocal steering_cursor
+            if staged_notes:
+                steering_notes.extend(note for _, note in staged_notes)
+                steering_cursor = staged_notes[-1][0]
+                staged_notes.clear()
 
         def turn_messages(*, context_only: bool = False) -> list[dict]:
             messages = []
@@ -854,7 +868,8 @@ def make_gate_c_session(
                 "git_status_short": git_status_short, "git_diff_stat": git_diff_stat,
                 "estimated_cost_usd": estimated_cost_usd, "total_tokens": total_tokens,
                 "stalled_epochs": stall.stalled_epochs, "steering_notes": steering_notes.copy(),
-                "git_digest": stall.git_digest, "last_error_signature": stall.last_error_signature,
+                "export_digest": stall.git_digest, "last_error_signature": stall.last_error_signature,
+                "steering_cursor": steering_cursor,
                 "error_epochs": stall.error_epochs,
             }
             try:
@@ -864,12 +879,13 @@ def make_gate_c_session(
             except Exception:  # noqa: BLE001, S110 - checkpoint telemetry is best effort
                 pass
 
-        def observe_verification(*, force: bool) -> None:
+        def export_fingerprint() -> dict[str, Any] | None:
+            return guest_export_fingerprint(transport, writable_kinds, timeout=min(15.0, deadline - time.monotonic()))
+
+        def observe_verification(*, force: bool, fingerprint: dict[str, Any] | None) -> None:
             nonlocal verification, verified_fingerprint
             if not verify_command or is_halted() or (cancellation_requested is not None and cancellation_requested()):
                 return
-            # Collect before running: the verification command can itself modify files.
-            fingerprint = guest_export_fingerprint(transport, writable_kinds, timeout=min(15.0, deadline - time.monotonic()))
             if not force and fingerprint is not None and fingerprint == verified_fingerprint:
                 return
             if is_halted() or (cancellation_requested is not None and cancellation_requested()):
@@ -877,22 +893,27 @@ def make_gate_c_session(
             verification = run_guest_verify_command(
                 transport, fixed_verify_source, verify_command, timeout=min(120.0, deadline - time.monotonic()),
             )
-            verified_fingerprint = fingerprint if verification["exit_code"] is not None else None
+            verified_fingerprint = (fingerprint if verification["exit_code"] is not None
+                                    and not verification.get("timed_out") else None)
 
         def finish(status: str, final_response: str = "") -> dict[str, Any]:
             nonlocal steps, working_checkpoint, git_status_short, git_diff_stat
             if status == "completed" and verify_command:
-                observe_verification(force=False)
+                observe_verification(force=False, fingerprint=export_fingerprint() if not is_halted() else None)
                 if is_halted():
                     status = "safety_halted"
                 elif cancellation_requested is not None and cancellation_requested():
                     status = "cancelled"
+            if status in {"paused_quota", "paused_stall", "paused_budget"} and (
+                is_halted() or (flush_safety_review is not None and flush_safety_review())
+            ):
+                status = "safety_halted"
             if status in {"paused_quota", "paused_stall", "paused_budget"}:
                 steps = completed_steps  # Don't skip an unexecuted step on resume.
                 if compact_every_steps and turns and (working_checkpoint is None or working_checkpoint.step < steps):
                     # Preserve work since the last epoch without another billed model call.
                     git_status_short, git_diff_stat, _ = collect_ground_truth(
-                        transport, writable_sources, timeout=min(15.0, deadline - time.monotonic()),
+                        transport, writable_git, timeout=min(15.0, deadline - time.monotonic()),
                     )
                     working_checkpoint = fallback_checkpoint(
                         working_checkpoint, [msg for turn in turns[-3:] for msg in turn.context_messages()],
@@ -953,9 +974,13 @@ def make_gate_c_session(
             nonlocal epoch, working_checkpoint, turns, retained_turns, compactions, compaction_fallbacks
             nonlocal meaningful_progress, git_status_short, git_diff_stat, initial, initial_bytes, history_bytes
             nonlocal pending, needs_replay, reset_pending, last_error_signature, edited_in_epoch
-            observe_verification(force=True)
-            git_status_short, git_diff_stat, digest = collect_ground_truth(
-                transport, writable_sources, timeout=min(15.0, deadline - time.monotonic()),
+            # Compare the complete export, not Git's sampled status. Capture it
+            # before verification because the approved command can change files.
+            fingerprint = export_fingerprint()
+            digest = sha256(_json(fingerprint).encode()).hexdigest() if fingerprint is not None else ""
+            observe_verification(force=True, fingerprint=fingerprint)
+            git_status_short, git_diff_stat, _ = collect_ground_truth(
+                transport, writable_git, timeout=min(15.0, deadline - time.monotonic()),
             )
             if is_halted():
                 return "safety_halted"
@@ -1009,6 +1034,10 @@ def make_gate_c_session(
             meaningful_progress = edited_in_epoch = False
             last_error_signature = None
             report_progress()
+            if is_halted():
+                return "safety_halted"
+            if pause_status := budget_status() or ("paused_stall" if stall.is_stalled else None):
+                return pause_status  # finish() flushes safety review before publishing.
             publish_checkpoint()
             initial = prefix()
             initial_bytes = _message_bytes(initial) + 1
@@ -1017,7 +1046,7 @@ def make_gate_c_session(
                 return "safety_halted"
             if cancellation_requested is not None and cancellation_requested():
                 return "cancelled"
-            return budget_status() or ("paused_stall" if stall.is_stalled else None)
+            return None
 
         if cancellation_requested is not None and cancellation_requested():
             return finish("cancelled")
@@ -1034,19 +1063,22 @@ def make_gate_c_session(
                 return finish("safety_halted")
             if time.monotonic() >= deadline:
                 return finish("timed_out")
-            if drain_steering_notes is not None:
-                new_notes = drain_steering_notes()
-                if new_notes:
-                    steering_notes.extend(new_notes)
-                    history_bytes -= initial_bytes
-                    initial = prefix()
-                    initial_bytes = _message_bytes(initial) + 1
-                    history_bytes += initial_bytes
-                    if history_bytes > max_history_bytes:
-                        return finish("context_limit_reached")
-                    if structured and pending:
-                        # A plain tool-output continuation cannot carry user text.
-                        needs_replay = reset_pending = True
+            new_notes = []
+            if read_steering_notes is not None:
+                staged_notes = read_steering_notes(steering_cursor)
+            elif drain_steering_notes is not None:
+                new_notes = drain_steering_notes()  # Legacy callers own delivery semantics.
+                steering_notes.extend(new_notes)
+            if staged_notes or new_notes:
+                history_bytes -= initial_bytes
+                initial = prefix()
+                initial_bytes = _message_bytes(initial) + 1
+                history_bytes += initial_bytes
+                if history_bytes > max_history_bytes:
+                    return finish("context_limit_reached")
+                if structured:
+                    # Stateful continuations cannot receive the updated prefix.
+                    needs_replay = reset_pending = True
             steps = next_step
             attempt = 0
             while True:
@@ -1118,6 +1150,7 @@ def make_gate_c_session(
             if not calls:
                 if not text.strip():
                     raise GateCError("Provider returned an empty final response.")
+                acknowledge_steering()
                 emit_uncompacted_turn(steps, text, [], [])
                 if is_halted():
                     return finish("safety_halted")
@@ -1191,6 +1224,7 @@ def make_gate_c_session(
                               "content": output.output} for call, output in pairs]
             turn = _Turn(assistant, tool_messages, [_receipt(call, output, registry, access) for call, output in pairs])
             turns.append(turn)
+            acknowledge_steering()
             completed_steps = steps
             history_bytes += turn.context_bytes if compact_every_steps and structured else turn.size(structured=structured)
             if cancellation_requested is not None and cancellation_requested():

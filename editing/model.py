@@ -149,6 +149,7 @@ class SandboxApplyPlan:
     sources: list[str]
     files: list[str]
     allow_overwrite: bool = False
+    host_preimages: dict[str, str | None] = field(default_factory=dict)  # source:path -> SHA-256 or absent
 
 
 @dataclass

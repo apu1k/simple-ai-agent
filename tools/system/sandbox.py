@@ -14,8 +14,9 @@ from editing.sandbox_job import (
     build_profile_for_tool,
     compute_preview,
     configured_credentials,
-    ensure_background_runner,
     prepare_sandbox_job,
+    resume_approved_sandbox_job,
+    submit_sandbox_steering,
 )
 from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST
 from night_shifts.gate_b_profile import PreviewError
@@ -246,9 +247,7 @@ def sandbox_steer(job_id: str, message: str) -> str:
         path = default_queue_db_path()
         if not path.is_file():
             return 'Error: Unknown Sandbox job.'
-        if isinstance(message, str) and any(secret in message for secret in configured_credentials()):
-            return 'Error: Steering note contains a configured credential.'
-        return _json({'note': SandboxQueue(path).add_steering_note(job_id, message)})
+        return _json({'note': submit_sandbox_steering(SandboxQueue(path), job_id, message)})
     except (SandboxQueueError, ValueError) as exc:
         return f'Error: {exc}'
     except (OSError, sqlite3.Error):
@@ -267,16 +266,14 @@ def sandbox_resume(job_id: str, extra_steps: int = 0, extra_deadline_seconds: fl
         path = default_queue_db_path()
         if not path.is_file():
             return 'Error: Unknown Sandbox job.'
-        job = SandboxQueue(path).resume_job(job_id, extra_steps=extra_steps,
-                                            extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd)
+        job, runner = resume_approved_sandbox_job(
+            SandboxQueue(path), job_id, extra_steps=extra_steps,
+            extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd,
+        )
     except (SandboxQueueError, ValueError) as exc:
         return f'Error: {exc}'
     except (OSError, sqlite3.Error):
         return 'Error: Could not update the Sandbox queue.'
-    try:
-        runner = ensure_background_runner(path)
-    except Exception:  # noqa: BLE001 - the queue write already committed
-        runner = 'runner launch not confirmed; the job is queued'
     return _json({'job': _status(job), 'note': runner})
 
 

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Self
 
@@ -99,18 +100,20 @@ def run_guest_verify_command(
         raise ValueError("max_output_chars must be a nonnegative integer")
     # The daemon itself keeps a prefix. Tail in the guest first, preserving
     # failures from either the declared command or the output collector.
-    data = _guest_rpc(transport, "run_command", time.monotonic() + timeout, source=source, argv=[
+    deadline = time.monotonic() + timeout
+    data = _guest_rpc(transport, "run_command", deadline, source=source, argv=[
         "/bin/bash", "--noprofile", "--norc", "-o", "pipefail", "-c",
         '/bin/bash --noprofile --norc -c "$1" 2>&1 | /usr/bin/tail -c "$2"',
         "sandbox-verify", command, str(min(max_output_chars * 4, 256 * 1024)),
     ])
     exit_code = data.get("exit_code")
     output = "\n".join(data[key] for key in ("stdout", "stderr") if isinstance(data.get(key), str) and data[key])
-    if not data:
+    timed_out = data.get("timed_out") is True or (not data and time.monotonic() >= deadline)
+    if timed_out:
+        output = (output + "\nVerification timed out.").lstrip("\n")
+    elif not data:
         output = "Verification could not run (guest unavailable or insufficient time)."
-    elif data.get("timed_out"):
-        output += "\nVerification timed out."
-    return {"command": command, "source": source, "ok": _command_ok(data),
+    return {"command": command, "source": source, "ok": _command_ok(data), "timed_out": timed_out,
             "exit_code": exit_code if type(exit_code) is int else None,
             "output_tail": output[-max_output_chars:] if max_output_chars else ""}
 
@@ -274,6 +277,7 @@ def guest_export_fingerprint(
 
 def save_epoch_checkpoint(
     review_dir: Path, *, epoch: int, metadata: dict[str, Any], exported: dict[str, Any] | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> Path:
     """Publish a complete epoch, then atomically advance the pointer (one runner per job)."""
     epoch = _epoch_number(epoch)
@@ -300,6 +304,8 @@ def save_epoch_checkpoint(
             _write_export_sources(staged, exported, sync_payloads=True)
             index = _export_index(exported)
         _atomic_json(staged / "checkpoint.json", {"epoch": epoch, "metadata": metadata, "exported": index})
+        if before_publish is not None:
+            before_publish()  # Raising here leaves the previous checkpoint intact.
         staged.rename(target)
         try:
             _atomic_json(root / "latest.json", {"epoch": epoch})
