@@ -7,6 +7,7 @@ from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 
+from core.context_harness import ContextTelemetrySnapshot
 from runtime.events import RunInfo, RuntimeEvent, RuntimeSnapshot
 from runtime.sandbox_rail import list_sandbox_workers
 
@@ -82,7 +83,9 @@ def public_frame(runtime: Any, server_id: str, cursor: int | None = None) -> dic
         }
 
 
-def display_state(data: dict[str, Any] | None = None) -> SimpleNamespace:
+def display_state(
+    data: dict[str, Any] | None = None, *, context_telemetry: ContextTelemetrySnapshot | None = None,
+) -> SimpleNamespace:
     from runtime.state import ModelSettings
 
     data = data or {
@@ -94,6 +97,7 @@ def display_state(data: dict[str, Any] | None = None) -> SimpleNamespace:
     desktop = data.get('desktop_elevation')
     return SimpleNamespace(
         desktop_approval_enabled=isinstance(desktop, dict),
+        context_telemetry=context_telemetry if context_telemetry is not None else ContextTelemetrySnapshot(),
         cwd=data["cwd"], chat_session_id=data["chat_session_id"],
         model_config=SimpleNamespace(**data["model_config"]),
         model_settings=SimpleNamespace(**{**asdict(ModelSettings()), **data["model_settings"]}),
@@ -108,4 +112,6 @@ def decode_snapshot(data: dict[str, Any]) -> RuntimeSnapshot:
         sequence=data["sequence"], messages=tuple(tuple(m) for m in data["messages"]),
         run=RunInfo(**data["run"]) if data["run"] else None,
         progress=data["progress"], closed=data["closed"],
+        context_telemetry=ContextTelemetrySnapshot.from_dict(data.get("context_telemetry")),
+        context_rebase_recent=data.get("context_rebase_recent") is True,
     )

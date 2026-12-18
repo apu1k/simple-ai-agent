@@ -1,16 +1,21 @@
 """Test durable Responses replay using the real SDK and an offline HTTP transport."""
-from copy import deepcopy
 import json
+from copy import deepcopy
 
 import httpx
-from openai import OpenAI
 import pytest
+from openai import OpenAI
 
 from core.context_compaction import CompactionSettings
 from core.tool_registry import ToolRegistry, ToolSpec
 from llm.openai_responses import OpenAIResponsesClient
 from llm.providers import PROVIDERS, ProviderConfig
-from llm.responses_transcript import EXECUTION_REFS_KEY, RESULT_OVERRIDES_KEY, RESULT_STATUSES_KEY, SEQUENCE_KEY
+from llm.responses_transcript import (
+    EXECUTION_REFS_KEY,
+    RESULT_OVERRIDES_KEY,
+    RESULT_STATUSES_KEY,
+    SEQUENCE_KEY,
+)
 from runtime.bootstrap import create_agent
 from runtime.chat_store import ChatStore
 from runtime.conversations import ConversationManager
@@ -234,10 +239,17 @@ def test_manual_responses_compaction_persists_and_projects_to_both_providers(tmp
             transcript = db.execute("SELECT * FROM chat_transcript ORDER BY sequence").fetchall()
             executions = db.execute("SELECT * FROM chat_executions ORDER BY rowid").fetchall()
         runtime._agent.compaction_settings = None
+        snapshot = runtime.snapshot()
         runtime.compact_context()
         assert len(wire.requests) == 8  # no separate compaction request
-        assert any(role == "System" and "elided 1 old tool result(s)" in text
-                   for role, text in runtime.snapshot().messages)
+        compacted = runtime.snapshot()
+        assert compacted.messages[:-1] == snapshot.messages
+        role, notice = compacted.messages[-1]
+        assert role == "System" and notice.startswith("Context compacted: ~")
+        assert "\n" not in notice
+        assert compacted.context_telemetry.last_rebase_reason == "manual"
+        assert any(e.kind == "tool" and "elided 1 old tool result(s)" in e.text
+                   for e in runtime.events_since(snapshot.sequence))
         assert [{k: v for k, v in m.items() if k != RESULT_OVERRIDES_KEY}
                 for m in runtime._agent.messages] == before
         with manager.storage.root.transaction() as db:

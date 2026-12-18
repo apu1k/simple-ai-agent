@@ -16,9 +16,9 @@ from openai import OpenAI
 from config.settings import DEBUG_LOGS
 from llm.base import LLMResponse, NativeToolCall
 from llm.gemini_thinking import GOOGLE_AI_STUDIO_HOST, google_ai_studio_thinking_options
-from llm.providers import ProviderConfig
 from llm.openai_flex import create_openai_request, flex_request_options
 from llm.openai_reasoning import reasoning_request_options
+from llm.providers import ProviderConfig
 from llm.worker_limits import WorkerRequestLimits
 
 if TYPE_CHECKING:
@@ -72,7 +72,8 @@ class OpenAIChatClient:
         self._model_settings: ModelSettings | None = None
         self._provider_key = provider.key
         self._provider_label = provider.label
-        self.last_usage = None  # Last parsed request only; missing/retried usage stays unknown.
+        self.last_usage = None  # Billing usage stays unknown after an empty-response retry.
+        self.last_context_usage = None  # Context size only needs the latest response.
         self._worker_limits: WorkerRequestLimits | None = None
 
     def configure_model_settings(self, settings: "ModelSettings | None") -> None:
@@ -82,7 +83,7 @@ class OpenAIChatClient:
     def configure_worker_limits(self, limits: WorkerRequestLimits) -> None:
         """Disable SDK/empty-result retries and cap generation for this job only."""
         if not isinstance(limits, WorkerRequestLimits):
-            raise ValueError("worker limits are required")
+            raise ValueError("worker limits are required")  # noqa: TRY004 - preserve the existing exception contract.
         self._client = self._client.with_options(max_retries=0)
         self._worker_limits = limits
 
@@ -149,6 +150,7 @@ class OpenAIChatClient:
 
         last_result: str | LLMResponse = ""
         self.last_usage = None
+        self.last_context_usage = None
 
         retries = 0 if self._worker_limits is not None else MAX_EMPTY_RESPONSE_RETRIES
         for attempt in range(retries + 1):
@@ -159,7 +161,8 @@ class OpenAIChatClient:
                 allow_flex_retries=self._worker_limits is None,
             )
             # An empty-response retry may already have incurred unknown charges.
-            self.last_usage = getattr(response, "usage", None) if attempt == 0 else None
+            self.last_context_usage = getattr(response, "usage", None)
+            self.last_usage = self.last_context_usage if attempt == 0 else None
             result = self._parse_response(response, attempt=attempt)
 
             if not self._is_empty_result(result):

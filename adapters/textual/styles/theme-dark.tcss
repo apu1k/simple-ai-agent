@@ -8,6 +8,11 @@ Screen.theme-dark #chat {
     color: #F5F3EF;
 }
 
+Screen.theme-dark #status_context {
+    background: #292929;
+    color: #bdbdbd;
+}
+
 Screen.theme-dark .sandbox-proposed {
     color: #969696;
 }

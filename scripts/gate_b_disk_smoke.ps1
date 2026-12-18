@@ -165,22 +165,41 @@ try {
     Storage\Initialize-Disk -InputObject $disk -PartitionStyle GPT
     $disk = Get-SmokeMapping $vhdPath $id $false
     if ($disk.PartitionStyle -ne 'GPT' -or $disk.Number -in $baseline) { throw 'Scratch GPT identity changed' }
-    $part = @(Storage\New-Partition -InputObject $disk -UseMaximumSize -AssignDriveLetter)
-    if ($part.Count -ne 1 -or $part[0].DiskNumber -ne $disk.Number -or $part[0].DriveLetter -notmatch '\A[A-Z]\z') {
-        throw 'No unique scratch partition and drive letter'
+    # Do not publish a letter for a raw partition: Explorer may prompt to format it.
+    $noLetter = @('', [string][char]0)
+    $part = @(Storage\New-Partition -InputObject $disk -UseMaximumSize)
+    if ($part.Count -ne 1 -or $part[0].DiskNumber -ne $disk.Number -or
+        [string]$part[0].DriveLetter -notin $noLetter -or [guid]$part[0].Guid -eq [guid]::Empty) {
+        throw 'No unique scratch partition without a drive letter'
     }
     # Re-check the mapping and use the partition object, never a format-by-letter call.
     $mapped = Get-SmokeMapping $vhdPath $id $false
-    $owned = @(Storage\Get-Partition -DriveLetter $part[0].DriveLetter)
+    $owned = @(Storage\Get-Partition -Disk $mapped | Where-Object PartitionNumber -eq $part[0].PartitionNumber)
     if ($mapped.Path -ine $disk.Path -or $owned.Count -ne 1 -or $owned[0].DiskNumber -ne $mapped.Number -or
-        $owned[0].PartitionNumber -ne $part[0].PartitionNumber -or $owned[0].Guid -ne $part[0].Guid -or
-        [guid]$owned[0].Guid -eq [guid]::Empty) { throw 'Scratch partition mapping changed; not formatting' }
+        -not (Test-SmokeDiskIdentifier $owned[0].Guid ([guid]$part[0].Guid)) -or
+        [string]$owned[0].DriveLetter -notin $noLetter) { throw 'Scratch partition mapping changed; not formatting' }
     $null = Storage\Format-Volume -Partition $owned[0] -FileSystem exFAT -NewFileSystemLabel 'NSB2SMOKE' -Confirm:$false
+    $mapped = Get-SmokeMapping $vhdPath $id $false
+    $owned = @(Storage\Get-Partition -Disk $mapped | Where-Object PartitionNumber -eq $part[0].PartitionNumber)
+    if ($mapped.Path -ine $disk.Path -or $owned.Count -ne 1 -or $owned[0].DiskNumber -ne $mapped.Number -or
+        -not (Test-SmokeDiskIdentifier $owned[0].Guid ([guid]$part[0].Guid)) -or
+        [string]$owned[0].DriveLetter -notin $noLetter) { throw 'Scratch partition changed; not assigning a letter' }
+    $verified = @(Storage\Get-Volume -Partition $owned[0])
+    if ($verified.Count -ne 1 -or $verified[0].FileSystem -ine 'exFAT' -or
+        $verified[0].FileSystemLabel -cne 'NSB2SMOKE' -or [string]$verified[0].DriveLetter -notin $noLetter -or
+        $verified[0].Path -notmatch '\A\\\\\?\\Volume\{[0-9a-f-]{36}\}\\\z') {
+        throw 'Scratch volume did not verify before drive letter assignment'
+    }
+    Storage\Add-PartitionAccessPath -InputObject $owned[0] -AssignDriveLetter -Confirm:$false | Out-Null
     $volume = @(Storage\Get-Volume -Partition $owned[0])
-    if ($volume.Count -ne 1 -or $volume[0].FileSystem -ine 'exFAT' -or
-        $volume[0].FileSystemLabel -cne 'NSB2SMOKE' -or $volume[0].DriveLetter -ne $part[0].DriveLetter -or
-        $volume[0].Path -notmatch '\A\\\\\?\\Volume\{[0-9a-f-]{36}\}\\\z') {
-        throw 'Scratch volume verification failed'
+    if ($volume.Count -ne 1 -or $volume[0].Path -ine $verified[0].Path -or
+        $volume[0].FileSystem -ine 'exFAT' -or $volume[0].FileSystemLabel -cne 'NSB2SMOKE' -or
+        $volume[0].DriveLetter -notmatch '\A[A-Z]\z') { throw 'Scratch volume changed after letter assignment' }
+    $letterOwner = @(Storage\Get-Partition -DriveLetter $volume[0].DriveLetter)
+    if ($letterOwner.Count -ne 1 -or $letterOwner[0].DiskNumber -ne $mapped.Number -or
+        $letterOwner[0].PartitionNumber -ne $owned[0].PartitionNumber -or
+        -not (Test-SmokeDiskIdentifier $letterOwner[0].Guid ([guid]$part[0].Guid))) {
+        throw 'Assigned drive letter does not resolve to the verified scratch partition'
     }
     [ordered]@{status='open'; run_id=$RunId.ToLowerInvariant(); path=$vhdPath; id=$id.ToString();
         drive=([string]$volume[0].DriveLetter + ':\'); volume_path=$volume[0].Path;

@@ -203,6 +203,7 @@ def _recover(self: AgentRuntime) -> None:
         elif (self._run is not None and self._run.status in {"completed", "failed"}
               and saved.get("context_run_id") != self._run.run_id):
             warnings.append("Restored the last safe model context, not the failed/incomplete turn. No work was retried.")
+        self._refresh_context_telemetry()
         self._capture_context()
         self._context_run_id = saved.get("context_run_id")
         # Publish the recovered run, context, and all warnings together. A

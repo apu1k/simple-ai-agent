@@ -2,16 +2,19 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from llm.gemini_vertex import GeminiVertexClient
 
 
 class _Models:
     def __init__(self):
         self.kwargs = None
+        self.usage_metadata = SimpleNamespace(prompt_token_count=800, cached_content_token_count=400)
 
     def generate_content(self, **kwargs):
         self.kwargs = kwargs
-        return SimpleNamespace(text="Gemini reply")
+        return SimpleNamespace(text="Gemini reply", usage_metadata=self.usage_metadata)
 
 
 def test_chat_maps_system_and_conversation_roles():
@@ -28,6 +31,7 @@ def test_chat_maps_system_and_conversation_roles():
     ])
 
     assert result == "Gemini reply"
+    assert client.last_usage is models.usage_metadata
     assert models.kwargs == {
         "model": "gemini-2.5-flash",
         "contents": [
@@ -56,3 +60,11 @@ def test_chat_coalesces_adjacent_messages_with_same_gemini_role():
             "parts": [{"text": "Tool result one\n\nTool result two"}],
         }
     ]
+
+    def fail(**kwargs):
+        raise RuntimeError("offline error")
+
+    models.generate_content = fail
+    with pytest.raises(RuntimeError, match="offline error"):
+        client.chat([{"role": "user", "content": "try again"}])
+    assert client.last_usage is None

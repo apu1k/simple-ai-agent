@@ -12,10 +12,45 @@ from textual.geometry import Region
 from textual.message import Message
 from textual.widgets import Input, Static
 
+from core.context_harness import ContextTelemetrySnapshot
 from core.tool_artifacts import is_internal_tool_artifact
 
 if TYPE_CHECKING:
     from adapters.textual.app import AgentTextualApp
+
+
+def _compact_tokens(tokens: int) -> str:
+    if tokens < 1_000:
+        return str(tokens)
+    if tokens < 10_000:
+        return f"{tokens / 1_000:.1f}".removesuffix(".0") + "k"
+    return f"{tokens / 1_000:.0f}k"
+
+
+def format_context_pill(telemetry: ContextTelemetrySnapshot, *, recent_rebase: bool = False) -> str:
+    if not telemetry.tokens:
+        return ""
+    measured = telemetry.tokens_source == "measured"
+    label = f"ctx {'' if measured else '~'}{_compact_tokens(telemetry.tokens)}"
+    if measured and telemetry.cache_hit_pct is not None:
+        label += f" · {telemetry.cache_hit_pct}% cached"
+    if recent_rebase and telemetry.last_rebase_saved_tokens:
+        label += f" · rebased -{_compact_tokens(telemetry.last_rebase_saved_tokens)}"
+    return label
+
+
+class ContextStatus(Static):
+    """A single-line status widget, independent of the transcript and scroll."""
+
+    def __init__(self) -> None:
+        super().__init__("", id="status_context", markup=False)
+        self._label = ""
+
+    def show_telemetry(self, telemetry: ContextTelemetrySnapshot, *, recent_rebase: bool) -> None:
+        label = format_context_pill(telemetry, recent_rebase=recent_rebase)
+        if label != self._label:
+            self._label = label
+            self.update(Text(label, no_wrap=True, overflow="ellipsis"))
 
 
 class ClipboardInput(Input):

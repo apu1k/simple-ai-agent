@@ -456,7 +456,11 @@ def create_server(
             previous = None
             while True:
                 frame = await asyncio.to_thread(conversation_frame, session_id, cursor, selection)
-                marker = (frame["snapshot"]["sequence"], frame["state"], frame["pending"], frame.get("activity"))
+                snapshot = frame["snapshot"]
+                marker = (
+                    snapshot["sequence"], snapshot["context_telemetry"], snapshot["context_rebase_recent"],
+                    frame["state"], frame["pending"], frame.get("activity"),
+                )
                 if marker != previous:
                     await websocket.send_json(frame)
                     previous = marker

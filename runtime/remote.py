@@ -411,7 +411,7 @@ class RemoteRuntimeClient:
             self._server_id = frame["server_id"]
             self._server_cursor = frame["snapshot"]["sequence"]
             self._snapshot = decode_snapshot(frame["snapshot"])
-            self._state = display_state(frame["state"])
+            self._state = display_state(frame["state"], context_telemetry=self._snapshot.context_telemetry)
             self._sandbox_workers = frame.get("sandbox_workers", [])
             self._pending = {
                 p["id"]: PendingView(**dict(p, revision=(

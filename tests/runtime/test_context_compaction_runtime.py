@@ -10,7 +10,7 @@ from core.context_compaction import (
     TOOL_RESULT_SUMMARY_KEY,
     CompactionSettings,
 )
-from core.tool_registry import ToolRegistry
+from core.tool_registry import ToolRegistry, ToolSpec
 from runtime.persistence import validate_checkpoint
 from runtime.service import AgentRuntime
 from tests.runtime_helpers import make_runtime
@@ -60,9 +60,14 @@ def test_manual_compaction_masks_old_output_reports_and_captures_context(compact
     # Config defaults keep the last 3 turns; only q0's result is elided.
     tool_results = [m["content"] for m in agent.messages if m["content"].startswith("TOOL RESULT")]
     assert tool_results == [SUMMARY, *([f"TOOL RESULT (read_file): {BIG}"] * 3)]
-    role, text = runtime.snapshot().messages[-1]
+    snapshot = runtime.snapshot()
+    [(role, text)] = snapshot.messages
     assert role == "System"
-    assert text.startswith("Context compaction: elided 1 old tool result(s)")
+    assert text.startswith("Context compacted: ~") and text.endswith("tokens freed.")
+    assert "\n" not in text
+    assert snapshot.context_telemetry.last_rebase_reason == "manual"
+    assert snapshot.context_telemetry.last_rebase_saved_tokens > 0
+    assert not snapshot.context_rebase_recent
     assert runtime._context["messages"] == agent.messages[1:]
     kinds = [event.kind for event in runtime.events_since(cursor)]
     assert "tool" in kinds and "message" in kinds
@@ -80,22 +85,53 @@ def test_manual_compaction_without_old_output_reports_nothing_to_elide(compactio
     assert role == "System" and text.startswith("Context compaction: nothing to elide")
 
 
-def test_automatic_compaction_during_a_run_is_shown_as_system_message(compaction_runtime):
+def test_automatic_compaction_is_logged_but_never_shown_in_chat(compaction_runtime):
     runtime, agent = compaction_runtime
     agent.compaction_settings = CompactionSettings(
         trigger_tokens=1_000, keep_recent_turns=1, min_result_chars=1_000, min_savings_tokens=500,
     )
     seed_tool_turns(agent, 2)
+    cursor = runtime.snapshot().sequence
 
     runtime.submit("next")
     assert runtime.wait_for_idle(5)
 
-    messages = runtime.snapshot().messages
-    assert ("You", "next") in messages and ("AI", "done") in messages
-    assert any(role == "System" and text.startswith("Context compaction: elided 1 old tool result(s)")
-               for role, text in messages)
+    snapshot = runtime.snapshot()
+    assert snapshot.messages == (("You", "next"), ("AI", "done"))
+    events = runtime.events_since(cursor)
+    assert not any(e.kind == "message" and e.role == "System" for e in events)
+    assert any(e.kind == "tool" and e.text.startswith("CONTEXT COMPACTION:") for e in events)
     assert agent.messages[2]["content"] == SUMMARY
     assert agent.messages[5]["content"] == f"TOOL RESULT (read_file): {BIG}"
+    telemetry = snapshot.context_telemetry
+    assert telemetry.last_rebase_reason == "model_limit"
+    assert telemetry.last_rebase_at
+    assert telemetry.last_rebase_saved_tokens > 0
+    assert telemetry.reclaimable_tokens > 0  # Formerly protected turn is now eligible.
+    assert snapshot.context_rebase_recent
+
+    agent.compaction_settings = None
+    runtime.submit("normal follow-up")
+    assert runtime.wait_for_idle(5)
+    later = runtime.snapshot()
+    assert not later.context_rebase_recent
+    assert later.context_telemetry.last_rebase_at == telemetry.last_rebase_at
+
+
+def test_mid_turn_elision_is_also_quiet(compaction_runtime):
+    runtime, agent = compaction_runtime
+    agent.compaction_settings = CompactionSettings(trigger_tokens=1_800, min_result_chars=1_000)
+    agent.registry.register(ToolSpec("read_file", lambda: BIG, "fixture tool", {}))
+    replies = iter(['{"action":"read_file","input":{}}'] * 2 + ["done"])
+    agent.llm.chat = lambda *args, **kwargs: next(replies)
+
+    runtime.submit("use two tool batches")
+    assert runtime.wait_for_idle(5)
+
+    snapshot = runtime.snapshot()
+    assert snapshot.messages == (("You", "use two tool batches"), ("AI", "done"))
+    assert snapshot.context_rebase_recent
+    assert snapshot.context_telemetry.last_rebase_saved_tokens > 0
 
 
 def test_compaction_keeps_provider_chain_and_does_not_claim_savings(compaction_runtime):
@@ -108,7 +144,8 @@ def test_compaction_keeps_provider_chain_and_does_not_claim_savings(compaction_r
     assert agent.messages == before
     assert agent.llm.has_provider_managed_context is True
     role, message = runtime.snapshot().messages[-1]
-    assert role == "System" and "Local edits would not shrink it" in message
+    assert role == "System" and "provider-side chain" in message
+    assert runtime.snapshot().context_telemetry.last_rebase_at is None
     assert "\\reload_context" in message
 
 
@@ -118,7 +155,13 @@ def test_manual_layer1_notifies_and_restores_a_valid_checkpoint(tmp_path):
         state = fixture.state
         fixture.close()
         # No summarizer: a normally supported chat call returns invalid summary text.
-        llm = SimpleNamespace(supports_native_tools=False, chat=lambda *args, **kwargs: "done")
+        llm = SimpleNamespace(supports_native_tools=False)
+
+        def chat(*args, **kwargs):
+            llm.last_usage = {"prompt_tokens": 500, "prompt_tokens_details": {"cached_tokens": 400}}
+            return "done"
+
+        llm.chat = chat
         runtime = AgentRuntime(
             state=state, llm=llm, persistence_path=tmp_path / "compacted.sqlite3",
             agent_factory=lambda **kwargs: Agent(
@@ -141,8 +184,12 @@ def test_manual_layer1_notifies_and_restores_a_valid_checkpoint(tmp_path):
         ])
         runtime.compact_context()
         role, notice = runtime.snapshot().messages[-1]
-        assert role == "System" and "Layer 1 summarized 2 messages (deterministic fallback)" in notice
-        assert "tokens freed" in notice
+        assert role == "System" and "tokens freed" in notice
+        assert any(e.kind == "tool" and "Layer 1 summarized 2 messages (deterministic fallback)" in e.text
+                   for e in runtime.events_since(0))
+        # The isolated summary request was measured, but isn't the chat's input.
+        telemetry = runtime.snapshot().context_telemetry
+        assert telemetry.tokens_source == "estimated" and telemetry.cache_hit_pct is None
         assert runtime._store is not None
         saved = runtime._store.load()
         assert saved is not None

@@ -1,8 +1,10 @@
 """Transport-neutral runtime events; importing a client never loads providers."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
+
+from core.context_harness import ContextTelemetrySnapshot
 
 
 class EventHistoryExpired(ValueError):
@@ -35,6 +37,9 @@ class RuntimeSnapshot:
     run: RunInfo | None
     progress: str
     closed: bool
+    context_telemetry: ContextTelemetrySnapshot = field(default_factory=ContextTelemetrySnapshot)
+    # Presentation lifetime is separate from the durable meaning of "last rebase".
+    context_rebase_recent: bool = False
 
     @property
     def processing(self) -> bool:

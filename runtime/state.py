@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from core.context_harness import ContextTelemetrySnapshot
 from editing.store import EditStore
 from night_shifts.storage import ToolCallStore
 from runtime.chat_store import ChatStore
@@ -97,3 +98,4 @@ class AgentState:
     privileged_turn: PrivilegedTurn = field(default_factory=PrivilegedTurn)
     head_safety: "HeadSafetyController | None" = None
     auto_apply_context: Callable[[], AbstractContextManager[Callable[[int], str]]] | None = None
+    context_telemetry: ContextTelemetrySnapshot = field(default_factory=ContextTelemetrySnapshot)

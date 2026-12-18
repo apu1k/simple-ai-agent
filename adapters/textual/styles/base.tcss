@@ -26,6 +26,13 @@ Screen {
     text-align: right;
 }
 
+#status_context {
+    height: 1;
+    width: auto;
+    max-width: 40;
+    padding: 0 1;
+}
+
 #privileged_progress {
     dock: top;
     height: auto;

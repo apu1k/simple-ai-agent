@@ -32,6 +32,7 @@ class GeminiVertexClient:
 
         self.model = provider.default_model
         self._settings = None
+        self.last_usage = None
         self._client = genai.Client(
             vertexai=True,
             project=provider.project,
@@ -66,6 +67,7 @@ class GeminiVertexClient:
         tool_choice: str | dict | None = None,
     ) -> str:
         del tools, tool_choice
+        self.last_usage = None
 
         system_parts: list[str] = []
         contents: list[dict[str, Any]] = []
@@ -98,4 +100,5 @@ class GeminiVertexClient:
             contents=contents,
             config=config or None,
         )
+        self.last_usage = getattr(response, "usage_metadata", None)
         return getattr(response, "text", None) or ""

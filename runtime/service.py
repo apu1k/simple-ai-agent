@@ -1,16 +1,24 @@
 """UI-independent ownership of one live agent conversation and its execution."""
 from __future__ import annotations
 
+import logging
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Condition, RLock, Thread
 from uuid import uuid4
 
 from core.agent import Agent
-from core.context_compaction import CONTEXT_COMPACTION_PREFIX
+from core.context_compaction import estimate_tokens
+from core.context_harness import (
+    ContextComposition,
+    ContextTelemetrySnapshot,
+    RebaseReason,
+)
+from core.context_telemetry import build_context_telemetry
 from core.tool_artifacts import is_internal_tool_artifact
 from core.tool_progress import (
     PRIVILEGED_APPROVAL_PREFIX,
@@ -39,7 +47,11 @@ from runtime.head_safety import HeadSafetyController
 from runtime.persistence import PersistenceError, RuntimeStateStore, RuntimeStore
 from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege
 from runtime.prompt import build_system_prompt
-from runtime.sandbox_rail import dismiss_sandbox_jobs, resume_sandbox_job, steer_sandbox_job
+from runtime.sandbox_rail import (
+    dismiss_sandbox_jobs,
+    resume_sandbox_job,
+    steer_sandbox_job,
+)
 from runtime.state import (
     ANTHROPIC_REASONING_EFFORTS,
     GEMINI_THINKING_LEVELS,
@@ -49,6 +61,8 @@ from runtime.state import (
     GeminiThinkingLevel,
     ModelSettingValue,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 __all__ = [
     "AgentRuntime",
@@ -104,6 +118,7 @@ class AgentRuntime:
         self._sandbox_worker: Thread | None = None
         self._sandbox_apply_worker: Thread | None = None
         self._progress = ""
+        self._context_rebase_recent = False
         self._closed = False
         self._clients: dict[str, bool] = {}
         self._privileged_enabled = True
@@ -212,6 +227,9 @@ class AgentRuntime:
                     on_raw=lambda text: self._publish("raw", text),
                     on_error=lambda text: self._publish("error", text),
                 )
+                if isinstance(self._agent, Agent):
+                    self._agent.on_context_rebased = self._record_context_rebase
+                self._refresh_context_telemetry()
                 if getattr(self._agent, "agent_profile", "head") == "head":
                     self._agent.on_uncompacted_turn = self.head_safety.on_head_turn
                 if self._store is not None:
@@ -279,6 +297,8 @@ class AgentRuntime:
                 run=self._run,
                 progress=self._progress,
                 closed=self._closed,
+                context_telemetry=self.state.context_telemetry,
+                context_rebase_recent=self._context_rebase_recent,
             )
 
     def events_since(self, sequence: int) -> tuple[RuntimeEvent, ...]:
@@ -299,6 +319,7 @@ class AgentRuntime:
             # Select the session before accepting work; it cannot change mid-run.
             ensure_chat_session(self.state)
             self._run = RunInfo(run_id=uuid4().hex, user_text=text)
+            self._context_rebase_recent = False
             self._progress = ""
             self._message("You", text)
             self._publish("run_started")
@@ -384,8 +405,8 @@ class AgentRuntime:
 
         Keeps the chat and proposals. Legacy provider-side chains are left
         unchanged; compacting local Responses replay needs no API call.
-        The agent's progress callback reports the layer, fallback (if used),
-        and estimated tokens freed as a System message.
+        Automatic and manual compaction both update telemetry; only this
+        command acknowledges the outcome in chat.
         """
         with self._condition:
             self._require_idle()
@@ -394,9 +415,7 @@ class AgentRuntime:
             if getattr(self._agent, "has_provider_managed_context", False) is True:
                 self._message(
                     "System",
-                    "Context compaction skipped: OpenAI Responses is using a provider-side chain. "
-                    "Local edits would not shrink it. Use \\reload_context only if you want "
-                    "to rebuild from the last 32 saved final turns, without old tool exchanges.",
+                    "Context compaction skipped: provider-side chain; use \\reload_context to rebuild it.",
                 )
                 return
             compact = getattr(self._agent, "compact_context", None)
@@ -404,12 +423,11 @@ class AgentRuntime:
             if result is None:
                 self._message(
                     "System",
-                    "Context compaction: nothing to elide. Recent turns are protected, "
-                    "and there was no eligible older context that could be made smaller.",
+                    "Context compaction: nothing to elide.",
                 )
                 return
             self._capture_context(preserve_run_id=True)
-            self._checkpoint()
+            self._message("System", f"Context compacted: ~{result.saved_tokens:,} tokens freed.")
 
     def reload_context(self) -> None:
         """Replay saved final turns in a fresh provider chain, not a new local chat."""
@@ -421,14 +439,8 @@ class AgentRuntime:
                 self.state.chat_session_id, limit=DEFAULT_CHAT_TURN_LIMIT,
             )
             self.initialize()
-            self._restore_saved_turns(turns)
-            self._message(
-                "System",
-                f"Reloaded clean context: {len(turns)} saved turns "
-                f"(last {DEFAULT_CHAT_TURN_LIMIT}), without intermediate tool exchanges. "
-                "The next message starts a fresh provider conversation. "
-                "Local chat history and pending proposals are unchanged.",
-            )
+            self._restore_saved_turns(turns, reason="manual")
+            self._message("System", f"Reloaded clean context: {len(turns)} saved turns, without tool exchanges.")
 
     def load_chat(self, session_id: str) -> None:
         with self._condition:
@@ -447,7 +459,7 @@ class AgentRuntime:
                 except Exception as error:  # noqa: BLE001
                     warnings.append(f"Failed to restore provider/model from chat state: {error}")
             self.state.chat_session_id = session_id
-            self._restore_saved_turns(turns)
+            self._restore_saved_turns(turns, reason="chat_load")
             for warning in warnings:
                 self._message("Error", warning)
             self._message("System", f"Loaded chat session: {session_id}")
@@ -473,6 +485,7 @@ class AgentRuntime:
                 self._agent.set_llm(previous_llm, system_prompt=self._system_prompt(previous_llm))
                 raise
             self.llm = llm
+            self._refresh_context_telemetry()
             self._capture_context()
             # A model switch must not transfer an unused next-turn privilege grant.
             self.state.privileged_turn.revoke()
@@ -529,6 +542,7 @@ class AgentRuntime:
             with approval_ui_context() if approval_available else nullcontext():
                 reply = self._agent.step(text)
             with self._condition:
+                self._refresh_context_telemetry()
                 # Only finalized, coherent context may retain provider continuation.
                 if not reply.startswith("Error:") and not getattr(self._agent, "_pending_native_tool_calls", None):
                     self._capture_context()
@@ -571,8 +585,6 @@ class AgentRuntime:
             self._publish("tool", text)
             if text.startswith(REQUEST_PROGRESS_PREFIX):
                 self._message("System", text[len(REQUEST_PROGRESS_PREFIX):])
-            elif text.startswith(CONTEXT_COMPACTION_PREFIX):
-                self._message("System", "Context compaction: " + text[len(CONTEXT_COMPACTION_PREFIX):])
             elif text.startswith(PRIVILEGED_APPROVAL_PREFIX):
                 identity = text[len(PRIVILEGED_APPROVAL_PREFIX):]
                 if self._desktop_review is not None:
@@ -663,7 +675,35 @@ class AgentRuntime:
             tool_registry=self._agent.registry,
         )
 
-    def _restore_saved_turns(self, turns: list[dict]) -> None:
+    def _refresh_context_telemetry(self) -> None:
+        """Refresh under the runtime lock; publish alongside the next runtime event."""
+        assert self._agent is not None
+        try:
+            compose = getattr(self._agent, "context_composition", None)
+            composition = compose() if callable(compose) else ContextComposition(
+                estimated_total_tokens=estimate_tokens(self._agent.messages),
+            )
+            self.state.context_telemetry = build_context_telemetry(
+                composition, previous=self.state.context_telemetry,
+                memory=getattr(self._agent, "session_memory", None),
+            )
+        except Exception as error:  # noqa: BLE001 - diagnostics must not fail a turn or change chat.
+            _LOGGER.warning("Context telemetry refresh failed (%s)", type(error).__name__)
+
+    def _record_context_rebase(self, reason: RebaseReason, saved_tokens: int) -> None:
+        with self._condition:
+            self._refresh_context_telemetry()
+            self.state.context_telemetry = replace(
+                self.state.context_telemetry,
+                last_rebase_reason=reason,
+                last_rebase_saved_tokens=max(0, saved_tokens),
+                last_rebase_at=datetime.now(UTC).isoformat(),
+            )
+            self._context_rebase_recent = reason not in {"manual", "chat_load"} and saved_tokens > 0
+
+    def _restore_saved_turns(self, turns: list[dict], *, reason: RebaseReason) -> None:
+        assert self._agent is not None
+        before = estimate_tokens(self._agent.messages) if reason == "manual" else 0
         messages: list[tuple[str, str]] = []
         for turn in turns:
             messages.extend((
@@ -678,12 +718,17 @@ class AgentRuntime:
             {"role": "user" if role == "You" else "assistant", "content": text}
             for role, text in messages
         )
+        saved = before - estimate_tokens(self._agent.messages) if reason == "manual" else 0
+        self._record_context_rebase(reason, saved)
         self._capture_context()
         self._replace_messages(messages)
 
     def _reset_agent(self) -> None:
         assert self._agent is not None
         self._agent.reset(self._system_prompt(self.llm))
+        self.state.context_telemetry = ContextTelemetrySnapshot()
+        self._context_rebase_recent = False
+        self._refresh_context_telemetry()
         self._capture_context()
 
     def _ensure_existing_cwd(self) -> str | None:

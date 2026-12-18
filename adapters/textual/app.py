@@ -29,7 +29,7 @@ from adapters.textual.safety_overlay import SafetyOverlay
 # Keep the original widget imports available to callers of this module.
 from adapters.textual.widgets import ClipboardInput as ClipboardInput  # noqa: PLC0414
 from adapters.textual.widgets import SandboxWorkerDot as SandboxWorkerDot  # noqa: PLC0414
-from runtime.events import EventHistoryExpired
+from runtime.events import EventHistoryExpired, RuntimeSnapshot
 from runtime.reload import RuntimeReloadError, run_reload_check, trigger_runtime_reload
 from runtime.sandbox_rail import (
     dismiss_sandbox_jobs,
@@ -150,6 +150,7 @@ class AgentTextualApp(App):
             yield Static("", id="status_cwd")
             yield Static("", id="status_model")
             yield Static("", id="status_edits")
+            yield widgets.ContextStatus()
         yield Static('', id='privileged_progress', classes='hidden')
         with Horizontal(id="chat_row"):
             with VerticalScroll(id="chat_scroll"):
@@ -206,6 +207,7 @@ class AgentTextualApp(App):
 
     def _apply_runtime_snapshot(self) -> None:
         snapshot = self.runtime.snapshot()
+        self._refresh_context_pill(snapshot)
         self._runtime_cursor = snapshot.sequence
         self._messages = list(snapshot.messages)
         self._render_chat()
@@ -254,6 +256,7 @@ class AgentTextualApp(App):
             elif event.kind == "history_changed" and self._mode == "chat_select":
                 self._render_chat_select_view()
         if events:
+            self._refresh_context_pill(self.runtime.snapshot())
             self._refresh_state()
             if self._mode == "pending_select":
                 self._render_pending_view()
@@ -262,6 +265,11 @@ class AgentTextualApp(App):
                 for event in events
             ):
                 self._render_model_settings_tree()
+
+    def _refresh_context_pill(self, snapshot: RuntimeSnapshot) -> None:
+        self.query_one(widgets.ContextStatus).show_telemetry(
+            snapshot.context_telemetry, recent_rebase=snapshot.context_rebase_recent,
+        )
 
     def _schedule_initial_input_focus(self) -> None:
         """

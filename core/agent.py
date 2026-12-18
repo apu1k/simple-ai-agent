@@ -40,11 +40,14 @@ from core.context_compaction import (
     CompactionSettings,
     compact_history,
     estimate_tokens,
+    find_cut_index,
     mask_tool_results,
     provider_messages,
     tool_result_summary,
     usage_input_tokens,
 )
+from core.context_harness import ContextComposition, RebaseReason
+from core.context_telemetry import input_token_counts
 from core.tool_progress import tool_progress_listener
 from core.tool_registry import registry
 from llm.anthropic_transcript import plain_messages
@@ -162,6 +165,8 @@ class Agent:
         self.on_uncompacted_turn = on_uncompacted_turn
         self.on_transcript: Callable[[dict], int] | None = None
         self.on_compaction: Callable[[list[dict]], None] | None = None
+        self.on_context_rebased: Callable[[RebaseReason, int], None] | None = None
+        self._context_request_usage: object | None = None
         # Standalone prompts may contain a snapshot, but this Agent provides live state.
         system_prompt = without_runtime_snapshot(system_prompt)
         self.messages: list[dict] = [{"role": "system", "content": system_prompt}]
@@ -250,6 +255,7 @@ class Agent:
         """
         self.llm = llm
         self._compaction_pending = False
+        self._context_request_usage = None
         self._configure_llm_runtime()
 
         if system_prompt is not None:
@@ -335,6 +341,34 @@ class Agent:
         if directive_text(self.messages, scope) != current:
             self._append_message({**entry("directive", scope, current), INTERNAL_USER_KEY: True})
 
+    def context_composition(self) -> ContextComposition:
+        """Last request's input metrics and a rough estimate of local context.
+
+        Reclaimable tokens count old tool bodies the existing mask can shorten,
+        not speculative savings from summarizing conversation turns.
+        """
+        total, cached, uncached = input_token_counts(self._context_request_usage)
+        tools = self._tools_by_api_type.get(self._api_type)
+        overhead = [{"content": tools}] if tools else []
+        # Local replay already carries its runtime context in a developer item.
+        scope = getattr(self.llm, "replay_scope", None) if self.uses_local_responses_replay else None
+        if scope is None or directive_text(self.messages, scope) is None:
+            overhead.append({"content": self._runtime_context()})
+        overhead_tokens = estimate_tokens(overhead)
+        reclaimable = 0
+        if not self.has_provider_managed_context and not self._pending_native_tool_calls:
+            settings = self.compaction_settings or CompactionSettings()
+            cut = find_cut_index(self.messages, settings.keep_recent_turns)
+            if cut:
+                reclaimable = mask_tool_results(self.messages[:cut], cut, settings.min_result_chars).saved_tokens
+        return ContextComposition(
+            estimated_total_tokens=estimate_tokens(self.messages) + overhead_tokens,
+            reclaimable_tokens=reclaimable,
+            measured_input_tokens=total,
+            measured_cached_tokens=cached,
+            measured_uncached_tokens=uncached,
+        )
+
     def compact_context(self, *, force: bool = False) -> CompactionResult | None:
         """Between turns, mask old tool output and, if needed, summarize older turns."""
         if self.has_provider_managed_context or self._pending_native_tool_calls:
@@ -354,7 +388,7 @@ class Agent:
             summarize=self._request_compaction_summary if self._api_type != "responses" else None,
         )
         if result is not None:
-            self._apply_compaction(result)
+            self._apply_compaction(result, reason="manual" if force else "model_limit")
         return result
 
     def _request_compaction_summary(self, messages: list[dict]) -> str | LLMResponse:
@@ -367,13 +401,16 @@ class Agent:
     def _compaction_input_tokens(self, usage: object | None) -> int | None:
         return usage_input_tokens(usage) if usage is not self._compacted_usage else None
 
-    def _apply_compaction(self, result: CompactionResult) -> None:
+    def _apply_compaction(self, result: CompactionResult, *, reason: RebaseReason) -> None:
         if self.on_compaction is not None:
             self.on_compaction(result.messages)
         # Mutate in place: callers may hold a reference to this list.
         self.messages[:] = result.messages
         self._compacted_usage = getattr(self.llm, "last_usage", None)
         self._compaction_pending = True
+        self._context_request_usage = None  # The old request no longer describes the context.
+        if self.on_context_rebased is not None:
+            self.on_context_rebased(reason, result.saved_tokens)
         self._tool(f"{CONTEXT_COMPACTION_PREFIX}{result.notice()}")
 
     def _compact_mid_turn(self, batch_start: int) -> None:
@@ -387,7 +424,7 @@ class Agent:
                 return
             result = mask_tool_results(self.messages, batch_start, settings.min_result_chars)
             if result.masked_count:
-                self._apply_compaction(result)
+                self._apply_compaction(result, reason="model_limit")
         except Exception as error:  # noqa: BLE001 - best-effort compaction.
             self._error(f"Mid-turn context compaction failed and was skipped: {type(error).__name__}")
 
@@ -897,6 +934,7 @@ class Agent:
             replay_native = native_batch_replayable and (
                 self._compaction_pending or gentle_reminder or final_reminder
             )
+            self._context_request_usage = None
             try:
                 # For stateful native tool APIs (e.g., Responses), continue with
                 # structured function_call_output submission instead of text replay.
@@ -943,6 +981,10 @@ class Agent:
                 pending_native_tool_calls = None
                 self._pending_native_tool_calls = None
             native_batch_replayable = False
+            # Sample only real turn requests, never the isolated summary call.
+            self._context_request_usage = getattr(
+                self.llm, "last_context_usage", getattr(self.llm, "last_usage", None),
+            )
             log_usage = getattr(self.llm, "log_request_usage", None)
             if callable(log_usage):
                 log_usage(compacted=self._compaction_pending)
@@ -1246,6 +1288,7 @@ class Agent:
         self._pending_native_tool_calls = None
         self._compacted_usage = None
         self._compaction_pending = False
+        self._context_request_usage = None
 
         reset_conversation = getattr(self.llm, "reset_conversation", None)
         if callable(reset_conversation):

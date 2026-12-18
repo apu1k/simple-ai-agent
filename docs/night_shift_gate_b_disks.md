@@ -38,6 +38,88 @@ The attended Windows test uses `scripts/gate_b_disk_smoke.ps1`, with `Open` and 
 
 The backing files are retained in the corresponding `AiAgentGateB-DiskSmoke-<run-id>` directories under Program Files. The approved-copy disk contains its manifest and synthetic fixture and can be considered for a separately reviewed read-only guest smoke test. These trials do not prove guest compatibility, large-workspace performance or the result-disk path.
 
+### Next live check: Ubuntu reads the Windows-staged disk
+
+The first guest check is an **attended compatibility smoke test**, not the new worker image. Boot the reviewed Ubuntu live media in a fresh offline Gen 2 VM, with no OS hard disk, no NIC, no shared host files and no output disk. Use the successful **synthetic** fixture above. Verify its retained VHDX hash before copying it into protected run storage; attach **only a differencing child of the verified copy** at the reviewed SCSI slot. Do not boot an installer onto the fixture or attach the retained evidence disk. The Gate A base and scheduled task are out of scope.
+
+Build the **separate non-bootable verifier DVD** without elevation from the reviewed checkout. It contains only `night_shifts/guest/gate_b_disk_smoke.py` as `/verify.py`, no fixture or user data. Choose a fresh 32-hex-character run ID, use it for the filename and record the printed SHA-256:
+
+```powershell
+$run = [guid]::NewGuid().ToString('N')
+python -m night_shifts.gate_b_guest_smoke_media "D:/NightShift/staging/b2-verify-$run.iso"
+```
+
+The attended host script is `night_shifts/backends/hyperv_scripts/gate_b_guest_vm_smoke.ps1`. Review and approve each mutating phase separately with the same run ID; `Prepare` and `Start` also need the verifier DVD's SHA-256. Run with Gate A idle and leave other VMs off for the duration of the experiment.
+
+| Approval | What it does |
+| --- | --- |
+| `Prepare` | Copies and verifies the pinned Ubuntu ISO, verifier DVD, and detached synthetic input in a new protected media directory in Program Files. Stores the run lock and preparation receipt in a separate protected control directory. No VM is created. |
+| `Start` | Creates one 256 MiB differencing VHDX, then creates and verifies an offline Gen 2 VM (4 GiB RAM, two vCPUs, no network adapters or enabled integration services, no checkpoints). SCSI slots 0/1 hold the Ubuntu/verifier DVDs, and slot 2 holds only the overlay. Boots the Ubuntu DVD and returns the exact VM name and GUID for basic VMConnect. |
+| `Retire` | After recording the guest result, stops and unregisters only the receipt-bound VM, verifies absence and lack of media references, rechecks the original fixture, and removes the four run-owned media files. The receipts stay. The script does not traverse or delete the Hyper-V configuration tree. |
+
+`Inspect` only reads inventory and receipt presence. If any phase fails or times out, inspect before considering a separately approved action. Incomplete ownership/device bindings are intentionally not recovered automatically. The host script does not launch VMConnect, mount or format a volume, touch the installed Gate A task, or boot the Gate A image.
+
+The locally available boot DVD is `D:\NightShift\sources\ubuntu-24.04.5-live-server-amd64.iso`; its SHA-256 is `97f3d7ffb032c3eb3b23d2c8be9cc76e60c2c1f2c0146ba5ba9fe01cafae0fd8`, matching the previously reviewed media. The Hyper-V launch review must bind the run's exact installer DVD, verifier DVD, and input overlay separately, and boot only the Ubuntu DVD.
+
+In VMConnect, use the Ubuntu **live shell**, not the installation workflow. Use `lsblk -S -o NAME,HCTL,TYPE,MODEL` and `lsblk -o NAME,TYPE,PKNAME,SIZE,FSTYPE,LABEL,PARTUUID,MOUNTPOINTS` to match the 256 MiB input disk and its exFAT partition to the reviewed slot and inventory; stop on ambiguity. A device name such as `/dev/sda1`, or the `NSB2SMOKE` label alone, is not identity. Also identify the distinct optical verifier volume (`NSB2VERIFY`), not the Ubuntu boot DVD. From the live shell, after identifying both exact devices, replace the uppercase placeholders below with the observed paths and staging directory; do not run the placeholders literally:
+
+```bash
+sudo mkdir -p /mnt/night-shift-b2-input /mnt/night-shift-b2-verifier
+sudo mount -t exfat -o ro,nodev,nosuid,noexec INPUT_PARTITION /mnt/night-shift-b2-input
+sudo mount -t iso9660 -o ro,nodev,nosuid,noexec VERIFIER_DVD /mnt/night-shift-b2-verifier
+findmnt --mountpoint /mnt/night-shift-b2-input -o SOURCE,FSTYPE,OPTIONS
+uname -r
+ls -la /mnt/night-shift-b2-input
+python3 -I -B /mnt/night-shift-b2-verifier/verify.py STAGED_ROOT \
+  --manifest-sha256 a96ea476bff8e9445ee37006dbf5ed5555befb88b2afc2f7636e717c6d5ac59e \
+  --preview-sha256 d2e5ca989c3595f8c1c1aec67e8397403516b69b0932557437758aa9b82e29e3
+```
+
+`STAGED_ROOT` is the relative directory containing `workspace/`, `manifest.json` and `sealed.json`. No formatting, no write probe on the input, and never run code from the input disk. The verifier compares the mount flags and mounted device number, then the manifest, seal, names, empty directories and bytes with the separately held host preview.
+
+| Expected host value (successful-copy fixture) | Pin |
+| --- | --- |
+| Detached VHDX SHA-256 | `59305686dac94a6080c917ad3f8356f5806b27f304153b4b01f16a1e8bd2f345` |
+| `--manifest-sha256` | `a96ea476bff8e9445ee37006dbf5ed5555befb88b2afc2f7636e717c6d5ac59e` |
+| `--preview-sha256` | `d2e5ca989c3595f8c1c1aec67e8397403516b69b0932557437758aa9b82e29e3` |
+
+A pass reports `verified_read_only`, **two files, 1,048,606 bytes, and two directories including the source root**. Record the guest kernel version and mount flags, remove the test VM and its overlay by exact run identity, and check that neither is attached or left registered. Recheck the approved VHDX hash. If state is unknown, inspect first; don't retry or clean up by prefix. This check proves exFAT interoperability on the live kernel only; the reviewed mount service, final image and Gate A regression run still follow.
+
+**Windows follow-up:** The first successful `Open` assigned a drive letter before formatting; Explorer noticed the raw scratch partition and asked to format it. Dismiss that prompt; don't use Explorer to format the disk. The follow-up delays letter assignment until after exFAT formatting and volume verification. The updated ordering still needs its own live check; the earlier disk-only results used the original ordering.
+
+### Automated Ubuntu smoke check (in preparation)
+
+The attended run (`66805cab83414bf2a2e628d70735be02`) reached Ubuntu and identified the 256 MiB disk at SCSI slot 2, but did not produce a verification receipt. VMConnect's **Type Clipboard Text** did not reproduce the commands reliably. The first cleanup refused the legacy shared directory because of extra ACL grants. A separately approved VM-only cleanup stopped and unregistered the exact attended VM; the remaining VM IDs were unchanged. Its old copied media and permissions were left in place.
+
+For fresh runs the host uses three sibling directories in Program Files: `AiAgentGateB-GuestSmoke-<run-id>-control` (lock and receipts), `...-media` (copied ISOs, input parent and child), and `...-hyperv` (configuration). Only the first two are trusted throughout the run. The script checks the Hyper-V directory before handing it to Hyper-V, then verifies VM placement from the Hyper-V inventory and does not trust files inside that tree. This keeps Hyper-V's VM-specific grants away from the receipts without allowing those grants through the control-directory ACL check. The legacy layout is not opened, migrated or repaired.
+
+For the replacement test, `night_shifts.gate_b_guest_auto_media` builds a new run-specific, non-bootable `CIDATA` ISO. Use the same pinned Ubuntu live DVD and a fresh differencing copy of the same synthetic input. The seed includes only the fixed guest runner and verifier, uses normal NoCloud `runcmd` (not autoinstall), and writes both programs only to the live guest's `/run`. The runner checks the live environment and expected partition UUID, SCSI slot, capacity, filesystem and label. It sets the block device read-only, verifies the mount and approved workspace, then unmounts it. No commands are read from the input disk. COM1 receives only a fixed run-specific receipt probe and returns a bounded JSON result; it is not an interactive shell or a data-transfer channel. A receipt is not proof of host cleanup.
+
+Build the seed for a fresh run ID without elevation:
+
+```powershell
+$run = [guid]::NewGuid().ToString('N')
+python -m night_shifts.gate_b_guest_auto_media $run "D:/NightShift/staging/b2-auto-$run.iso"
+```
+
+Use the reported SHA‑256 as `-VerifierSha256` for `Prepare`, `Start` and `Collect`. Use `-Automated` and the same fresh run ID for each action, including `Retire`. `Start` binds one COM1 pipe to the new VM; COM2 remains unconfigured. Allow the live DVD and cloud-init to boot before requesting `Collect`. The collector checks the VM ID, media paths, serial configuration and the connected pipe's ACL before sending the fixed probe. It accepts only the exact fixture receipt for that run and saves `guest-observation.json` under the protected control directory. A timeout or malformed receipt is not a pass and does not stop or restart the guest; inspect before further action. The boot media, collector and exact-run cleanup need preflight and separate live approval. No Gate A image or scheduled-task changes are needed.
+
+### Automated live attempt (2026-11-28)
+
+- `Prepare` for `2d4777e36a204c1ca403bf8358409d11` verified the hashes of all three copied media files, confirmed the original and copied parent VHDXs were detached, and read back `prepared.json` from the separate control directory. It created no VM.
+- `Start` registered the exact offline Gen 2 test VM (`f1c59ec6-21d2-4fc3-a211-5cd3f9f91128`), attached the two DVDs and the differencing child to their expected slots, and configured COM1. The final directory guard refused to power it on. Read-only inspection confirmed the VM was **Off** and no other VM was active. The control directory retained a protected ACL with no extra entries. The separate media directory, however, had new entries for the Windows `Virtual Machines` group and `VmWorkerProcess` capability, including a Full Control grant to the latter. See [the earlier capability identification](night_shift_pipe_security_review.md). Separating the receipts worked; assuming the attachment directory would retain the same strict ACL did not.
+- No permissions were repaired, no start was retried, and no Ubuntu receipt was obtained. Leave the registered-but-off VM and its disposable media alone until separately approved. Do not reuse the partially completed run or add Hyper-V grants to the trusted control ACL allowlist. Before another launch, review how to separate the pinned media from paths Hyper-V manages and verify the exact attachment identities and access.
+- **Cause:** the guard assumed the media folder would keep its strict ACL after attachment. Attaching files from a folder makes Hyper-V grant itself access to that folder, so the pre-boot recheck could never pass. The same assumption also blocked cleanup of the attended run, and would have blocked `Collect` and `Retire` here. The first separation test modelled the grant on the wrong directory.
+- **Fix:** the control directory keeps the strict check. The media directory is strict only until attachment. Afterwards it may carry only the two observed Hyper-V grants (`S-1-5-83-0` and the `VmWorkerProcess` capability) plus the exact VM account derived from its GUID; any other write grant is refused. Trust in the media comes from SHA-256: the boot ISO, seed ISO and input parent are re-hashed immediately before `Start-VM` and again after the VM is unregistered, before deletion. The original fixture stays in its own protected directory, is never attached and is re-hashed during cleanup. `Inspect` reports such a folder as `hyperv_managed`.
+- The partial run `2d4777e36a204c1ca403bf8358409d11` is not resumed. Retire its registered-but-off VM by exact identity, then use a fresh run ID and seed ISO.
+- That run was retired: the exact Off VM was unregistered, other VM IDs were unchanged, the original fixture and copied media re-hashed correctly after removal, and only the four media files were deleted. Its receipts remain. The relaxed media check accepted the live Hyper-V grants.
+
+### Fresh automated run `c0cfbf9eb02a422988092264e9d9ddcd` (2026-11-28)
+
+- `Prepare` verified all three media hashes and read back the control receipt. `Start` created VM `b7a5d406-6804-4ebc-a3e5-8bdd209894b7` with no NIC, no enabled integration services and only COM1 configured. After attachment the media folder held only the reviewed Hyper-V grants; all three media were re-hashed immediately before boot and the VM was observed **Running**. The 3.8 GB boot ISO was hashed once in `Start` (just before boot) to stay inside the 60-second elevation limit.
+- `Collect` connected to COM1 but stopped at the pipe ACL check **before sending the probe or reading data**. The live pipe (owner SYSTEM) grants Everyone `0x00120089`, SYSTEM, Administrators, Hyper-V Administrators (`S-1-5-32-578`), this exact VM and the `VmWorkerProcess` capability full control (`0x001f01ff`). This matches the ACL already documented in [the pipe security review](night_shift_pipe_security_review.md), which keeps the plaintext path blocked and forbids widening the allowlist to Everyone, Hyper-V Administrators or the worker capability. The collector was written against an allowlist that review had already shown cannot pass. The derived VM SID matched Windows' own translation.
+- No Ubuntu receipt has been obtained. The VM was left running; nothing was stopped, retired or retried. Collecting needs an explicit decision on the COM1 trust boundary for this synthetic receipt; it is not an automatic fix.
+
 ### Remaining disk and guest design
 
 - Keep the passing Gate A image untouched. Use a fresh run-owned input VHDX and a separately bounded output VHDX. Candidate input filesystem: **exFAT**, to fill from Windows and mount read-only in Ubuntu. Verify the exact guest kernel's exFAT support and test portable names, binary data and disk size before committing to it. Unix executable bits come from the manifest, not the transport filesystem.

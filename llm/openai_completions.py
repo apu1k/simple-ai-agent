@@ -9,6 +9,7 @@ Endpoint: /v1/completions (NOT /v1/chat/completions)
 """
 
 from openai import OpenAI
+
 from llm.base import LLMResponse
 from llm.providers import ProviderConfig
 
@@ -28,6 +29,7 @@ class OpenAICompletionsClient:
         else:
             self._client = OpenAI(api_key=provider.api_key)
         self._model = provider.default_model
+        self.last_usage = None
 
     @property
     def supports_native_tools(self) -> bool:
@@ -55,6 +57,7 @@ class OpenAICompletionsClient:
         Returns:
             String response (completions API always returns text).
         """
+        self.last_usage = None
         # Convert chat messages to a single prompt string
         prompt = self._messages_to_prompt(messages)
         
@@ -65,6 +68,7 @@ class OpenAICompletionsClient:
             timeout=REQUEST_TIMEOUT_SECONDS,
         )
         
+        self.last_usage = getattr(response, "usage", None)
         # Completions API always returns text, no native tool support
         return response.choices[0].text or ""
     

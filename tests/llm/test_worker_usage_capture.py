@@ -44,9 +44,11 @@ def test_chat_usage_resets_on_missing_usage_and_marks_retry_unknown():
     assert client.last_usage == {"prompt_tokens": 10, "completion_tokens": 5}
     assert client.chat([{"role": "user", "content": "two"}]) == "answer with no usage"
     assert client.last_usage is None
+    assert client.last_context_usage is None
     assert client.chat([{"role": "user", "content": "three"}]) == "answer after retry"
     assert endpoint.calls == 4
     assert client.last_usage is None  # The earlier empty attempt may have been billed.
+    assert client.last_context_usage == {"prompt_tokens": 10, "completion_tokens": 5}
 
 
 class _ResponsesEndpoint:

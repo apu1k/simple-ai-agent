@@ -91,6 +91,11 @@ def test_reload_rebuilds_only_saved_final_turns_and_preserves_local_state(real_r
     )
     assert snapshot.messages[-1][0] == "System"
     assert f"{min(32, turn_count)} saved turns" in snapshot.messages[-1][1]
+    assert "\n" not in snapshot.messages[-1][1]
+    assert snapshot.context_telemetry.tokens_source == "estimated"
+    assert snapshot.context_telemetry.last_rebase_reason == "manual"
+    assert snapshot.context_telemetry.last_rebase_at is not None
+    assert not snapshot.context_rebase_recent
     events = runtime.events_since(cursor)
     assert [event.kind for event in events] == ["conversation_changed", "message"]
     assert events[0].messages == snapshot.messages[:-1]
