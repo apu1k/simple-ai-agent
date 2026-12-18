@@ -89,10 +89,10 @@ try {
     $temporary = "$generation.$PID.tmp"
     try {
         [IO.File]::WriteAllText($temporary, [guid]::NewGuid().ToString())
-        if ([IO.File]::Exists($generation)) { [IO.File]::Replace($temporary, $generation, $null) }
+        if ([IO.File]::Exists($generation)) { [IO.File]::Replace($temporary, $generation, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $generation) }
     }
-    finally { [IO.File]::Delete($temporary) }
+    finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
     if ($null -ne (Get-AgentRestartPortOwner -Port 8000)) {
         throw 'Port 8000 became occupied; a duplicate Textual server will not be started.'
     }

@@ -240,6 +240,18 @@ function Wait-AgentRestartTextualReady { Trace 'ready:textual' }
             assert "Non-interactive restart requested" in result.stdout
         assert events.index("ready:backend") < events.index("start:textual")
         assert "Caddy and Authelia were left untouched" in result.stdout
+        gen_file = tmp_path / "logs" / "runtime-reload.generation"
+        assert gen_file.exists()
+        first_generation = gen_file.read_text(encoding="utf-8").strip()
+        assert first_generation
+        if mode == "noninteractive":
+            second = powershell(script, env={
+                "AI_TEST_ENTRY": str(entry), "AI_TEST_TRACE": str(trace), "AI_TEST_MODE": mode, "AI_AGENT_TOKEN": TOKEN,
+            })
+            assert second.returncode == 0, second.stderr + second.stdout
+            second_generation = gen_file.read_text(encoding="utf-8").strip()
+            assert second_generation and second_generation != first_generation
+            assert not list((tmp_path / "logs").glob("*.tmp"))
     else:
         assert not stops and not starts
         if mode.endswith(("busy", "check-only", "legacy")):
