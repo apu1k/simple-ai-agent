@@ -23,13 +23,13 @@ from core.context_harness import (
 )
 from core.context_rebase import build_rebased_context, select_dialogue_split
 from core.context_telemetry import build_context_telemetry
-from core.working_state import consolidate_session_memory
 from core.tool_artifacts import is_internal_tool_artifact
 from core.tool_progress import (
     PRIVILEGED_APPROVAL_PREFIX,
     PRIVILEGED_EVIDENCE_PREFIX,
     approval_ui_context,
 )
+from core.working_state import consolidate_session_memory
 
 # Approval helpers look up these executors here at decision time.
 from editing.git_commit import apply_commit  # noqa: F401
@@ -244,6 +244,8 @@ class AgentRuntime:
                     self._agent.on_uncompacted_turn = self.head_safety.on_head_turn
                 if self._store is not None:
                     self._agent.on_execution = self._on_execution
+                    if isinstance(self._agent, Agent):
+                        self._agent.on_context_rebuilt = self._on_context_rebuilt
                 if callable(getattr(self._store, "stage_transcript", None)):
                     self._agent.on_transcript = self._on_transcript
                     self._agent.on_compaction = self._on_compaction
@@ -468,7 +470,9 @@ class AgentRuntime:
             self.initialize()
             warnings: list[str] = []
             latest = all_turns[-1].get("state", {}) if all_turns else {}
-            if isinstance(latest, dict) and latest.get("provider_key") and latest.get("model"):
+            current = self.state.model_config
+            if (isinstance(latest, dict) and latest.get("provider_key") and latest.get("model")
+                    and (latest["provider_key"], latest["model"]) != (current.provider_key, current.model)):
                 try:
                     self.switch_model(str(latest["provider_key"]), str(latest["model"]))
                 except Exception as error:  # noqa: BLE001
@@ -750,7 +754,7 @@ class AgentRuntime:
             else SessionMemorySnapshot()
         )
         split_point = select_dialogue_split(all_turns, policy)
-        if split_point > 0:
+        if split_point > 0 and getattr(self._agent, "context_policy", None) is not None:
             # Deterministic consolidation keeps \reload_context and \history fast and $0.
             updated_memory = consolidate_session_memory(
                 memory, all_turns, split_point, summarize_fn=None, policy=policy,
@@ -839,6 +843,7 @@ class AgentRuntime:
     _on_execution = _service_persistence._on_execution
     _on_transcript = _service_persistence._on_transcript
     _on_compaction = _service_persistence._on_compaction
+    _on_context_rebuilt = _service_persistence._on_context_rebuilt
     _capture_context = _service_persistence._capture_context
     _checkpoint = _service_persistence._checkpoint
     _recover = _service_persistence._recover

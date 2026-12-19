@@ -26,6 +26,7 @@ from core.context_harness import (
     RebaseDecision,
     SessionMemorySnapshot,
 )
+from core.context_telemetry import input_token_counts
 from core.working_state import fit_working_state
 from llm.anthropic_transcript import NATIVE_KEY
 from llm.responses_transcript import REPLAY_KEY
@@ -245,34 +246,6 @@ def _nonnegative_int(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
-def _field(obj: Any, key: str) -> Any:
-    return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
-
-
-def _usage_counts(usage: Any) -> tuple[int | None, int | None]:
-    def get(*keys: str) -> int | None:
-        for key in keys:
-            value = _nonnegative_int(_field(usage, key))
-            if value is not None:
-                return value
-        return None
-
-    total = get("prompt_tokens", "prompt_token_count", "promptTokenCount", "input_tokens")
-    read, write = get("cache_read_input_tokens"), get("cache_creation_input_tokens")
-    if total is not None and (read is not None or write is not None):
-        return total + (read or 0) + (write or 0), read or 0  # Anthropic cache writes are not hits.
-    cached = get(
-        "cached_content_token_count",
-        "cachedContentTokenCount",
-        "cached_input_tokens",
-        "cached_tokens",
-    )
-    if cached is None:
-        details = _field(usage, "input_tokens_details") or _field(usage, "prompt_tokens_details")
-        cached = _nonnegative_int(_field(details, "cached_tokens"))
-    return total, cached
-
-
 def compose_context(
     messages: Sequence[dict],
     policy: ContextPolicy = _DEFAULT_POLICY,
@@ -332,17 +305,21 @@ def compose_context(
             if closed:
                 reclaimable += size
 
-    provider_total, provider_cached = _usage_counts(usage)
+    provider_total, provider_cached, provider_uncached = input_token_counts(usage)
     total = measured_input_tokens if measured_input_tokens is not None else provider_total
     cached = measured_cached_tokens if measured_cached_tokens is not None else provider_cached
-    total, cached, uncached = map(_nonnegative_int, (total, cached, measured_uncached_tokens))
+    uncached = measured_uncached_tokens if measured_uncached_tokens is not None else provider_uncached
+    total, cached, uncached = map(_nonnegative_int, (total, cached, uncached))
     if total is None and cached is not None and uncached is not None:
         total = cached + uncached
     if total is not None:
+        if cached is not None and cached > total:
+            cached = None
+        if uncached is not None and uncached > total:
+            uncached = None
         if cached is None and uncached is not None:
-            cached = max(0, total - uncached)
+            cached = total - uncached
         if cached is not None:
-            cached = min(total, cached)
             uncached = total - cached
     return ContextComposition(
         estimated_total_tokens=system + working + continuity + dialogue + tool,

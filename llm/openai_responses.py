@@ -5,18 +5,26 @@ OpenAI Responses API client.
 Implements llm/base.py LLMClient protocol.
 """
 
-from hashlib import sha256
 import json
 import sys
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from hashlib import sha256
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from openai import OpenAI
+
 from llm.base import LLMResponse, NativeToolCall, NativeToolOutput
-from llm.providers import ProviderConfig
-from llm.responses_transcript import entry, for_responses, output_items, replay_scope, validate_output
 from llm.openai_flex import create_openai_request, flex_request_options
 from llm.openai_reasoning import reasoning_request_options
+from llm.providers import ProviderConfig
+from llm.responses_transcript import (
+    entry,
+    for_responses,
+    output_items,
+    replay_scope,
+    validate_output,
+)
 from llm.worker_limits import WorkerRequestLimits
 
 if TYPE_CHECKING:
@@ -40,6 +48,7 @@ class OpenAIResponsesClient:
         self._local_replay_enabled = False
         self._model_settings: ModelSettings | None = None
         self._last_response_id: str | None = None
+        self._last_instructions = ""
         self._last_tools: list[dict] | None = None
         self._last_tool_choice: str | dict | None = None
         self.last_usage = None  # Usage from the most recent provider response, if present.
@@ -130,6 +139,7 @@ class OpenAIResponsesClient:
     def reset_conversation(self) -> None:
         """Clear stateful Responses API continuation state."""
         self._last_response_id = None
+        self._last_instructions = ""
         self._last_tools = None
         self._last_tool_choice = None
 
@@ -191,6 +201,7 @@ class OpenAIResponsesClient:
         # Cache the latest native-tool configuration so Responses tool-output
         # continuations can resend the same schemas. Responses API calls that use
         # previous_response_id should not rely on provider-side memory of tool schemas.
+        self._last_instructions = instructions
         self._last_tools = tools
         self._last_tool_choice = tool_choice
 
@@ -239,6 +250,8 @@ class OpenAIResponsesClient:
             "model": self._model,
             "previous_response_id": self._last_response_id,
             "input": input_items,
+            # Responses does not inherit instructions from previous_response_id.
+            "instructions": self._last_instructions,
             "timeout": REQUEST_TIMEOUT_SECONDS,
             "store": True,
         }

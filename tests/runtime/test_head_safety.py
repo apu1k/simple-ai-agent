@@ -409,7 +409,10 @@ def test_runtime_reviews_eight_uncompacted_steps_async_and_resumes_after_resolut
             runtime.submit("inspect file")
             assert started.wait(3)
             assert runtime.wait_for_idle(2) and runtime.snapshot().run.reply == "finished"
-            assert any("elided" in text for _, text in runtime.snapshot().messages)
+            snapshot = runtime.snapshot()
+            assert not any("elided" in text for _, text in snapshot.messages)
+            assert snapshot.context_telemetry.last_rebase_reason is None
+            assert sum(body in (m.get("content") or "") for m in runtime._agent.messages) == 7
             [call] = calls
             assert call["source"] == "head" and call["task_prompt"] == "inspect file"
             assert call["step_range"] == "1-8" and len(call["turns"]) == 8

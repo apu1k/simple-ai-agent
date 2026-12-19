@@ -33,6 +33,7 @@ def compaction_runtime(tmp_path):
         agent_factory=lambda **kwargs: Agent("fixture system", tool_registry=ToolRegistry(), **kwargs),
     )
     runtime.initialize()
+    runtime._agent.context_policy = None  # Exercise legacy CompactionSettings path directly.
     try:
         yield runtime, runtime._agent
     finally:

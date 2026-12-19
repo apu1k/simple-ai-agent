@@ -84,6 +84,7 @@ class ModelConfig:
     api_type: ApiType
     project: str | None = None
     location: str | None = None
+    context_window: int | None = None
 
 
 @dataclass

@@ -18,7 +18,7 @@ import logging
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -27,6 +27,8 @@ from core.context_harness import SessionMemorySnapshot
 from core.tool_artifacts import is_internal_tool_artifact
 from core.working_state import (
     load_session_memory as _load_session_memory_file,
+)
+from core.working_state import (
     save_session_memory as _save_session_memory_file,
 )
 
@@ -91,7 +93,7 @@ class ChatStore:
         self.working_turns_path = self.root / WORKING_TURNS_FILE
         self._lock = threading.Lock()
 
-    def new_session(self, state: "AgentState | None" = None, title: str = "") -> str:
+    def new_session(self, state: AgentState | None = None, title: str = "") -> str:
         """Create a new chat session and return its id."""
         session_id = uuid.uuid4().hex
         now = _utc_now()
@@ -114,7 +116,7 @@ class ChatStore:
         session_id: str,
         user_text: str,
         assistant_text: str,
-        state: "AgentState | None" = None,
+        state: AgentState | None = None,
     ) -> int:
         """
         Append a completed user/assistant turn to original and working streams.
@@ -298,27 +300,27 @@ class ChatStore:
             return None
         try:
             parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
-        except ValueError:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.astimezone(UTC)
+        except (ValueError, OverflowError):
             return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed.astimezone(timezone.utc)
 
 
-def ensure_chat_session(state: "AgentState") -> str:
+def ensure_chat_session(state: AgentState) -> str:
     """Ensure the runtime state has an active chat session id."""
     if not state.chat_session_id:
         state.chat_session_id = state.chat_store.new_session(state)
     return state.chat_session_id
 
 
-def start_new_chat(state: "AgentState", title: str = "") -> str:
+def start_new_chat(state: AgentState, title: str = "") -> str:
     """Start a new persistent chat session and update state."""
     state.chat_session_id = state.chat_store.new_session(state, title=title)
     return state.chat_session_id
 
 
-def record_final_turn(state: "AgentState", user_text: str, assistant_text: str) -> int:
+def record_final_turn(state: AgentState, user_text: str, assistant_text: str) -> int:
     """Record a completed user/assistant turn for the active session."""
     if is_internal_tool_artifact(assistant_text):
         assistant_text = ""
@@ -351,10 +353,10 @@ def record_final_turn(state: "AgentState", user_text: str, assistant_text: str) 
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
-def _state_snapshot(state: "AgentState | None") -> dict[str, Any]:
+def _state_snapshot(state: AgentState | None) -> dict[str, Any]:
     if state is None:
         return {}
 

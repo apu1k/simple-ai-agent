@@ -34,6 +34,8 @@ def input_token_counts(usage: Any) -> tuple[int | None, int | None, int | None]:
         cached = _count(_field(usage, "prompt_tokens_details"), "cached_tokens")
     elif (total := _count(usage, "prompt_token_count")) is not None:
         cached = _count(usage, "cached_content_token_count")
+    elif (total := _count(usage, "promptTokenCount")) is not None:
+        cached = _count(usage, "cachedContentTokenCount")
     else:
         total = _count(usage, "input_tokens")
         cached = _count(_field(usage, "input_tokens_details"), "cached_tokens")
@@ -45,6 +47,8 @@ def input_token_counts(usage: Any) -> tuple[int | None, int | None, int | None]:
 
     if cached is None:
         cached = _count(usage, "cached_input_tokens")
+    if cached is None:
+        cached = _count(usage, "cached_tokens")
     return total, cached, _count(usage, "uncached_input_tokens")
 
 

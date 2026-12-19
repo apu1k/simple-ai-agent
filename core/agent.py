@@ -33,6 +33,7 @@ from config import (
     MAX_BATCH_TOOL_CALLS,
 )
 from core import protocol
+from core._context_tokens import message_tokens, value_tokens
 from core.context_compaction import (
     CONTEXT_COMPACTION_PREFIX,
     INTERNAL_USER_KEY,
@@ -58,13 +59,14 @@ from core.context_rebase import (
     build_rebased_context,
     choose_rebase_action,
     compose_context,
+    has_unresolved_tool_exchange,
     select_dialogue_split,
     truncate_runaway_turn,
 )
 from core.context_telemetry import input_token_counts
-from core.working_state import consolidate_session_memory
 from core.tool_progress import tool_progress_listener
 from core.tool_registry import registry
+from core.working_state import consolidate_session_memory
 from llm.anthropic_transcript import plain_messages
 from llm.base import (
     LLMResponse,
@@ -186,6 +188,7 @@ class Agent:
         self.on_uncompacted_turn = on_uncompacted_turn
         self.on_transcript: Callable[[dict], int] | None = None
         self.on_compaction: Callable[[list[dict]], None] | None = None
+        self.on_context_rebuilt: Callable[[], None] | None = None
         self.on_context_rebased: Callable[[RebaseReason, int], None] | None = None
         self.context_policy: ContextPolicy | None = context_policy
         self.session_memory: SessionMemorySnapshot = session_memory or SessionMemorySnapshot()
@@ -395,21 +398,24 @@ class Agent:
 
     def _has_saved_turns_harness(self) -> bool:
         return (
-            self.agent_profile == "head"
-            and self.context_policy is not None
+            getattr(self, "context_policy", None) is not None
+            and self.agent_profile == "head"
             and self.saved_turns_provider is not None
+        )
+
+    def _out_of_band_runtime_context(self) -> str | None:
+        # Local replay already carries its runtime context in a developer item.
+        scope = getattr(self.llm, "replay_scope", None) if self.uses_local_responses_replay else None
+        return (
+            self._runtime_context()
+            if scope is None or directive_text(self.messages, scope) is None
+            else None
         )
 
     def context_composition(self) -> ContextComposition:
         """Last request's input metrics and a composition estimate of local context."""
         tools = self._tools_by_api_type.get(self._api_type)
-        # Local replay already carries its runtime context in a developer item.
-        scope = getattr(self.llm, "replay_scope", None) if self.uses_local_responses_replay else None
-        extra_runtime = (
-            self._runtime_context()
-            if scope is None or directive_text(self.messages, scope) is None
-            else None
-        )
+        extra_runtime = self._out_of_band_runtime_context()
         if self.context_policy is not None:
             composition = compose_context(
                 self.messages,
@@ -460,7 +466,16 @@ class Agent:
         """
         policy = self.context_policy or ContextPolicy()
         composition = self.context_composition()
-        unresolved = bool(self._pending_native_tool_calls) or self.has_provider_managed_context
+        # A managed chain's hidden tool I/O cannot be estimated locally. Preserve
+        # it on the warm path; only a measured model-limit breach can justify
+        # discarding it automatically, and only after a completed provider turn.
+        managed = self.has_provider_managed_context
+        unresolved = bool(self._pending_native_tool_calls) or has_unresolved_tool_exchange(self.messages)
+        if managed and (
+            manual or not self.messages or self.messages[-1].get("role") != "assistant"
+            or (composition.measured_input_tokens or 0) < policy.safety_limit_tokens(composition.model_context_limit)
+        ):
+            return RebaseDecision("preserve_protocol", "none", composition)
         decision = choose_rebase_action(
             composition,
             policy,
@@ -497,7 +512,7 @@ class Agent:
             self.on_session_memory_updated(updated_memory)
         self.session_memory = updated_memory
 
-        before = composition.effective_total_tokens
+        before = composition.effective_total_tokens if managed else composition.estimated_total_tokens
         rebuilt = build_rebased_context(
             turns,
             updated_memory,
@@ -505,8 +520,6 @@ class Agent:
             decision=decision,
             live_messages=self.messages,
         )
-        if self.on_compaction is not None:
-            self.on_compaction(rebuilt)
         self.messages[:] = rebuilt
         if not self.uses_local_responses_replay:
             reset_conversation = getattr(self.llm, "reset_conversation", None)
@@ -515,6 +528,8 @@ class Agent:
         self._compacted_usage = getattr(self.llm, "last_usage", None)
         self._compaction_pending = True
         self._context_request_usage = None
+        if self.on_context_rebuilt is not None:
+            self.on_context_rebuilt()
         after = self.context_composition().estimated_total_tokens
         saved = max(0, before - after)
         if self.on_context_rebased is not None:
@@ -525,21 +540,18 @@ class Agent:
         )
         return decision
 
-    def _maybe_auto_rebase(self) -> bool:
+    def _maybe_auto_rebase(self) -> None:
         if not self._has_saved_turns_harness():
-            return False
-        if self.has_provider_managed_context or self._pending_native_tool_calls:
-            return False
+            return
         try:
-            decision = self.rebase_context(manual=False)
-            return decision.action not in ("append", "preserve_protocol")
+            self.rebase_context(manual=False)
         except Exception as error:  # noqa: BLE001 - best-effort rebase must never block chat.
-            self._error(f"Automatic context rebase failed and was skipped: {type(error).__name__}")
-            return False
+            self._debug(f"Automatic context rebase failed and was skipped: {type(error).__name__}")
 
     def compact_context(self, *, force: bool = False) -> CompactionResult | None:
         """Between turns, mask old tool output and, if needed, summarize older turns."""
-        if self.has_provider_managed_context or self._pending_native_tool_calls:
+        if (self.has_provider_managed_context or self._pending_native_tool_calls
+                or has_unresolved_tool_exchange(self.messages)):
             return None
         settings = self.compaction_settings
         if settings is None:
@@ -581,19 +593,33 @@ class Agent:
             self.on_context_rebased(reason, result.saved_tokens)
         self._tool(f"{CONTEXT_COMPACTION_PREFIX}{result.notice()}")
 
-    def _compact_mid_turn(self, batch_start: int) -> None:
-        """Apply model-aware runaway brake (or legacy mid-turn mask on synthetic runs)."""
-        if self.has_provider_managed_context or self._pending_native_tool_calls:
-            return
-        reported = self._compaction_input_tokens(getattr(self.llm, "last_usage", None))
-        if self.agent_profile == "head" and self.context_policy is not None:
+    def _compact_mid_turn(self, batch_start: int) -> bool:
+        """Apply the runaway brake; return True if continuing would exceed the limit."""
+        policy = self.context_policy if self.agent_profile == "head" else None
+        measured_input = input_token_counts(self._context_request_usage)[0]
+        if self.has_provider_managed_context:
+            if policy is None or not self._pending_native_tool_calls:
+                return False
+            # The provider owns this open exchange; it cannot be trimmed or
+            # rebased. Stop rather than submitting oversized pending outputs.
+            outputs = self._native_tool_outputs(self._pending_native_tool_calls)
+            projected = (measured_input or 0) + sum(4 + value_tokens(output.output) for output in outputs)
+            return projected >= policy.safety_limit_tokens(self._model_context_limit())
+        if self._pending_native_tool_calls:
+            return False
+        if policy is not None:
             try:
+                # Usage describes the previous input, not the tool exchange
+                # just appended to it. Budget for the new rows as well.
+                if measured_input is not None:
+                    measured_input += sum(map(message_tokens, self.messages[batch_start:]))
                 trunc = truncate_runaway_turn(
                     self.messages,
                     self.context_policy,
                     model_context_limit=self._model_context_limit(),
                     tools=self._tools_by_api_type.get(self._api_type),
-                    measured_input_tokens=reported,
+                    system_prompt=self._out_of_band_runtime_context(),
+                    measured_input_tokens=measured_input,
                 )
                 if trunc.dropped_steps:
                     if self.on_compaction is not None:
@@ -608,30 +634,23 @@ class Agent:
                         f"{CONTEXT_COMPACTION_PREFIX}dropped {trunc.dropped_steps} oldest tool step(s) "
                         f"in runaway turn (~{trunc.saved_tokens:,} tokens freed)."
                     )
-                    return
+                return trunc.still_over_limit
             except Exception as error:  # noqa: BLE001 - best-effort brake.
-                self._error(f"Mid-turn runaway brake failed and was skipped: {type(error).__name__}")
+                self._debug(f"Mid-turn runaway brake failed and was skipped: {type(error).__name__}")
 
         settings = self.compaction_settings
         if settings is None:
-            return
-        # When the Stateful Elastic Harness owns a live session with saved turns,
-        # avoid legacy turn-by-turn masking mid-turn unless a test explicitly set a low trigger.
-        if self._has_saved_turns_harness() and self.saved_turns_provider is not None:
-            try:
-                has_saved = bool(self.saved_turns_provider())
-            except Exception:  # noqa: BLE001
-                has_saved = False
-            if has_saved and settings.trigger_tokens >= self.context_policy.warm_soft_threshold_tokens:
-                return
+            return False
         try:
+            reported = self._compaction_input_tokens(getattr(self.llm, "last_usage", None))
             if max(estimate_tokens(self.messages), reported or 0) <= settings.trigger_tokens:
-                return
+                return False
             result = mask_tool_results(self.messages, batch_start, settings.min_result_chars)
             if result.masked_count:
                 self._apply_compaction(result, reason="model_limit")
         except Exception as error:  # noqa: BLE001 - best-effort compaction.
-            self._error(f"Mid-turn context compaction failed and was skipped: {type(error).__name__}")
+            self._debug(f"Mid-turn context compaction failed and was skipped: {type(error).__name__}")
+        return False
 
     def _assert_tools_shape(self, api_type: str, tools: list[dict] | None) -> None:
         """Fail fast when tool payload shape does not match target API."""
@@ -1006,8 +1025,16 @@ class Agent:
     def step(self, user_input: str) -> str:
         """Consume next-turn authority and revoke it on every exit path."""
         gate = getattr(self.state, "privileged_turn", None)
-        self._auto_rebased_this_turn = self._maybe_auto_rebase()
-        boundary = len(self.messages) if self.uses_local_responses_replay else None
+        self._maybe_auto_rebase()
+        harness = self._has_saved_turns_harness()
+        local_replay = self.uses_local_responses_replay
+        boundary = len(self.messages) if local_replay or harness else None
+        provider_checkpoint = restore = None
+        if harness and self._api_type == "responses" and not local_replay:
+            export = getattr(self.llm, "export_conversation", None)
+            restore = getattr(self.llm, "restore_conversation", None)
+            if callable(export) and callable(restore):
+                provider_checkpoint = export()
         completed = False
         try:
             if gate is None:
@@ -1020,10 +1047,15 @@ class Agent:
                 self.last_activity_at = self._clock()
             return reply
         finally:
-            self._auto_rebased_this_turn = False
             if boundary is not None and not completed:
                 # Keep staged SQLite evidence, but do not replay a partial turn.
                 del self.messages[boundary:]
+                self._context_request_usage = None
+                self._pending_native_tool_calls = None
+                if provider_checkpoint is not None and callable(restore):
+                    # Detach the aborted branch, never continue its pending
+                    # calls as if they belonged to the next user's message.
+                    restore(provider_checkpoint)
 
     def _emit_uncompacted_turn(
         self, step: int, user: str, text: str, records: Sequence[BatchToolRecord] = (),
@@ -1058,19 +1090,11 @@ class Agent:
         or the step limit is reached.
         """
         self._debug(f"USER INPUT: {user_input}")
-        use_legacy_auto = True
-        if getattr(self, "_auto_rebased_this_turn", False):
-            use_legacy_auto = False
-        elif self._has_saved_turns_harness() and self.saved_turns_provider is not None:
-            try:
-                use_legacy_auto = not bool(self.saved_turns_provider())
-            except Exception:  # noqa: BLE001
-                use_legacy_auto = True
-        if use_legacy_auto:
+        if not self._has_saved_turns_harness():
             try:
                 self.compact_context()
             except Exception as error:  # noqa: BLE001 - best-effort compaction.
-                self._error(f"Context compaction failed and was skipped: {type(error).__name__}")
+                self._debug(f"Context compaction failed and was skipped: {type(error).__name__}")
         responses_client = cast(_LocalResponsesClient, self.llm) if self.uses_local_responses_replay else None
         local_responses = responses_client is not None
         if responses_client is not None:
@@ -1482,7 +1506,8 @@ class Agent:
                 else:
                     self._append_tool_records_for_local_memory(records)
                 self._emit_uncompacted_turn(step, user_input, reply, records, native_tool_calls)
-                self._compact_mid_turn(batch_start)
+                if self._compact_mid_turn(batch_start):
+                    return "Error: Context safety limit reached; the remaining tool steps are too large to continue."
                 continue
 
             # ---- Final answer --------------------------------------------

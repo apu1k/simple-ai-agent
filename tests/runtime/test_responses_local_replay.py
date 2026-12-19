@@ -1,12 +1,12 @@
 """Test durable Responses replay using the real SDK and an offline HTTP transport."""
 import json
 from copy import deepcopy
+from datetime import timedelta
 
 import httpx
 import pytest
 from openai import OpenAI
 
-from core.context_compaction import CompactionSettings
 from core.tool_registry import ToolRegistry, ToolSpec
 from llm.openai_responses import OpenAIResponsesClient
 from llm.providers import PROVIDERS, ProviderConfig
@@ -282,19 +282,35 @@ def test_manual_responses_compaction_persists_and_projects_to_both_providers(tmp
         manager.close()
 
 
-def test_automatic_responses_compaction_survives_a_failed_turn(tmp_path, wire):
+def test_automatic_responses_clean_rebase_survives_a_failed_turn(tmp_path, wire):
     manager = wire.manager(tmp_path)
     try:
         chat = manager.default_chat_id
         runtime = manager.get(chat)
         seed_large_tool_turns(runtime, wire)
         safe_run = runtime.snapshot().run.run_id
-        runtime._agent.compaction_settings = CompactionSettings(trigger_tokens=1, min_savings_tokens=500)
+        assert runtime.llm.local_replay_configured and runtime.llm.uses_local_replay
+        assert runtime._agent.context_composition().reclaimable_tokens >= 4_000
+        assert len(sent_outputs(wire)) == 4  # warm prompt was append-only
+        runtime._agent.last_activity_at -= timedelta(minutes=20)
+        before = runtime.snapshot()
+        with manager.storage.root.transaction() as db:
+            transcript = db.execute("SELECT * FROM chat_transcript ORDER BY sequence").fetchall()
         wire.replies.append(("incomplete", [answer(4, "DISCARDED_PARTIAL")]))
         assert finish(runtime, "discarded task").startswith("Error:")
-        assert sent_outputs(wire)["call_0"] == SHORT_OUTPUT
-        assert all(sent_outputs(wire)[f"call_{i}"] == LARGE_OUTPUT for i in (1, 2, 3))
+        assert len(wire.requests) == 9  # no summarizer request
+        clean = wire.requests[-1]
+        assert clean["instructions"] == wire.requests[0]["instructions"]
+        assert clean["store"] is False and "previous_response_id" not in clean
+        assert any(item["role"] == "developer" for item in clean["input"])
+        assert "answer 0" in repr(clean["input"])
+        assert all(dead not in repr(clean["input"]) for dead in ("fixture_tool", "function_call", CIPHER, LARGE_OUTPUT))
+        after = runtime.snapshot()
+        assert after.messages[:len(before.messages)] == before.messages
+        assert after.context_telemetry.last_rebase_reason == "idle"
         assert runtime._context_run_id == safe_run
+        with manager.storage.root.transaction() as db:
+            assert db.execute("SELECT * FROM chat_transcript ORDER BY sequence").fetchall()[:len(transcript)] == transcript
     finally:
         manager.close()
     manager = wire.manager(tmp_path)
@@ -303,7 +319,10 @@ def test_automatic_responses_compaction_survives_a_failed_turn(tmp_path, wire):
         assert runtime._context_run_id == safe_run
         wire.replies.append(("completed", [answer(5, "recovered")]))
         assert finish(runtime, "recover") == "recovered"
-        assert sent_outputs(wire)["call_0"] == SHORT_OUTPUT
+        assert sent_outputs(wire) == {}
+        assert wire.requests[-1]["instructions"] == clean["instructions"]
+        assert wire.requests[-1]["input"][:-1] == clean["input"][:-1]
+        assert all(dead not in repr(wire.requests[-1]["input"]) for dead in ("fixture_tool", "function_call", CIPHER))
         assert "DISCARDED_PARTIAL" not in repr(wire.requests[-1])
         assert "discarded task" not in repr(wire.requests[-1])
         assert wire.effects == ["ran"] * 4

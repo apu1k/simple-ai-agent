@@ -63,11 +63,10 @@ def test_revoke_exception_and_worker_no_inheritance(gate):
     with permit.turn('coding-worker'), pytest.raises(PermissionError):
         permit.claim()
     assert permit.status == 'armed for next turn'
-    with pytest.raises(RuntimeError, match='test failure'):
-        with permit.turn('head'):
-            with permit.turn('review-worker'), pytest.raises(PermissionError):
-                permit.claim()
-            raise RuntimeError('test failure')
+    with pytest.raises(RuntimeError, match='test failure'), permit.turn('head'):
+        with permit.turn('review-worker'), pytest.raises(PermissionError):
+            permit.claim()
+        raise RuntimeError('test failure')
     assert permit.status == 'disabled'
     permit.arm()
     with permit.turn('head'):
@@ -76,9 +75,8 @@ def test_revoke_exception_and_worker_no_inheritance(gate):
             permit.claim()
         with pytest.raises(RuntimeError):
             permit.arm()
-        with pytest.raises(RuntimeError):
-            with permit.turn('head'):
-                pass
+        with pytest.raises(RuntimeError), permit.turn('head'):
+            pass
 
 
 def test_parallel_claims_cannot_expand_budget(gate):
@@ -119,6 +117,7 @@ def test_agent_wrapper_releases_grant_on_all_exits(gate, failure):
     agent._api_type = 'chat_completions'
     agent.state = SimpleNamespace(privileged_turn=permit)
     agent.agent_profile = 'head'
+    agent._clock = lambda: None
     def fake_step(text):
         assert permit.status.startswith('active')
         assert text == 'test'

@@ -55,7 +55,7 @@ def _clean_str_tuple(raw: Any, *, max_items: int = 12, max_chars: int = 320) -> 
 def _int_or_zero(value: Any, *, minimum: int = 0) -> int:
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return minimum
     return max(minimum, parsed)
 
@@ -65,7 +65,7 @@ def _opt_int(value: Any, *, minimum: int = 0) -> int | None:
         return None
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return max(minimum, parsed)
 

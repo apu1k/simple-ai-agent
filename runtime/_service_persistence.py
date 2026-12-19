@@ -70,6 +70,13 @@ def _on_compaction(self: AgentRuntime, messages: list[dict]) -> None:
             raise
 
 
+def _on_context_rebuilt(self: AgentRuntime) -> None:
+    """Checkpoint a pre-turn rebuild without promoting the new run or staged rows."""
+    with self._condition:
+        self._capture_context(preserve_run_id=True)
+        self._checkpoint()
+
+
 def _capture_context(self: AgentRuntime, *, preserve_run_id: bool = False) -> None:
     if self._agent is None:
         return
