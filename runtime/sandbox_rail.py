@@ -11,9 +11,7 @@ from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from editing.sandbox_job import resume_approved_sandbox_job, submit_sandbox_steering
 from night_shifts.sandbox_queue import SandboxJob, SandboxQueue, SandboxQueueError
-from night_shifts.sandbox_runner import default_queue_db_path
 
 if TYPE_CHECKING:
     from editing.store import EditStore
@@ -187,13 +185,19 @@ def _read_jobs(queue: SandboxQueue, limit: int) -> list[SandboxJob]:
     return jobs
 
 
+def _default_queue_db_path() -> Path:
+    from night_shifts.sandbox_runner import default_queue_db_path
+
+    return default_queue_db_path()
+
+
 def list_sandbox_workers(edit_store: EditStore | None, *, db_path: Path | None = None,
                          limit: int = _SCAN_LIMIT) -> list[dict[str, Any]]:
     """Combine F9 proposals with recent queue status, without exposing job content."""
     proposed, reviewed, pending = _edit_metadata(edit_store)
     workers = [(worker, worker["pending_id"]) for worker in proposed]
     try:
-        path = (db_path or default_queue_db_path()).resolve()
+        path = (db_path or _default_queue_db_path()).resolve()
         if path.is_file():
             jobs = _read_jobs(_RailQueue(path, read_only=True), limit)
             reviewed.update(_load_reviewed(_sidecar(path)))
@@ -246,7 +250,7 @@ def dismiss_sandbox_jobs(job_ids: list[str] | None = None, *, edit_store: EditSt
     """Persist dismissals for finished, cleaned jobs with no pending F9 apply."""
     with _DISMISS_LOCK:
         try:
-            path = (db_path or default_queue_db_path()).resolve()
+            path = (db_path or _default_queue_db_path()).resolve()
             if not path.is_file():
                 return []
             if job_ids is None:
@@ -274,7 +278,7 @@ def dismiss_sandbox_jobs(job_ids: list[str] | None = None, *, edit_store: EditSt
 def _control_queue(job_id: str, db_path: Path | None) -> SandboxQueue:
     if not _job_id(job_id):
         raise ValueError("Invalid sandbox job ID")
-    path = (db_path or default_queue_db_path()).resolve()
+    path = (db_path or _default_queue_db_path()).resolve()
     if not path.is_file():
         raise SandboxQueueError("Sandbox queue does not exist")
     return SandboxQueue(path)
@@ -284,12 +288,16 @@ def steer_sandbox_job(job_id: str, message: str, *, db_path: Path | None = None)
     """Queue a live note without returning its contents."""
     if not isinstance(message, str) or not message.strip() or len(message) > 4000:
         raise ValueError("Steering message must be nonempty and at most 4000 characters")
+    from editing.sandbox_job import submit_sandbox_steering
+
     return submit_sandbox_steering(_control_queue(job_id, db_path), job_id, message)
 
 
 def resume_sandbox_job(job_id: str, *, extra_steps: int = 0, extra_deadline_seconds: float = 0.0,
                        max_cost_usd: float | None = None, extra_tool_calls: int = 0, db_path: Path | None = None) -> dict[str, Any]:
     """Requeue a paused job through the queue's cleanup and limit checks."""
+    from editing.sandbox_job import resume_approved_sandbox_job
+
     job, _ = resume_approved_sandbox_job(
         _control_queue(job_id, db_path), job_id, extra_steps=extra_steps, extra_deadline_seconds=extra_deadline_seconds, max_cost_usd=max_cost_usd, extra_tool_calls=extra_tool_calls,
     )

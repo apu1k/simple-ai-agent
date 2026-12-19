@@ -165,6 +165,7 @@ def _recover(self: AgentRuntime) -> None:
         self._run = RunInfo(**saved["run"]) if saved["run"] else None
         self.initialize()
         self._reset_agent()
+        self._sync_agent_session_memory()
         assert self._agent is not None
         self._agent.messages.extend(deepcopy(saved["context"]["messages"]))
         interrupted = self._run is not None and self._run.status == "running"

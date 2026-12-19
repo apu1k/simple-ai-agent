@@ -18,7 +18,8 @@ import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, Protocol, cast
 from uuid import uuid4
 
@@ -46,8 +47,22 @@ from core.context_compaction import (
     tool_result_summary,
     usage_input_tokens,
 )
-from core.context_harness import ContextComposition, RebaseReason
+from core.context_harness import (
+    ContextComposition,
+    ContextPolicy,
+    RebaseDecision,
+    RebaseReason,
+    SessionMemorySnapshot,
+)
+from core.context_rebase import (
+    build_rebased_context,
+    choose_rebase_action,
+    compose_context,
+    select_dialogue_split,
+    truncate_runaway_turn,
+)
 from core.context_telemetry import input_token_counts
+from core.working_state import consolidate_session_memory
 from core.tool_progress import tool_progress_listener
 from core.tool_registry import registry
 from llm.anthropic_transcript import plain_messages
@@ -143,6 +158,12 @@ class Agent:
         on_execution: Callable[[str, dict], None] | None = None,
         compaction_settings: CompactionSettings | None | Literal["default"] = "default",
         on_uncompacted_turn: Callable[[dict], None] | None = None,
+        context_policy: ContextPolicy | None = None,
+        session_memory: SessionMemorySnapshot | None = None,
+        saved_turns_provider: Callable[[], list[dict]] | None = None,
+        on_session_memory_updated: Callable[[SessionMemorySnapshot], None] | None = None,
+        last_activity_at: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
     ):
         """
         Args:
@@ -166,6 +187,12 @@ class Agent:
         self.on_transcript: Callable[[dict], int] | None = None
         self.on_compaction: Callable[[list[dict]], None] | None = None
         self.on_context_rebased: Callable[[RebaseReason, int], None] | None = None
+        self.context_policy: ContextPolicy | None = context_policy
+        self.session_memory: SessionMemorySnapshot = session_memory or SessionMemorySnapshot()
+        self.saved_turns_provider: Callable[[], list[dict]] | None = saved_turns_provider
+        self.on_session_memory_updated: Callable[[SessionMemorySnapshot], None] | None = on_session_memory_updated
+        self.last_activity_at: datetime | None = last_activity_at
+        self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(UTC))
         self._context_request_usage: object | None = None
         # Standalone prompts may contain a snapshot, but this Agent provides live state.
         system_prompt = without_runtime_snapshot(system_prompt)
@@ -341,19 +368,65 @@ class Agent:
         if directive_text(self.messages, scope) != current:
             self._append_message({**entry("directive", scope, current), INTERNAL_USER_KEY: True})
 
-    def context_composition(self) -> ContextComposition:
-        """Last request's input metrics and a rough estimate of local context.
+    def _model_context_limit(self) -> int:
+        policy = self.context_policy or ContextPolicy()
+        configured = getattr(self.state.model_config, "context_window", None)
+        if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0:
+            return configured
+        model = str(getattr(self.state.model_config, "model", "") or "").lower()
+        if "gemini" in model:
+            return 1_000_000
+        if "claude" in model:
+            return 200_000
+        if "gpt-5" in model or "gpt-6" in model:
+            return 272_000
+        return policy.default_model_context_tokens
 
-        Reclaimable tokens count old tool bodies the existing mask can shorten,
-        not speculative savings from summarizing conversation turns.
-        """
-        total, cached, uncached = input_token_counts(self._context_request_usage)
+    def _idle_minutes(self) -> float:
+        if self.last_activity_at is None:
+            return 0.0
+        now = self._clock()
+        last = self.last_activity_at
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=UTC)
+        return max(0.0, (now - last).total_seconds() / 60.0)
+
+    def _has_saved_turns_harness(self) -> bool:
+        return (
+            self.agent_profile == "head"
+            and self.context_policy is not None
+            and self.saved_turns_provider is not None
+        )
+
+    def context_composition(self) -> ContextComposition:
+        """Last request's input metrics and a composition estimate of local context."""
         tools = self._tools_by_api_type.get(self._api_type)
-        overhead = [{"content": tools}] if tools else []
         # Local replay already carries its runtime context in a developer item.
         scope = getattr(self.llm, "replay_scope", None) if self.uses_local_responses_replay else None
-        if scope is None or directive_text(self.messages, scope) is None:
-            overhead.append({"content": self._runtime_context()})
+        extra_runtime = (
+            self._runtime_context()
+            if scope is None or directive_text(self.messages, scope) is None
+            else None
+        )
+        if self.context_policy is not None:
+            composition = compose_context(
+                self.messages,
+                self.context_policy,
+                tools=tools,
+                system_prompt=extra_runtime,
+                model_context_limit=self._model_context_limit(),
+                usage=self._context_request_usage,
+            )
+            if self.has_provider_managed_context or self._pending_native_tool_calls:
+                return replace(composition, reclaimable_tokens=0)
+            return composition
+
+        total, cached, uncached = input_token_counts(self._context_request_usage)
+        overhead = [{"content": tools}] if tools else []
+        if extra_runtime:
+            overhead.append({"content": extra_runtime})
         overhead_tokens = estimate_tokens(overhead)
         reclaimable = 0
         if not self.has_provider_managed_context and not self._pending_native_tool_calls:
@@ -368,6 +441,101 @@ class Agent:
             measured_cached_tokens=cached,
             measured_uncached_tokens=uncached,
         )
+
+    def _request_memory_summary(self, prompt: str) -> str:
+        reply = self._request_compaction_summary([{"role": "user", "content": prompt}])
+        return reply.content if isinstance(reply, LLMResponse) else str(reply)
+
+    def rebase_context(
+        self,
+        *,
+        manual: bool = False,
+        saved_turns: Sequence[dict] | None = None,
+        allow_llm_summarize: bool = True,
+        idle_minutes: float | None = None,
+    ) -> RebaseDecision:
+        """Evaluate and, if triggered, execute a Stateful Elastic Context Rebase.
+
+        Rebases only local model context (never visible UI chat messages).
+        """
+        policy = self.context_policy or ContextPolicy()
+        composition = self.context_composition()
+        unresolved = bool(self._pending_native_tool_calls) or self.has_provider_managed_context
+        decision = choose_rebase_action(
+            composition,
+            policy,
+            has_unresolved_tool_exchange=unresolved,
+            manual_rebase=manual,
+            idle_minutes=self._idle_minutes() if idle_minutes is None else idle_minutes,
+            model_context_limit=composition.model_context_limit,
+        )
+        if decision.action in ("append", "preserve_protocol"):
+            return decision
+
+        turns = (
+            list(saved_turns)
+            if saved_turns is not None
+            else (self.saved_turns_provider() if self.saved_turns_provider is not None else [])
+        )
+        if not turns and not manual:
+            return RebaseDecision("append", "none", composition)
+
+        split_point = select_dialogue_split(turns, policy)
+        summarize_fn = (
+            self._request_memory_summary
+            if allow_llm_summarize and self._api_type != "responses"
+            else None
+        )
+        updated_memory = consolidate_session_memory(
+            self.session_memory,
+            turns,
+            split_point,
+            summarize_fn=summarize_fn,
+            policy=policy,
+        )
+        if updated_memory != self.session_memory and self.on_session_memory_updated is not None:
+            self.on_session_memory_updated(updated_memory)
+        self.session_memory = updated_memory
+
+        before = composition.effective_total_tokens
+        rebuilt = build_rebased_context(
+            turns,
+            updated_memory,
+            policy,
+            decision=decision,
+            live_messages=self.messages,
+        )
+        if self.on_compaction is not None:
+            self.on_compaction(rebuilt)
+        self.messages[:] = rebuilt
+        if not self.uses_local_responses_replay:
+            reset_conversation = getattr(self.llm, "reset_conversation", None)
+            if callable(reset_conversation):
+                reset_conversation()
+        self._compacted_usage = getattr(self.llm, "last_usage", None)
+        self._compaction_pending = True
+        self._context_request_usage = None
+        after = self.context_composition().estimated_total_tokens
+        saved = max(0, before - after)
+        if self.on_context_rebased is not None:
+            self.on_context_rebased(decision.reason, saved)
+        self._tool(
+            f"{CONTEXT_COMPACTION_PREFIX}rebased ({decision.reason}; "
+            f"~{saved:,} tokens freed, {len(updated_memory.chapters)} chapter(s))."
+        )
+        return decision
+
+    def _maybe_auto_rebase(self) -> bool:
+        if not self._has_saved_turns_harness():
+            return False
+        if self.has_provider_managed_context or self._pending_native_tool_calls:
+            return False
+        try:
+            decision = self.rebase_context(manual=False)
+            return decision.action not in ("append", "preserve_protocol")
+        except Exception as error:  # noqa: BLE001 - best-effort rebase must never block chat.
+            self._error(f"Automatic context rebase failed and was skipped: {type(error).__name__}")
+            return False
 
     def compact_context(self, *, force: bool = False) -> CompactionResult | None:
         """Between turns, mask old tool output and, if needed, summarize older turns."""
@@ -414,12 +582,49 @@ class Agent:
         self._tool(f"{CONTEXT_COMPACTION_PREFIX}{result.notice()}")
 
     def _compact_mid_turn(self, batch_start: int) -> None:
-        """Mask only completed, earlier batches. Never collapse an active turn."""
-        settings = self.compaction_settings
-        if settings is None or self.has_provider_managed_context or self._pending_native_tool_calls:
+        """Apply model-aware runaway brake (or legacy mid-turn mask on synthetic runs)."""
+        if self.has_provider_managed_context or self._pending_native_tool_calls:
             return
+        reported = self._compaction_input_tokens(getattr(self.llm, "last_usage", None))
+        if self.agent_profile == "head" and self.context_policy is not None:
+            try:
+                trunc = truncate_runaway_turn(
+                    self.messages,
+                    self.context_policy,
+                    model_context_limit=self._model_context_limit(),
+                    tools=self._tools_by_api_type.get(self._api_type),
+                    measured_input_tokens=reported,
+                )
+                if trunc.dropped_steps:
+                    if self.on_compaction is not None:
+                        self.on_compaction(trunc.messages)
+                    self.messages[:] = trunc.messages
+                    self._compacted_usage = getattr(self.llm, "last_usage", None)
+                    self._compaction_pending = True
+                    self._context_request_usage = None
+                    if self.on_context_rebased is not None:
+                        self.on_context_rebased("model_limit", trunc.saved_tokens)
+                    self._tool(
+                        f"{CONTEXT_COMPACTION_PREFIX}dropped {trunc.dropped_steps} oldest tool step(s) "
+                        f"in runaway turn (~{trunc.saved_tokens:,} tokens freed)."
+                    )
+                    return
+            except Exception as error:  # noqa: BLE001 - best-effort brake.
+                self._error(f"Mid-turn runaway brake failed and was skipped: {type(error).__name__}")
+
+        settings = self.compaction_settings
+        if settings is None:
+            return
+        # When the Stateful Elastic Harness owns a live session with saved turns,
+        # avoid legacy turn-by-turn masking mid-turn unless a test explicitly set a low trigger.
+        if self._has_saved_turns_harness() and self.saved_turns_provider is not None:
+            try:
+                has_saved = bool(self.saved_turns_provider())
+            except Exception:  # noqa: BLE001
+                has_saved = False
+            if has_saved and settings.trigger_tokens >= self.context_policy.warm_soft_threshold_tokens:
+                return
         try:
-            reported = self._compaction_input_tokens(getattr(self.llm, "last_usage", None))
             if max(estimate_tokens(self.messages), reported or 0) <= settings.trigger_tokens:
                 return
             result = mask_tool_results(self.messages, batch_start, settings.min_result_chars)
@@ -528,7 +733,7 @@ class Agent:
     def _native_tool_outputs(pairs: list[tuple[BatchToolRecord, NativeToolCall]]) -> list[NativeToolOutput]:
         outputs: list[NativeToolOutput] = []
         for r, tc in pairs:
-            out = execution_output(r.status, r.observation, r.error)
+            out = execution_output(r.status, r.observation, getattr(r, "error", None))
             outputs.append(NativeToolOutput(call_id=tc.id, output=out, is_error=r.status != "success"))
         return outputs
 
@@ -801,6 +1006,7 @@ class Agent:
     def step(self, user_input: str) -> str:
         """Consume next-turn authority and revoke it on every exit path."""
         gate = getattr(self.state, "privileged_turn", None)
+        self._auto_rebased_this_turn = self._maybe_auto_rebase()
         boundary = len(self.messages) if self.uses_local_responses_replay else None
         completed = False
         try:
@@ -810,8 +1016,11 @@ class Agent:
                 with gate.turn(self.agent_profile):
                     reply = self._step(user_input)
             completed = not reply.startswith("Error:")
+            if completed:
+                self.last_activity_at = self._clock()
             return reply
         finally:
+            self._auto_rebased_this_turn = False
             if boundary is not None and not completed:
                 # Keep staged SQLite evidence, but do not replay a partial turn.
                 del self.messages[boundary:]
@@ -849,10 +1058,19 @@ class Agent:
         or the step limit is reached.
         """
         self._debug(f"USER INPUT: {user_input}")
-        try:
-            self.compact_context()
-        except Exception as error:  # noqa: BLE001 - best-effort compaction.
-            self._error(f"Context compaction failed and was skipped: {type(error).__name__}")
+        use_legacy_auto = True
+        if getattr(self, "_auto_rebased_this_turn", False):
+            use_legacy_auto = False
+        elif self._has_saved_turns_harness() and self.saved_turns_provider is not None:
+            try:
+                use_legacy_auto = not bool(self.saved_turns_provider())
+            except Exception:  # noqa: BLE001
+                use_legacy_auto = True
+        if use_legacy_auto:
+            try:
+                self.compact_context()
+            except Exception as error:  # noqa: BLE001 - best-effort compaction.
+                self._error(f"Context compaction failed and was skipped: {type(error).__name__}")
         responses_client = cast(_LocalResponsesClient, self.llm) if self.uses_local_responses_replay else None
         local_responses = responses_client is not None
         if responses_client is not None:

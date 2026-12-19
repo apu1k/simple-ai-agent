@@ -45,11 +45,13 @@ def test_load_chat_restores_latest_32_turns_to_ui_and_agent(chat_history, tmp_pa
             assert app.state.chat_session_id == session.session_id
             assert app._messages[:-1] == expected
             assert app._messages[-1] == ("System", f"Loaded chat session: {session.session_id}")
-            assert agent.messages[0]["role"] == "system"
-            assert agent.messages[1:] == [
+            expected_messages = [
                 {"role": "user" if role == "You" else "assistant", "content": text}
                 for role, text in expected
             ]
+            assert agent.messages[0]["role"] == "system"
+            assert agent.messages[-len(expected_messages):] == expected_messages
+            assert len(agent.messages) > len(expected_messages) + 1
             assert app._mode == "chat"
 
     try:
@@ -84,10 +86,12 @@ def test_reload_context_command_replaces_both_clients_with_clean_last_32_turns(c
                 assert first._messages[:-1] == second._messages[:-1] == expected
                 assert first._messages[-1] == second._messages[-1]
                 assert first._messages[-1][1].startswith("Reloaded clean context: 32 saved turns")
-                assert agent.messages[1:] == [
+                expected_messages = [
                     {"role": "user" if role == "You" else "assistant", "content": text}
                     for role, text in expected
                 ]
+                assert agent.messages[-len(expected_messages):] == expected_messages
+                assert len(agent.messages) > len(expected_messages) + 1
                 assert runtime.state.chat_session_id == session.session_id
                 assert store.list_sessions()[0].turn_count == 40
 

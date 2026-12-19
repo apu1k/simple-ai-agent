@@ -15,10 +15,15 @@ from core.agent import Agent
 from core.context_compaction import estimate_tokens
 from core.context_harness import (
     ContextComposition,
+    ContextPolicy,
     ContextTelemetrySnapshot,
+    RebaseDecision,
     RebaseReason,
+    SessionMemorySnapshot,
 )
+from core.context_rebase import build_rebased_context, select_dialogue_split
 from core.context_telemetry import build_context_telemetry
+from core.working_state import consolidate_session_memory
 from core.tool_artifacts import is_internal_tool_artifact
 from core.tool_progress import (
     PRIVILEGED_APPROVAL_PREFIX,
@@ -229,6 +234,11 @@ class AgentRuntime:
                 )
                 if isinstance(self._agent, Agent):
                     self._agent.on_context_rebased = self._record_context_rebase
+                    if self._agent.agent_profile == "head":
+                        self._agent.context_policy = ContextPolicy()
+                        self._agent.saved_turns_provider = self._load_active_saved_turns
+                        self._agent.on_session_memory_updated = self._save_active_session_memory
+                        self._sync_agent_session_memory()
                 self._refresh_context_telemetry()
                 if getattr(self._agent, "agent_profile", "head") == "head":
                     self._agent.on_uncompacted_turn = self.head_safety.on_head_turn
@@ -388,6 +398,9 @@ class AgentRuntime:
             self._require_idle()
             self.initialize()
             identity = start_new_chat(self.state, title=title)
+            if isinstance(self._agent, Agent):
+                self._agent.session_memory = SessionMemorySnapshot()
+                self._agent.last_activity_at = None
             self._reset_agent()
             self._replace_messages([])
             self._message("System", f"Started new chat session: {identity}")
@@ -430,36 +443,38 @@ class AgentRuntime:
             self._message("System", f"Context compacted: ~{result.saved_tokens:,} tokens freed.")
 
     def reload_context(self) -> None:
-        """Replay saved final turns in a fresh provider chain, not a new local chat."""
+        """Replay saved final turns + session memory in a fresh provider chain, not a new local chat."""
         with self._condition:
             self._require_idle()
             if not self.state.chat_session_id:
                 raise ValueError("No active chat session to reload. Start or load a chat first.")
-            turns = self.state.chat_store.load_original_turns(
-                self.state.chat_session_id, limit=DEFAULT_CHAT_TURN_LIMIT,
+            all_turns = self.state.chat_store.load_original_turns(
+                self.state.chat_session_id, limit=0,
             )
             self.initialize()
-            self._restore_saved_turns(turns, reason="manual")
-            self._message("System", f"Reloaded clean context: {len(turns)} saved turns, without tool exchanges.")
+            restored_count, chapter_count = self._restore_saved_turns(all_turns, reason="manual")
+            suffix = f", plus {chapter_count} continuity chapter(s)" if chapter_count else ""
+            self._message(
+                "System",
+                f"Reloaded clean context: {restored_count} saved turns{suffix}, without tool exchanges.",
+            )
 
     def load_chat(self, session_id: str) -> None:
         with self._condition:
             self._require_idle()
             if not any(s.session_id == session_id for s in self.state.chat_store.list_sessions(limit=0)):
                 raise ValueError("Unknown chat session")
-            turns = self.state.chat_store.load_original_turns(
-                session_id, limit=DEFAULT_CHAT_TURN_LIMIT,
-            )
+            all_turns = self.state.chat_store.load_original_turns(session_id, limit=0)
             self.initialize()
             warnings: list[str] = []
-            latest = turns[-1].get("state", {}) if turns else {}
+            latest = all_turns[-1].get("state", {}) if all_turns else {}
             if isinstance(latest, dict) and latest.get("provider_key") and latest.get("model"):
                 try:
                     self.switch_model(str(latest["provider_key"]), str(latest["model"]))
                 except Exception as error:  # noqa: BLE001
                     warnings.append(f"Failed to restore provider/model from chat state: {error}")
             self.state.chat_session_id = session_id
-            self._restore_saved_turns(turns, reason="chat_load")
+            self._restore_saved_turns(all_turns, reason="chat_load")
             for warning in warnings:
                 self._message("Error", warning)
             self._message("System", f"Loaded chat session: {session_id}")
@@ -701,11 +716,53 @@ class AgentRuntime:
             )
             self._context_rebase_recent = reason not in {"manual", "chat_load"} and saved_tokens > 0
 
-    def _restore_saved_turns(self, turns: list[dict], *, reason: RebaseReason) -> None:
+    def _load_active_saved_turns(self) -> list[dict]:
+        session_id = self.state.chat_session_id
+        if not session_id:
+            return []
+        return self.state.chat_store.load_original_turns(session_id, limit=0)
+
+    def _save_active_session_memory(self, snapshot: SessionMemorySnapshot) -> None:
+        session_id = self.state.chat_session_id
+        if not session_id:
+            return
+        self.state.chat_store.save_session_memory(session_id, snapshot)
+
+    def _sync_agent_session_memory(self) -> None:
+        if not isinstance(self._agent, Agent):
+            return
+        session_id = self.state.chat_session_id
+        if not session_id:
+            self._agent.session_memory = SessionMemorySnapshot()
+            self._agent.last_activity_at = None
+            return
+        self._agent.session_memory = self.state.chat_store.load_session_memory(session_id)
+        self._agent.last_activity_at = self.state.chat_store.latest_turn_timestamp(session_id)
+
+    def _restore_saved_turns(self, all_turns: list[dict], *, reason: RebaseReason) -> tuple[int, int]:
         assert self._agent is not None
         before = estimate_tokens(self._agent.messages) if reason == "manual" else 0
+        policy = getattr(self._agent, "context_policy", None) or ContextPolicy()
+        session_id = self.state.chat_session_id
+        memory = (
+            self.state.chat_store.load_session_memory(session_id)
+            if session_id
+            else SessionMemorySnapshot()
+        )
+        split_point = select_dialogue_split(all_turns, policy)
+        if split_point > 0:
+            # Deterministic consolidation keeps \reload_context and \history fast and $0.
+            updated_memory = consolidate_session_memory(
+                memory, all_turns, split_point, summarize_fn=None, policy=policy,
+            )
+            if updated_memory != memory:
+                memory = updated_memory
+                if session_id:
+                    self.state.chat_store.save_session_memory(session_id, memory)
+
+        visible_turns = all_turns[split_point:]
         messages: list[tuple[str, str]] = []
-        for turn in turns:
+        for turn in visible_turns:
             messages.extend((
                 ("You", str(turn.get("user", ""))),
                 ("AI", str(turn.get("assistant_final", ""))),
@@ -714,14 +771,24 @@ class AgentRuntime:
         # carry an old response chain (and its hidden tool context) into replay.
         self._reset_agent()
         assert self._agent is not None
-        self._agent.messages.extend(
-            {"role": "user" if role == "You" else "assistant", "content": text}
-            for role, text in messages
+        if isinstance(self._agent, Agent):
+            self._agent.session_memory = memory
+            self._agent.last_activity_at = (
+                self.state.chat_store.latest_turn_timestamp(session_id) if session_id else None
+            )
+        rebuilt = build_rebased_context(
+            all_turns,
+            memory,
+            policy,
+            decision=RebaseDecision("rebase_clean", reason, ContextComposition()),
+            system_messages=self._agent.messages[:1],
         )
+        self._agent.messages[:] = rebuilt
         saved = before - estimate_tokens(self._agent.messages) if reason == "manual" else 0
         self._record_context_rebase(reason, saved)
         self._capture_context()
         self._replace_messages(messages)
+        return len(visible_turns), len(memory.chapters)
 
     def _reset_agent(self) -> None:
         assert self._agent is not None

@@ -70,7 +70,13 @@ def test_reload_rebuilds_only_saved_final_turns_and_preserves_local_state(real_r
         for role, text in (("user", f"u{index}"), ("assistant", f"a{index}"))
     ]
     assert agent.messages[0]["role"] == "system"
-    assert agent.messages[1:] == expected
+    if turn_count > 32:
+        assert agent.messages[-len(expected):] == expected
+        memory_prefix = agent.messages[1:-len(expected)]
+        assert len(memory_prefix) >= 1
+        assert all(m["role"] == "user" for m in memory_prefix)
+    else:
+        assert agent.messages[1:] == expected
     assert agent._pending_native_tool_calls is None
     llm.reset_conversation.assert_called_once_with()
     assert runtime.state.chat_session_id == session
@@ -167,11 +173,13 @@ def test_reload_responses_starts_fresh_chain_then_continues_only_the_new_chain(t
         request = calls[2]
         assert "previous_response_id" not in request
         assert "prompt_cache_key" not in request
-        assert request["input"] == [
+        expected_tail = [
             {"role": role, "content": text}
             for index in range(9, 41)
             for role, text in (("user", f"u{index}"), ("assistant", f"a{index}"))
         ] + [{"role": "user", "content": "after reload"}]
+        assert request["input"][-len(expected_tail):] == expected_tail
+        assert len(request["input"]) > len(expected_tail)
         runtime.submit("continue new chain")
         assert runtime.wait_for_idle(2)
         assert runtime.snapshot().run.status == "completed"

@@ -23,7 +23,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from config.settings import PROJECT_ROOT
+from core.context_harness import SessionMemorySnapshot
 from core.tool_artifacts import is_internal_tool_artifact
+from core.working_state import (
+    load_session_memory as _load_session_memory_file,
+    save_session_memory as _save_session_memory_file,
+)
 
 if TYPE_CHECKING:
     from runtime.state import AgentState
@@ -33,6 +38,7 @@ CHAT_HISTORY_DIR = PROJECT_ROOT / ".agent_chat_history"
 SESSIONS_FILE = "sessions.jsonl"
 ORIGINAL_TURNS_FILE = "turns_original.jsonl"
 WORKING_TURNS_FILE = "turns_working.jsonl"
+SESSION_MEMORY_DIR = "session_memory"
 DEFAULT_CHAT_TURN_LIMIT = 32
 
 _LOGGER = logging.getLogger(__name__)
@@ -256,6 +262,47 @@ class ChatStore:
                 if isinstance(value, dict):
                     records.append(value)
         return records
+
+    def session_memory_path(self, session_id: str) -> Path:
+        """Return the durable JSON path for one session's Working State + chapters."""
+        cleaned = str(session_id or "").strip()
+        if not cleaned or Path(cleaned).name != cleaned or cleaned in {".", ".."}:
+            raise ValueError(f"Invalid session_id for session memory: {session_id!r}")
+        return self.root / SESSION_MEMORY_DIR / f"{cleaned}.json"
+
+    def load_session_memory(self, session_id: str) -> SessionMemorySnapshot:
+        """Load persisted Working State and continuity chapters, or an empty snapshot."""
+        if not session_id:
+            return SessionMemorySnapshot()
+        try:
+            path = self.session_memory_path(session_id)
+        except ValueError:
+            return SessionMemorySnapshot()
+        return _load_session_memory_file(path)
+
+    def save_session_memory(self, session_id: str, snapshot: SessionMemorySnapshot) -> None:
+        """Atomically persist Working State and continuity chapters for a session."""
+        path = self.session_memory_path(session_id)
+        with self._lock:
+            _save_session_memory_file(path, snapshot)
+
+    def latest_turn_timestamp(self, session_id: str) -> datetime | None:
+        """Return the UTC timestamp of the newest saved turn for a session, if any."""
+        if not session_id:
+            return None
+        turns = self.load_original_turns(session_id, limit=1)
+        if not turns:
+            return None
+        raw = turns[-1].get("created_at")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
 
 
 def ensure_chat_session(state: "AgentState") -> str:

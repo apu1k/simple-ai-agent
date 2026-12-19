@@ -261,7 +261,12 @@ def _usage_counts(usage: Any) -> tuple[int | None, int | None]:
     read, write = get("cache_read_input_tokens"), get("cache_creation_input_tokens")
     if total is not None and (read is not None or write is not None):
         return total + (read or 0) + (write or 0), read or 0  # Anthropic cache writes are not hits.
-    cached = get("cached_content_token_count", "cachedContentTokenCount")
+    cached = get(
+        "cached_content_token_count",
+        "cachedContentTokenCount",
+        "cached_input_tokens",
+        "cached_tokens",
+    )
     if cached is None:
         details = _field(usage, "input_tokens_details") or _field(usage, "prompt_tokens_details")
         cached = _nonnegative_int(_field(details, "cached_tokens"))
