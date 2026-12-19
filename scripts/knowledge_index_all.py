@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import json
 import sys
+import time
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +12,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.knowledge_index_capabilities import build_capability_index_preview
-from scripts.knowledge_index_chat_history import count_chat_history_preview
+from scripts.knowledge_index_chat_history import (
+    BULK_QDRANT_MIN_TIMEOUT_SECONDS,
+    count_chat_history_preview,
+    format_index_progress,
+)
 from scripts.knowledge_index_long_term_memory import count_long_term_memory_preview
 from tools.knowledge.config import DEFAULT_KNOWLEDGE_CONFIG_PATH, load_knowledge_config
 from tools.knowledge.embeddings import create_embedding_model
@@ -54,28 +60,34 @@ def write_all_indexes(
 ) -> dict[str, int]:
     """Write all local knowledge indexes to Qdrant and return indexed counts."""
     config = load_knowledge_config(config_path).qdrant
-    embedding_model = create_embedding_model(config)
-    client = create_qdrant_client(config)
+    bulk_config = replace(
+        config,
+        timeout_seconds=max(config.timeout_seconds, BULK_QDRANT_MIN_TIMEOUT_SECONDS),
+    )
+    embedding_model = create_embedding_model(bulk_config)
+    client = create_qdrant_client(bulk_config)
 
     capabilities = load_capability_definitions(capabilities_dir)
-    ensure_capability_router_collection(client, config)
+    ensure_capability_router_collection(client, bulk_config)
     print("Indexing capability router...", file=sys.stderr, flush=True)
     capability_count = index_capability_router(
         client=client,
-        config=config,
+        config=bulk_config,
         capabilities=capabilities,
         embedding_model=embedding_model,
     )
     print(f"Indexed capability router: {capability_count}", file=sys.stderr, flush=True)
 
-    print("Indexing chat history...", file=sys.stderr, flush=True)
+    chat_total = int(count_chat_history_preview(chat_history_dir)["record_count"])
+    print(f"Indexing chat history ({chat_total} records)...", file=sys.stderr, flush=True)
+    chat_started = time.monotonic()
     chat_history_count = index_chat_history_collection(
         client=client,
-        config=config,
+        config=bulk_config,
         root=chat_history_dir,
         embedding_model=embedding_model,
         progress=lambda count: print(
-            f"Indexed chat history records: {count}",
+            format_index_progress(count, chat_total, time.monotonic() - chat_started),
             file=sys.stderr,
             flush=True,
         ),
@@ -85,7 +97,7 @@ def write_all_indexes(
     print("Indexing long-term memory...", file=sys.stderr, flush=True)
     long_term_memory_count = index_long_term_memory_collection(
         client=client,
-        config=config,
+        config=bulk_config,
         path=memory_path,
         embedding_model=embedding_model,
         progress=lambda count: print(

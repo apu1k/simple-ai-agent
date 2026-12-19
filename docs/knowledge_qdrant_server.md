@@ -70,8 +70,4 @@ The compose file binds Qdrant to `127.0.0.1` only. Do not expose Qdrant directly
 docker compose -f docker-compose.qdrant.yml down
 ```
 
-Data remains under:
-
-```text
-runtime/knowledge/qdrant_server/
-```
+Data remains persisted in the Docker named volume `qdrant_storage` (stored on native Linux storage inside WSL2/Docker rather than a Windows host bind-mount to avoid mmap payload corruption on restarts).

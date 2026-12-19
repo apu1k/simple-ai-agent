@@ -3,10 +3,19 @@ services:
     image: qdrant/qdrant:latest
     container_name: ai-agent-qdrant
     restart: unless-stopped
+    environment:
+      # Keep payloads in memory rather than mmap Gridstore segments so Windows
+      # Docker restarts do not corrupt payload offsets (OffsetZero panics).
+      - QDRANT__STORAGE__ON_DISK_PAYLOAD=false
     ports:
       # Bind to localhost only. Your Textual/Caddy/Tailscale setup should not
       # expose Qdrant directly unless you intentionally add authentication/proxying.
       - "127.0.0.1:6333:6333"
       - "127.0.0.1:6334:6334"
     volumes:
-      - ./runtime/knowledge/qdrant_server:/qdrant/storage
+      # Use a Docker named volume (native Linux ext4 inside WSL2) instead of a
+      # Windows host bind-mount to avoid NTFS/9p mmap segment corruption.
+      - qdrant_storage:/qdrant/storage
+
+volumes:
+  qdrant_storage:

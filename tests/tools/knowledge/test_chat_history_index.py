@@ -147,6 +147,18 @@ def test_build_chat_history_points_uses_evidence_collection_payload(tmp_path):
     assert "Capability:" not in point["payload"]["content"]
 
 
+def test_chat_history_point_id_normalizes_relative_and_absolute_paths(tmp_path, monkeypatch):
+    chat_dir = tmp_path / ".agent_chat_history"
+    path = write_chat_turn(chat_dir)
+    monkeypatch.chdir(tmp_path)
+
+    rel_id = chat_history_point_id(".agent_chat_history\\turns_original.jsonl", 1)
+    posix_rel_id = chat_history_point_id(".agent_chat_history/turns_original.jsonl", 1)
+    abs_id = chat_history_point_id(str(path.resolve()), 1)
+
+    assert rel_id == posix_rel_id == abs_id
+
+
 def test_chat_history_payload_preserves_source_metadata():
     record = {
         "path": "history.jsonl",

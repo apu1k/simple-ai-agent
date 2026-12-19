@@ -94,3 +94,76 @@ def test_chat_history_index_script_write_qdrant_is_opt_in(tmp_path, monkeypatch)
 
     assert return_code == 0
     assert called is False
+
+
+def test_chat_history_index_script_reports_progress_and_uses_bulk_timeout(
+    tmp_path, monkeypatch, capsys
+):
+    from tools.knowledge.config import (
+        KnowledgeConfig,
+        QdrantConfig,
+        QdrantDataCollectionConfig,
+    )
+    from tools.knowledge.embeddings.hashing import HashingEmbeddingModel
+
+    module = load_index_script_module()
+    chat_history_dir = tmp_path / ".agent_chat_history"
+    output_path = tmp_path / "chat_history.json"
+    write_chat_turn(chat_history_dir)
+
+    seen_timeouts: list[float] = []
+
+    class FakeClient:
+        def collection_exists(self, collection_name):
+            return True
+
+        def upsert(self, collection_name, points):
+            pass
+
+    qdrant_cfg = QdrantConfig(
+        enabled=True,
+        mode="http",
+        timeout_seconds=2.0,
+        vector_size=8,
+        data_collections={
+            "chat_history": QdrantDataCollectionConfig(
+                key="chat_history",
+                collection="agent_chat_history",
+                description="Complete chat history.",
+                sensitivity="personal",
+                source_type="chats",
+            )
+        },
+    )
+
+    monkeypatch.setattr(
+        module,
+        "load_knowledge_config",
+        lambda _path: KnowledgeConfig(qdrant=qdrant_cfg),
+    )
+    monkeypatch.setattr(
+        module,
+        "create_embedding_model",
+        lambda _cfg: HashingEmbeddingModel(dimensions=8),
+    )
+
+    def fake_create_client(cfg):
+        seen_timeouts.append(cfg.timeout_seconds)
+        return FakeClient()
+
+    monkeypatch.setattr(module, "create_qdrant_client", fake_create_client)
+
+    return_code = module.main(
+        [
+            "--chat-history-dir",
+            str(chat_history_dir),
+            "--output",
+            str(output_path),
+            "--write-qdrant",
+        ]
+    )
+
+    assert return_code == 0
+    assert seen_timeouts == [30.0]
+    stderr = capsys.readouterr().err
+    assert "Indexed 1 / 1 chat-history records (100.0%" in stderr

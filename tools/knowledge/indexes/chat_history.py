@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
@@ -15,7 +16,7 @@ from tools.knowledge.stores.qdrant import QdrantUnavailableError
 
 CHAT_HISTORY_SCHEMA_VERSION = 1
 DEFAULT_CHAT_HISTORY_SOURCE_KEY = "chat_history"
-BATCH_SIZE = 128
+BATCH_SIZE = 32
 CHAT_TURN_FILE_PREFIX = "turns_"
 CHAT_TURN_FILE_SUFFIX = ".jsonl"
 
@@ -101,9 +102,23 @@ def find_chat_history_turn(
     return None
 
 
+def _normalize_chat_history_path(path: str | Path) -> str:
+    """Normalize relative/absolute chat-history paths so CLI and live indexing share IDs."""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    candidate = Path(raw)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        resolved = candidate
+    return os.path.normcase(str(resolved)).replace("\\", "/")
+
+
 def chat_history_point_id(path: str, line: int) -> str:
     """Return a stable Qdrant-compatible UUID for one chat-history record."""
-    return str(uuid5(NAMESPACE_URL, f"ai-agent:knowledge:chat-history:{path}:{line}"))
+    normalized_path = _normalize_chat_history_path(path)
+    return str(uuid5(NAMESPACE_URL, f"ai-agent:knowledge:chat-history:{normalized_path}:{line}"))
 
 
 def chat_history_payload(
