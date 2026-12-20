@@ -12,8 +12,23 @@ from pathlib import Path
 from typing import IO, Any
 
 from night_shifts.gate_b_files import open_directory
-from night_shifts.gate_b_preview import _build_preview, _hash_stream, build_preview, canonical, sha256
-from night_shifts.gate_b_profile import OID, PreviewError, Profile, Source, collisions_key, load_profile, portable
+from night_shifts.gate_b_preview import (
+    _build_preview,
+    _hash_stream,
+    build_preview,
+    canonical,
+    sha256,
+)
+from night_shifts.gate_b_profile import (
+    OID,
+    PreviewError,
+    Profile,
+    Source,
+    collisions_key,
+    load_profile,
+    portable,
+)
+from night_shifts.git_checkout import resolve_git_checkout
 
 _MANIFEST = "manifest.json"
 _SEAL = "sealed.json"
@@ -206,9 +221,14 @@ def stage_workspace(profile: Profile, preview_path: Path, approved: str, destina
     portable(destination.parts[1:])
     with open_directory(destination.parent):
         for source in profile.sources:
-            with open_directory(source.path):
-                if any(parent.samefile(source.path) for parent in destination.parents):
+            with open_directory(source.path) as root:
+                if any(parent.samefile(root.path) for parent in destination.parents):
                     raise PreviewError("destination must not be inside a source directory")
+                if source.kind == "git":
+                    with resolve_git_checkout(root) as checkout:
+                        if any(parent.samefile(path) for parent in destination.parents
+                               for path in {checkout.git_dir, checkout.common_dir}):
+                            raise PreviewError("destination must not be inside a Git metadata directory")
         destination.mkdir(mode=0o700, exist_ok=False)
         try:
             with open_directory(destination):

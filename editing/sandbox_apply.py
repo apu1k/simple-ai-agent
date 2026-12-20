@@ -10,6 +10,7 @@ import sqlite3
 import unicodedata
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -26,10 +27,12 @@ from night_shifts.gate_b_profile import (
     collisions_key,
     parse_profile,
 )
+from night_shifts.git_checkout import GitCheckout, resolve_git_checkout
 from night_shifts.sandbox_merge import (
     MergeResult,
     SandboxApplyError,
     _at,
+    _evaluate_patch,
     _git,
     _parent,
     _path,
@@ -39,7 +42,6 @@ from night_shifts.sandbox_merge import (
     _stat,
     _validate_paths,
     format_conflict_report,
-    try_three_way_merge_patch,
 )
 from night_shifts.sandbox_queue import SandboxJob, SandboxQueue
 from night_shifts.sandbox_runner import default_queue_db_path
@@ -357,9 +359,9 @@ def _preflight(selections: list[_Selection], allow_overwrite: bool,
                     _verify_direct_preimage(root, source.name, path, expected)
             existing = _destinations(root, sel, allow_overwrite)
             if source.kind == 'git':
-                with root.child('.git'):
+                with resolve_git_checkout(root, error=SandboxApplyError) as checkout:
                     if sel.sections:
-                        merge = try_three_way_merge_patch(root.path, sel.patch, base_revision=sel.revision)
+                        merge = _evaluate_patch(root, checkout, sel.patch, base_revision=sel.revision)
                         if not merge.ok:
                             detail = merge.summary
                             if merge.conflicts:
@@ -376,7 +378,7 @@ def _preflight(selections: list[_Selection], allow_overwrite: bool,
                         if merge.used_three_way:
                             merges[source.name] = merge
                     if preview is not None and existing:
-                        _git_warnings(preview, sel, existing)
+                        _git_warnings(preview, sel, existing, checkout)
             if preview is not None:
                 _preview_source(preview, root, sel, existing, merge)
     return merges
@@ -394,12 +396,12 @@ def _verify_direct_preimage(root: Directory, source: str, path: str, expected: d
         raise SandboxApplyError(f'Host file changed since preview; re-preview: {key}')
 
 
-def _git_warnings(preview: _Preview, sel: _Selection, existing: dict[str, os.stat_result | None]) -> None:
-    root = sel.source.path
-    head = _git(root, 'rev-parse', '--verify', 'HEAD').decode('ascii').strip()
+def _git_warnings(preview: _Preview, sel: _Selection, existing: dict[str, os.stat_result | None],
+                  checkout: GitCheckout) -> None:
+    head = _git(checkout, 'rev-parse', '--verify', 'HEAD').decode('ascii').strip()
     if sel.revision and sel.revision != head:
         preview.warnings.append(f'{sel.source.name}: HEAD moved from {sel.revision} to {head}.')
-    changed = _git(root, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all',
+    changed = _git(checkout, 'status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all',
                    '--ignore-submodules=all')
     # On Windows and case-insensitive filesystems porcelain may use a different
     # spelling for the same file. Match conservatively using portable keys.
@@ -522,7 +524,8 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
         # checkout can otherwise replace its attributes after git apply --check.
         for sel in selections:
             if sel.sections:
-                with open_directory(sel.source.path, allow_dir_writes=True) as root, root.child('.git'):
+                with (open_directory(sel.source.path, allow_dir_writes=True) as root,
+                      resolve_git_checkout(root, error=SandboxApplyError) as checkout):
                     _destinations(root, sel, plan.allow_overwrite)
                     merge = merges.get(sel.source.name)
                     patch = sel.patch
@@ -533,7 +536,7 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
                                 raise SandboxApplyError(f'Host file changed during approval: {path}')
                     if patch:
                         started = True
-                        _git(root.path, 'apply', '--whitespace=nowarn', '-', patch=patch)
+                        _git(checkout, 'apply', '--whitespace=nowarn', '-', patch=patch)
                     if merge is not None:
                         for path, data in merge.merged_files.items():
                             if data != merge._preimages[path]:
@@ -542,14 +545,18 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
         for sel in selections:
             if not (sel.sections or sel.writes or sel.deletes):
                 continue
-            with open_directory(sel.source.path, allow_dir_writes=True) as root:
-                for path in (*sel.writes, *sel.deletes):
-                    _verify_direct_preimage(root, sel.source.name, path, plan.host_preimages)
-                    started = True
-                    if path in sel.writes:
-                        _write(root, path, sel.writes[path], overwrite=plan.host_preimages[f'{sel.source.name}:{path}'] is not None)
-                    else:
-                        _delete(root, path)
+            if sel.writes or sel.deletes:
+                with ExitStack() as stack:
+                    root = stack.enter_context(open_directory(sel.source.path, allow_dir_writes=True))
+                    if sel.source.kind == 'git':
+                        stack.enter_context(resolve_git_checkout(root, error=SandboxApplyError))
+                    for path in (*sel.writes, *sel.deletes):
+                        _verify_direct_preimage(root, sel.source.name, path, plan.host_preimages)
+                        started = True
+                        if path in sel.writes:
+                            _write(root, path, sel.writes[path], overwrite=plan.host_preimages[f'{sel.source.name}:{path}'] is not None)
+                        else:
+                            _delete(root, path)
             sources += 1
             files += sum(len(section.files) for section in sel.sections) + len(sel.writes) + len(sel.deletes)
     except Exception:  # noqa: BLE001 - any failure after writes start makes the outcome uncertain.

@@ -49,6 +49,8 @@ def portable(parts: tuple[str, ...]) -> str:
     if not parts or len(parts) > MAX_DEPTH or len(path.encode("utf-8", "surrogatepass")) > 1024:
         raise PreviewError(f"path is too deep or too long: {path!r}")
     for part in parts:
+        if part.casefold() == ".git":
+            raise PreviewError(f"reserved .git component in workspace path: {path!r}")
         if (not part or part in (".", "..") or part.endswith((".", " "))
                 or _DEVICE.fullmatch(part.split(".", 1)[0].rstrip().upper())
                 or len(part.encode("utf-8", "surrogatepass")) > 255
@@ -92,7 +94,8 @@ def _patterns(raw: object, *, allow_negation: bool = False) -> tuple[str, ...]:
         if not 1 <= len(pattern) <= 256 or "\\" in pattern:
             raise PreviewError("patterns must be nonempty strings with relative '/' separators")
         parts = pattern.split("/")
-        if (len(parts) > MAX_DEPTH or any(p in ("", ".", "..") or ("**" in p and p != "**") for p in parts)
+        if (len(parts) > MAX_DEPTH
+                or any(p.casefold() in ("", ".", "..", ".git") or ("**" in p and p != "**") for p in parts)
                 or any(unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in pattern)):
             raise PreviewError(f"invalid workspace pattern: {value!r}")
     return tuple(raw)

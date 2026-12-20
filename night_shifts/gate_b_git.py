@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Timer
@@ -13,6 +13,7 @@ from typing import IO
 
 from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_profile import OID, PreviewError, Source
+from night_shifts.git_checkout import GitCheckout, resolve_git_checkout
 
 
 def _git_exe() -> Path:
@@ -27,14 +28,14 @@ def _git_exe() -> Path:
 
 @dataclass(frozen=True)
 class GitTree:
-    git_dir: Path
+    checkout: GitCheckout
     exe: Path
     env: Mapping[str, str]
     revision: str
     upstream_tip: str | None
 
     def command(self, *args: str) -> list[str]:
-        return [str(self.exe), "--no-replace-objects", f"--git-dir={self.git_dir}",
+        return [str(self.exe), "--no-replace-objects", *self.checkout.git_args(),
                 "-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", *args]
 
     @contextmanager
@@ -93,24 +94,28 @@ def blob_size(writer: IO[bytes], reader: IO[bytes], oid: str) -> int:
 
 @contextmanager
 def open_git(source: Source) -> Iterator[GitTree]:
-    # Operator-owned, ordinary local Git checkout only. Linked worktrees and bare repos
-    # are not accepted. The local Git installation, config and object store are trusted.
-    git_dir = source.path / ".git"
-    with open_directory(git_dir):
+    # The local Git installation, config and object store are trusted.
+    with ExitStack() as stack:
+        try:
+            root = stack.enter_context(open_directory(source.path))
+        except OSError as exc:
+            raise PreviewError(f"cannot open Git checkout {str(source.path)!r}: {exc}") from exc
+        checkout = stack.enter_context(resolve_git_checkout(root))
         exe = _git_exe()
         env = {key: value for key, value in os.environ.items()
                if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}}
         env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                     "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
                     "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
-                    "GIT_GRAFT_FILE": os.devnull, "GIT_ALLOW_PROTOCOL": ""})
-        git = GitTree(git_dir, exe, env, "", None)
+                    "GIT_GRAFT_FILE": os.devnull, "GIT_ALLOW_PROTOCOL": "",
+                    "GIT_COMMON_DIR": str(checkout.common_dir)})
+        git = GitTree(checkout, exe, env, "", None)
 
         def run(*args: str) -> subprocess.CompletedProcess[bytes]:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             return subprocess.run(git.command(*args), cwd=exe.parent, env=env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, timeout=30, creationflags=flags)
+                                  stderr=subprocess.DEVNULL, timeout=30, creationflags=flags, check=False)
 
         def resolve(rev: str, *, peel: bool) -> str:
             result = run("rev-parse", "--verify", "--end-of-options", rev + ("^{commit}" if peel else ""))
@@ -132,4 +137,4 @@ def open_git(source: Source) -> Iterator[GitTree]:
             tip = resolve(source.upstream, peel=False)
             if run("merge-base", "--is-ancestor", revision, tip).returncode != 0:
                 raise PreviewError("commit is not proven reachable from the local upstream tip; fetch first or opt in")
-        yield GitTree(git_dir, exe, env, revision, tip)
+        yield GitTree(checkout, exe, env, revision, tip)

@@ -54,7 +54,7 @@ def _hash_stream(stream: IO[bytes], count: int, output: IO[bytes] | None = None)
 
 def _looks_sensitive(path: str) -> bool:
     name = path.rsplit("/", 1)[-1].casefold()
-    return (name in {".git", ".ssh", ".aws", ".netrc", "credentials", "credentials.json",
+    return (name in {".ssh", ".aws", ".netrc", "credentials", "credentials.json",
                      "apikey.txt", "secrets.json", "providers.toml"}
             or name.startswith((".env", "id_rsa", "id_ed25519"))
             or name.endswith((".key", ".pem", ".pfx", ".p12", ".kdbx")))
@@ -138,6 +138,8 @@ class _Scan:
         for name, is_dir in directory.entries():
             parts = (*prefix, name)
             self.budget.entry(parts)
+            if name.casefold() == ".git":
+                raise PreviewError("reserved .git path in folder source; use a Git source for a checkout")
             if self.exclude(parts):
                 continue
             if is_dir:

@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from night_shifts.gate_b_files import Directory, open_directory
 from night_shifts.gate_b_git import _git_exe
 from night_shifts.gate_b_profile import OID, PreviewError, collisions_key, portable
+from night_shifts.git_checkout import GitCheckout, resolve_git_checkout
 
 _HUNK = re.compile(rb'@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?')
 _C_ESCAPE = re.compile(rb'\\([0-3][0-7]{2}|["\\abfnrtv])')
@@ -325,20 +326,21 @@ _GIT_EOL_ALLOWLIST = {
 }
 
 
-def _git_eol_args(exe: Path, root: Path) -> list[str]:
+def _git_eol_args(exe: Path, repo: GitCheckout) -> list[str]:
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
                               'USERPROFILE', 'HOME', 'HOMEDRIVE', 'HOMEPATH', 'XDG_CONFIG_HOME',
                               'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_CONFIG_NOSYSTEM'}}
-    env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='')
+    env.update(GIT_OPTIONAL_LOCKS='0', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='',
+               GIT_COMMON_DIR=str(repo.common_dir))
     flags: list[str] = []
     for key, allowed in _GIT_EOL_ALLOWLIST.items():
         try:
             result = subprocess.run(
-                [str(exe), '--no-pager', f'--git-dir={root / ".git"}',
+                [str(exe), '--no-pager', *repo.git_args(),
                  '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
                  'config', '--get', key],
-                cwd=root, env=env, stdin=subprocess.DEVNULL,
+                cwd=repo.work_tree, env=env, stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=10,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
@@ -351,7 +353,7 @@ def _git_eol_args(exe: Path, root: Path) -> list[str]:
     return flags
 
 
-def _git_run(exe: Path, cwd: Path, *args: str, repo: Path | None = None,
+def _git_run(exe: Path, cwd: Path, *args: str, repo: GitCheckout | None = None,
              patch: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     env = {key: value for key, value in os.environ.items()
            if key.upper() in {'PATH', 'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR'}}
@@ -365,28 +367,29 @@ def _git_run(exe: Path, cwd: Path, *args: str, repo: Path | None = None,
                '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + os.devnull,
                '-c', 'core.protectNTFS=true', '-c', 'core.protectHFS=true', '-c', 'apply.ignoreWhitespace=no']
     if repo is not None:
-        command.extend((f'--git-dir={repo / ".git"}', f'--work-tree={repo}'))
+        command.extend(repo.git_args())
+        env['GIT_COMMON_DIR'] = str(repo.common_dir)
     return subprocess.run([*command, *args], cwd=cwd, env=env, input=patch,
                           stdin=subprocess.DEVNULL if patch is None else None,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, timeout=30,
                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
 
-def _git(root: Path, *args: str, patch: bytes | None = None, git_exe: Path | None = None) -> bytes:
+def _git(repo: GitCheckout, *args: str, patch: bytes | None = None, git_exe: Path | None = None) -> bytes:
     exe = git_exe or _git_exe()
-    eol_args = _git_eol_args(exe, root)
+    eol_args = _git_eol_args(exe, repo)
     try:
-        result = _git_run(exe, root, *eol_args, *args, repo=root, patch=patch)
+        result = _git_run(exe, repo.work_tree, *eol_args, *args, repo=repo, patch=patch)
     except subprocess.TimeoutExpired as exc:
-        raise SandboxApplyError(f'Git {args[0]} timed out for {root}') from exc
+        raise SandboxApplyError(f'Git {args[0]} timed out for {repo.work_tree}') from exc
     if result.returncode:
         action = 'apply --check' if '--check' in args else args[0]
-        raise SandboxApplyError(f'Git {action} failed for {root}; inspect the checkout for conflicts')
+        raise SandboxApplyError(f'Git {action} failed for {repo.work_tree}; inspect the checkout for conflicts')
     return result.stdout
 
 
 @contextmanager
-def _scratch(repo: Path) -> Iterator[Path]:
+def _scratch(repo: GitCheckout) -> Iterator[Path]:
     # In particular, a caller's TMPDIR must not cause preflight to create files
     # in the checkout. Passing dir explicitly also avoids tempfile's write probe.
     candidates = [os.environ.get(key) for key in ('TMPDIR', 'TEMP', 'TMP')]
@@ -398,7 +401,7 @@ def _scratch(repo: Path) -> Iterator[Path]:
     for candidate in filter(None, candidates):
         try:
             parent = Path(candidate).resolve(strict=True)
-            if parent.is_relative_to(repo):
+            if any(parent.is_relative_to(path) for path in (repo.work_tree, repo.git_dir, repo.common_dir)):
                 continue
             directory = TemporaryDirectory(prefix='sandbox-merge-', dir=parent)
         except (OSError, RuntimeError):
@@ -443,17 +446,17 @@ def _read_preimage(root: Directory, path: str) -> bytes:
     return data
 
 
-def _resolve_oid(exe: Path, repo: Path, revision: str) -> str | None:
-    result = _git_run(exe, repo, 'rev-parse', '--verify', '--end-of-options', revision, repo=repo)
+def _resolve_oid(exe: Path, repo: GitCheckout, revision: str) -> str | None:
+    result = _git_run(exe, repo.work_tree, 'rev-parse', '--verify', '--end-of-options', revision, repo=repo)
     oid = result.stdout.decode('ascii', errors='replace').strip()
     return oid if result.returncode == 0 and OID.fullmatch(oid) else None
 
 
-def _base_blob(exe: Path, repo: Path, section: _Section, commit: str | None) -> bytes:
+def _base_blob(exe: Path, repo: GitCheckout, section: _Section, commit: str | None) -> bytes:
     path = section.paths[0]
     oid = None
     if commit:
-        tree = _git_run(exe, repo, 'ls-tree', '-z', commit, '--', path, repo=repo)
+        tree = _git_run(exe, repo.work_tree, 'ls-tree', '-z', commit, '--', path, repo=repo)
         header, _, name = tree.stdout.partition(b'\t')
         fields = header.split()
         if tree.returncode == 0 and len(fields) == 3 and name == path.encode() + b'\0':
@@ -468,10 +471,10 @@ def _base_blob(exe: Path, repo: Path, section: _Section, commit: str | None) -> 
         oid = _resolve_oid(exe, repo, old_blob + '^{blob}')
     if not oid or not OID.fullmatch(oid):
         raise SandboxApplyError(f'Cannot merge {path}: patch base is unavailable locally')
-    size = _git_run(exe, repo, 'cat-file', '-s', oid, repo=repo)
+    size = _git_run(exe, repo.work_tree, 'cat-file', '-s', oid, repo=repo)
     if size.returncode or not size.stdout.strip().isdigit() or int(size.stdout) > _MAX_MERGE_BYTES:
         raise SandboxApplyError(f'Cannot merge {path}: patch base is unavailable or too large')
-    result = _git_run(exe, repo, 'cat-file', 'blob', oid, repo=repo)
+    result = _git_run(exe, repo.work_tree, 'cat-file', 'blob', oid, repo=repo)
     if result.returncode or len(result.stdout) != int(size.stdout):
         raise SandboxApplyError(f'Cannot merge {path}: could not read patch base')
     return result.stdout
@@ -523,7 +526,7 @@ def _apply_in_scratch(exe: Path, scratch: Path, section: _Section, preimage: byt
         return target.read_bytes()
 
 
-def _merge_edit(exe: Path, repo: Path, scratch: Path, section: _Section, ours: bytes,
+def _merge_edit(exe: Path, repo: GitCheckout, scratch: Path, section: _Section, ours: bytes,
                 commit: str | None) -> tuple[bytes | MergeConflict, str]:
     path = section.paths[0]
     base = _base_blob(exe, repo, section, commit)
@@ -561,60 +564,70 @@ def try_three_way_merge_patch(repo_root: Path, patch_bytes: bytes, *, base_revis
     non-overlapping creates/deletes/renames, mode changes, and binary patches.
     A failed result must never be applied, even if some of its paths merged.
     """
+    try:
+        with open_directory(repo_root) as root, resolve_git_checkout(root, error=SandboxApplyError) as repo:
+            return _evaluate_patch(root, repo, patch_bytes, base_revision=base_revision, git_exe=git_exe)
+    except SandboxApplyError as exc:
+        return _failed(str(exc))
+    except (OSError, PreviewError, ValueError):
+        return _failed('Could not safely read the Git checkout')
+
+
+def _evaluate_patch(root: Directory, repo: GitCheckout, patch_bytes: bytes, *, base_revision: str | None = None,
+                    git_exe: Path | None = None) -> MergeResult:
     used_three_way = False
     try:
         exe = git_exe or _git_exe()
         if not exe.is_absolute():
             raise SandboxApplyError('Git executable must be an absolute path')
         sections = _merge_sections(patch_bytes)
-        with open_directory(repo_root) as root, root.child('.git'):
-            _check_paths(root, sections)
-            try:
-                if sections:
-                    _git(repo_root, *_CHECK, patch=patch_bytes, git_exe=exe)
-                return MergeResult(True, False, {}, [], 'clean patch apply')
-            except SandboxApplyError:
-                used_three_way = True
-            merged, preimages, conflicts, details = {}, {}, [], []
-            total = 0
-            commit = _resolve_oid(exe, repo_root, base_revision + '^{commit}') if base_revision else None
-            with _scratch(repo_root.resolve()) as scratch:
-                for section in sections:
-                    # A single-section patch already failed this exact check.
-                    if len(sections) > 1:
-                        try:
-                            _git(repo_root, *_CHECK, patch=section.data, git_exe=exe)
-                            continue
-                        except SandboxApplyError:
-                            pass
-                    path = section.paths[0]
-                    if not section.text_edit:
-                        details.append(f'{path} (not a regular text modification; requires manual review)')
-                        continue
+        _check_paths(root, sections)
+        try:
+            if sections:
+                _git(repo, *_CHECK, patch=patch_bytes, git_exe=exe)
+            return MergeResult(True, False, {}, [], 'clean patch apply')
+        except SandboxApplyError:
+            used_three_way = True
+        merged, preimages, conflicts, details = {}, {}, [], []
+        total = 0
+        commit = _resolve_oid(exe, repo, base_revision + '^{commit}') if base_revision else None
+        with _scratch(repo) as scratch:
+            for section in sections:
+                # A single-section patch already failed this exact check.
+                if len(sections) > 1:
                     try:
-                        ours = _read_preimage(root, path)
-                        result, detail = _merge_edit(exe, repo_root, scratch, section, ours, commit)
-                    except SandboxApplyError as exc:
-                        details.append(str(exc))
+                        _git(repo, *_CHECK, patch=section.data, git_exe=exe)
                         continue
-                    if isinstance(result, MergeConflict):
-                        conflicts.append(result)
-                        details.append(detail)
-                    else:
-                        total += len(result) + len(ours)
-                        if total > 2 * _MAX_MERGE_BYTES:
-                            raise SandboxApplyError('Merged files exceed the merge byte budget')
-                        merged[path], preimages[path] = result, ours
-            if details:
-                return MergeResult(False, True, merged, conflicts, '3-way merge failed: ' + '; '.join(details))
-            if not merged:
-                # Never discard a failed whole-patch check just because its
-                # sections passed separately.
-                return _failed('Git apply --check failed for the combined patch', used_three_way=True)
-            remaining = [s.data for s in sections if s.paths[0] not in merged]
-            if len(remaining) > 1:
-                _git(repo_root, *_CHECK, patch=b''.join(remaining), git_exe=exe)
-            return MergeResult(True, True, merged, [], '3-way merged cleanly: ' + ', '.join(merged), preimages)
+                    except SandboxApplyError:
+                        pass
+                path = section.paths[0]
+                if not section.text_edit:
+                    details.append(f'{path} (not a regular text modification; requires manual review)')
+                    continue
+                try:
+                    ours = _read_preimage(root, path)
+                    result, detail = _merge_edit(exe, repo, scratch, section, ours, commit)
+                except SandboxApplyError as exc:
+                    details.append(str(exc))
+                    continue
+                if isinstance(result, MergeConflict):
+                    conflicts.append(result)
+                    details.append(detail)
+                else:
+                    total += len(result) + len(ours)
+                    if total > 2 * _MAX_MERGE_BYTES:
+                        raise SandboxApplyError('Merged files exceed the merge byte budget')
+                    merged[path], preimages[path] = result, ours
+        if details:
+            return MergeResult(False, True, merged, conflicts, '3-way merge failed: ' + '; '.join(details))
+        if not merged:
+            # Never discard a failed whole-patch check just because its
+            # sections passed separately.
+            return _failed('Git apply --check failed for the combined patch', used_three_way=True)
+        remaining = [s.data for s in sections if s.paths[0] not in merged]
+        if len(remaining) > 1:
+            _git(repo, *_CHECK, patch=b''.join(remaining), git_exe=exe)
+        return MergeResult(True, True, merged, [], '3-way merged cleanly: ' + ', '.join(merged), preimages)
     except SandboxApplyError as exc:
         return _failed(str(exc), used_three_way=used_three_way)
     except (OSError, PreviewError, ValueError, subprocess.TimeoutExpired, RecursionError):
@@ -635,10 +648,11 @@ def merge_job_patches_in_memory(repo_root: Path, job_patches: list[tuple[str, st
         exe = _git_exe()
         jobs = [(job_id, revision, _merge_sections(patch)) for job_id, revision, patch in job_patches]
         _validate_paths(iter(dict.fromkeys(path for _, _, sections in jobs for s in sections for path in s.paths)))
-        with open_directory(repo_root) as root, root.child('.git'), _scratch(repo_root.resolve()) as scratch:
+        with (open_directory(repo_root) as root, resolve_git_checkout(root, error=SandboxApplyError) as repo,
+              _scratch(repo) as scratch):
             total = 0
             for job_id, revision, sections in jobs:
-                commit = _resolve_oid(exe, repo_root, revision + '^{commit}') if revision else None
+                commit = _resolve_oid(exe, repo, revision + '^{commit}') if revision else None
                 conflicts, details = [], []
                 for section in sections:
                     path = section.paths[0]
@@ -655,7 +669,7 @@ def merge_job_patches_in_memory(repo_root: Path, job_patches: list[tuple[str, st
                         if not section.text_edit or ours is None:
                             raise SandboxApplyError(f'{path}: patch does not apply to the batch contents')
                         used_three_way = True
-                        result, detail = _merge_edit(exe, repo_root, scratch, section, ours, commit)
+                        result, detail = _merge_edit(exe, repo, scratch, section, ours, commit)
                     else:
                         detail = ''
                     if isinstance(result, MergeConflict):
