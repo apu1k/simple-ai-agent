@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import importlib
 
+from tools.knowledge.capabilities.local import (
+    SearchLongTermMemoryCapability,
+    SearchRecentChatsCapability,
+)
+from tools.knowledge.config import QdrantConfig
 from tools.knowledge.models import (
     CapabilityCandidate,
     EvidenceBundle,
@@ -10,7 +15,8 @@ from tools.knowledge.models import (
 
 
 class CapabilityExecutor:
-    def __init__(self):
+    def __init__(self, qdrant_config: QdrantConfig | None = None):
+        self._qdrant_config = qdrant_config
         self._instances: dict[str, object] = {}
 
     def execute(
@@ -53,6 +59,9 @@ class CapabilityExecutor:
         module = importlib.import_module(module_name)
         cls = getattr(module, class_name)
 
-        instance = cls()
+        if cls in (SearchLongTermMemoryCapability, SearchRecentChatsCapability):
+            instance = cls(qdrant_config=self._qdrant_config)
+        else:
+            instance = cls()
         self._instances[handler_path] = instance
         return instance

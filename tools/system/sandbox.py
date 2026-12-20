@@ -25,6 +25,7 @@ from night_shifts.sandbox_policy import MAX_WRITE_GLOBS
 from night_shifts.sandbox_queue import SandboxLimits, SandboxQueue, SandboxQueueError
 from night_shifts.sandbox_review import safe_review
 from night_shifts.sandbox_runner import _status, default_queue_db_path
+from runtime.runtime_guard import RuntimeWriteError
 from tools._base import tool
 
 if TYPE_CHECKING:
@@ -306,12 +307,13 @@ def propose_sandbox_apply(state: AgentState, job_id: str, sources: list[str] | N
                           files: list[str] | None = None, allow_overwrite: bool = False) -> str:
     try:
         path, plan, preview = prepare_sandbox_apply(job_id, sources=sources, files=files,
-                                                    allow_overwrite=allow_overwrite)
+                                                    allow_overwrite=allow_overwrite,
+                                                    installation_root=getattr(state, "installation_root", None))
         pending, _ = state.edit_store.propose_sandbox_apply(path, plan, preview)
         counts = preview.split("\n", 4)[3]
         return (f'Pending Sandbox apply #{pending.id} for {plan.job_id} (bundle={plan.bundle_sha256[:12]}). {counts}. '
                 'Review and approve or reject it in Pending (F9). No host files have changed.')
-    except SandboxApplyError as exc:
+    except (SandboxApplyError, RuntimeWriteError) as exc:
         message = str(exc)
         for secret in configured_credentials():
             message = message.replace(secret, '[redacted]')

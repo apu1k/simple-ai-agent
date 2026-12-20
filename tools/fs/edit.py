@@ -2,12 +2,13 @@
 
 import json
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 
 from editing.model import FileEdit, PendingEdit
 from runtime.state import current_agent_profile
 from tools._base import tool
-from tools.fs._shared import parse_bool, resolve_path
+from tools.fs._shared import parse_bool, resolve_write_path
 
 
 def _should_include_diff(state, requested: bool) -> bool:
@@ -42,8 +43,9 @@ def _proposal_result(
         if requested != edit.path:
             paths.append(str(edit.path))
         guard = getattr(state, "auto_apply_context", None)
+        approve_edit = partial(state.edit_store.approve, installation_root=getattr(state, "installation_root", None))
         try:
-            with guard() if guard else nullcontext(state.edit_store.approve) as approve:
+            with guard() if guard else nullcontext(approve_edit) as approve:
                 decision = controller.evaluate_auto_apply(operation, paths, diff_bytes=len(diff.encode("utf-8")))
                 if decision.allowed:
                     result = approve(edit.id)
@@ -129,7 +131,10 @@ def propose_file_edit(
     if not edits:
         return "Error: 'edits' list is empty. Must provide at least one edit."
 
-    resolved_path = resolve_path(state, path)
+    try:
+        resolved_path = resolve_write_path(state, path)
+    except ValueError as e:
+        return f"Error: {e}"
 
     if not resolved_path.exists():
         return f"Error: File does not exist: {resolved_path}"
@@ -208,7 +213,10 @@ def propose_file_replace(
     create_if_missing: bool = False,
     include_diff: bool = False,
 ) -> str:
-    resolved_path = resolve_path(state, path)
+    try:
+        resolved_path = resolve_write_path(state, path)
+    except ValueError as e:
+        return f"Error: {e}"
 
     if content is None:
         content = ""
@@ -264,7 +272,10 @@ def create_file(
     content: str = "",
     include_diff: bool = False,
 ) -> str:
-    resolved_path = resolve_path(state, path)
+    try:
+        resolved_path = resolve_write_path(state, path)
+    except ValueError as e:
+        return f"Error: {e}"
 
     if resolved_path.exists():
         return f"Error: File already exists: {resolved_path}"

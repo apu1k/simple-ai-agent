@@ -3,6 +3,9 @@ runtime/state.py
 
 AgentState holds everything the agent needs at runtime:
   - cwd:             current working directory (updated by cd tool)
+  - workspace_root:  current development project, independent of cd
+  - installation_root: protected live application directory
+  - data_root:       persistent runtime data and configuration
   - model_config:    currently selected LLM provider + model
   - model_settings:  runtime controls for model-facing behavior
   - edit_store:      owns all pending file edits
@@ -100,3 +103,22 @@ class AgentState:
     head_safety: "HeadSafetyController | None" = None
     auto_apply_context: Callable[[], AbstractContextManager[Callable[[int], str]]] | None = None
     context_telemetry: ContextTelemetrySnapshot = field(default_factory=ContextTelemetrySnapshot)
+    installation_root: Path | None = None
+    data_root: Path | None = None
+    workspace_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.workspace_root is None:
+            self.workspace_root = self.cwd
+        # Standalone states need not activate installation protection. Never
+        # infer it from cwd: that may already be a development workspace.
+        if self.installation_root is not None:
+            self.installation_root = self.installation_root.absolute()
+            self.edit_store.installation_root = self.installation_root
+        if self.data_root is not None:
+            self.data_root = self.data_root.absolute()
+
+
+def runtime_data_root(state: AgentState) -> Path:
+    """Allow standalone callers and minimal test states to omit a data root."""
+    return getattr(state, "data_root", None) or state.cwd

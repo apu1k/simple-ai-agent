@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from runtime.state import runtime_data_root
 from tools._base import tool
 from tools.knowledge import runtime
 from tools.knowledge.memory_store import (
@@ -54,9 +55,9 @@ _PINNED = {
 }
 
 
-def _schedule_sync(path: Path, *ids: str) -> None:
+def _schedule_sync(path: Path, *ids: str, data_root: Path) -> None:
     try:
-        runtime.schedule_memory_sync(path, *ids)
+        runtime.schedule_memory_sync(path, *ids, data_root=data_root)
     except RuntimeError:
         # A thread-start failure shouldn't make the agent retry a committed write.
         _LOGGER.exception("Could not schedule durable memory sync")
@@ -86,10 +87,11 @@ def memory_save(
     pinned: bool = False,
     supersedes_id: str | None = None,
 ) -> str:
-    store = MemoryStore(state.cwd)
+    root = runtime_data_root(state).absolute()
+    store = MemoryStore(root)
     memory_id = store.save(content, category, tags, pinned, supersedes_id)
     ids = (memory_id,) if supersedes_id is None else (supersedes_id, memory_id)
-    _schedule_sync(store.path, *ids)
+    _schedule_sync(store.path, *ids, data_root=root)
     return json.dumps({"status": "saved", "id": memory_id})
 
 
@@ -112,9 +114,10 @@ def memory_update(
     tags: list[str] | None = None,
     pinned: bool | None = None,
 ) -> str:
-    store = MemoryStore(state.cwd)
+    root = runtime_data_root(state).absolute()
+    store = MemoryStore(root)
     store.update(memory_id, content, category, tags, pinned)
-    _schedule_sync(store.path, memory_id)
+    _schedule_sync(store.path, memory_id, data_root=root)
     return json.dumps({"status": "updated", "id": memory_id})
 
 
@@ -133,9 +136,10 @@ def memory_update(
     requires_state=True,
 )
 def memory_forget(state: AgentState, memory_id: str, reason: str = "") -> str:
-    store = MemoryStore(state.cwd)
+    root = runtime_data_root(state).absolute()
+    store = MemoryStore(root)
     store.forget(memory_id, reason)
-    _schedule_sync(store.path, memory_id)
+    _schedule_sync(store.path, memory_id, data_root=root)
     return json.dumps({"status": "forgotten", "id": memory_id})
 
 
@@ -176,7 +180,7 @@ def memory_list(
         raise ValueError("limit must be between 1 and 100.")
     now = datetime.now(UTC)
     matches: list[tuple[float, int, dict[str, Any]]] = []
-    for line, content, metadata in iter_memory_file(memory_path(state.cwd)):
+    for line, content, metadata in iter_memory_file(memory_path(runtime_data_root(state))):
         active = is_active_memory(metadata)
         pinned = metadata.get("pinned") is True
         if not (include_inactive or active) or (pinned_only and not pinned):

@@ -6,18 +6,24 @@ Composition helpers shared by agent runtimes and frontend adapters.
 
 from __future__ import annotations
 
+# Debug: print loaded providers (gated)
+import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING
 
+from config.settings import (
+    DEBUG_LOGS,
+    OPERATIONAL_DATABASE,
+    PROJECT_ROOT,
+    RUNTIME_DATABASE,
+)
 from core.agent import Agent
 from core.tool_registry import ToolRegistry, autodiscover
 from llm.base import LLMClient
-from llm.providers import create_llm_client, ProviderConfig, PROVIDERS
-from config.settings import DEBUG_LOGS, OPERATIONAL_DATABASE, RUNTIME_DATABASE
+from llm.providers import PROVIDERS, ProviderConfig, create_llm_client
 from night_shifts.storage import ToolCallStore
 
-# Debug: print loaded providers (gated)
-import sys
 if DEBUG_LOGS:
     print("=== BOOTSTRAP PROVIDERS ===", file=sys.stderr)
     for key, p in PROVIDERS.items():
@@ -48,7 +54,7 @@ def _startup_provider() -> ProviderConfig:
                  if p.api_type == "anthropic_messages" and p.api_key and p.default_model), preferred)
 
 
-def create_default_runtime(*, durable: bool = False) -> "AgentRuntime":
+def create_default_runtime(*, durable: bool = False) -> AgentRuntime:
     """Compose the agent host independently of a frontend."""
     from runtime.service import AgentRuntime
     from tools.knowledge.runtime import start_embedding_warmup
@@ -59,7 +65,7 @@ def create_default_runtime(*, durable: bool = False) -> "AgentRuntime":
     initialize_tools()
     config, llm = build_model_config_and_client(provider, provider.default_model)
     state = create_initial_state(config)
-    start_embedding_warmup()
+    start_embedding_warmup(data_root=PROJECT_ROOT)
     return AgentRuntime(
         state=state, llm=llm,
         persistence_path=RUNTIME_DATABASE if durable else None,
@@ -70,6 +76,7 @@ def create_conversation_manager(*, durable: bool = True, max_parallel_runs: int 
                                 desktop_review: DesktopApproval | None = None):
     """Share infrastructure, never mutable model clients or conversation state."""
     from dataclasses import replace
+
     from runtime.conversations import ConversationManager
     from runtime.service import AgentRuntime
     from tools.knowledge.runtime import start_embedding_warmup
@@ -78,17 +85,20 @@ def create_conversation_manager(*, durable: bool = True, max_parallel_runs: int 
     if not default_provider.default_model:
         raise ValueError("Configure a default model before starting the backend")
     initialize_tools()
-    history = ChatStore(background_indexing_enabled=True)
+    startup_cwd = Path.cwd()
+    history = ChatStore(PROJECT_ROOT / ".agent_chat_history", background_indexing_enabled=True)
     audit = ToolCallStore(OPERATIONAL_DATABASE)
     audit.purge_expired()
-    start_embedding_warmup()
+    start_embedding_warmup(data_root=PROJECT_ROOT)
 
     def factory(identity, store, source):
         provider = PROVIDERS[source.model_config.provider_key] if source else default_provider
         model = source.model_config.model if source else provider.default_model
         config, llm = build_model_config_and_client(provider, model)
         state = AgentState(
-            cwd=source.cwd if source else Path.cwd(), model_config=config,
+            cwd=source.cwd if source else startup_cwd, model_config=config,
+            workspace_root=source.workspace_root if source else startup_cwd,
+            installation_root=PROJECT_ROOT, data_root=PROJECT_ROOT,
             model_settings=replace(source.model_settings) if source else ModelSettings(),
             chat_store=history, chat_session_id=identity, tool_call_store=audit,
         )
@@ -176,8 +186,10 @@ def create_initial_state(model_config: ModelConfig) -> AgentState:
     tool_call_store.purge_expired()
     return AgentState(
         cwd=Path.cwd(),
+        installation_root=PROJECT_ROOT,
+        data_root=PROJECT_ROOT,
         model_config=model_config,
-        chat_store=ChatStore(background_indexing_enabled=True),
+        chat_store=ChatStore(PROJECT_ROOT / ".agent_chat_history", background_indexing_enabled=True),
         tool_call_store=tool_call_store,
     )
 
@@ -209,7 +221,8 @@ def create_agent(
 
     # Build prompt from the exact registry that the Agent will execute against.
     system_prompt = build_system_prompt(
-        None if getattr(llm, "local_replay_configured", False) is True else state,
+        state,
+        include_runtime_snapshot=getattr(llm, "local_replay_configured", False) is not True,
         use_native_tools=use_native_tools,
         tool_registry=active_registry,
     )

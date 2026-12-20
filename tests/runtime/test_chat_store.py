@@ -3,7 +3,12 @@ from pathlib import Path
 
 import pytest
 
-from runtime.chat_store import ChatStore, ensure_chat_session, record_final_turn, start_new_chat
+from runtime.chat_store import (
+    ChatStore,
+    ensure_chat_session,
+    record_final_turn,
+    start_new_chat,
+)
 from runtime.state import AgentState, ModelConfig
 
 
@@ -91,7 +96,8 @@ def test_record_final_turn_schedules_incremental_index_after_persistence(
     state.chat_store.background_indexing_enabled = True
     calls = []
 
-    def fake_schedule(path, session_id, turn_index):
+    def fake_schedule(path, session_id, turn_index, *, data_root):
+        assert data_root == tmp_path
         assert path.exists()
         calls.append((path, session_id, turn_index))
 

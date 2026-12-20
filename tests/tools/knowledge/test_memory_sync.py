@@ -36,13 +36,13 @@ def test_structured_entries_sync_incrementally_with_real_embedded_qdrant(
         },
     )
     monkeypatch.setattr(
-        runtime, "load_knowledge_config", lambda: KnowledgeConfig(qdrant=config)
+        runtime, "load_knowledge_config", lambda **_: KnowledgeConfig(qdrant=config)
     )
     scheduler = runtime.schedule_memory_sync
     threads = []
 
-    def track_sync(path: Path, *ids: str):
-        threads.append(scheduler(path, *ids))
+    def track_sync(path: Path, *ids: str, **kwargs):
+        threads.append(scheduler(path, *ids, **kwargs))
 
     monkeypatch.setattr(runtime, "schedule_memory_sync", track_sync)
 
@@ -82,7 +82,7 @@ def test_structured_entries_sync_incrementally_with_real_embedded_qdrant(
 
 
 def test_memory_sync_does_not_open_qdrant_when_disabled(tmp_path, monkeypatch):
-    monkeypatch.setattr(runtime, "load_knowledge_config", KnowledgeConfig)
+    monkeypatch.setattr(runtime, "load_knowledge_config", lambda **_: KnowledgeConfig())
     attempts = []
     monkeypatch.setattr(
         runtime, "create_qdrant_client", lambda config: attempts.append(config)
@@ -105,12 +105,12 @@ def test_unreachable_qdrant_does_not_fail_the_memory_write(
         },
     )
     monkeypatch.setattr(
-        runtime, "load_knowledge_config", lambda: KnowledgeConfig(qdrant=config)
+        runtime, "load_knowledge_config", lambda **_: KnowledgeConfig(qdrant=config)
     )
     scheduler = runtime.schedule_memory_sync
     threads = []
     monkeypatch.setattr(
-        runtime, "schedule_memory_sync", lambda *args: threads.append(scheduler(*args))
+        runtime, "schedule_memory_sync", lambda *args, **kwargs: threads.append(scheduler(*args, **kwargs))
     )
 
     connecting = Event()

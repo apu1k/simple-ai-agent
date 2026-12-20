@@ -299,7 +299,7 @@ class ChatStore:
         if not isinstance(raw, str) or not raw.strip():
             return None
         try:
-            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(raw.strip())
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=UTC)
             return parsed.astimezone(UTC)
@@ -335,12 +335,14 @@ def record_final_turn(state: AgentState, user_text: str, assistant_text: str) ->
 
     if state.chat_store.background_indexing_enabled:
         try:
+            from runtime.state import runtime_data_root
             from tools.knowledge.runtime import schedule_chat_turn_index
 
             schedule_chat_turn_index(
                 state.chat_store.original_turns_path,
                 session_id,
                 turn_index,
+                data_root=runtime_data_root(state).absolute(),
             )
         except Exception:
             _LOGGER.exception(

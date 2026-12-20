@@ -45,6 +45,7 @@ from night_shifts.sandbox_merge import (
 )
 from night_shifts.sandbox_queue import SandboxJob, SandboxQueue
 from night_shifts.sandbox_runner import default_queue_db_path
+from runtime.runtime_guard import RuntimeWriteError, require_runtime_write
 
 # Match Gate B's export byte budget. The preview budget only limits the diff,
 # never the file list or the bytes covered by the approval digest.
@@ -343,6 +344,15 @@ class _Preview:
         return _redact('\n'.join(header) + ''.join(self.diffs))
 
 
+def _check_runtime_destinations(selections: list[_Selection], installation_root: Path | None) -> None:
+    if installation_root is None:
+        return
+    for sel in selections:
+        require_runtime_write(sel.source.path, installation_root)
+        for path in sel.paths():
+            require_runtime_write(sel.source.path / path, installation_root, include_ancestors=True)
+
+
 def _preflight(selections: list[_Selection], allow_overwrite: bool,
                preview: _Preview | None = None, *,
                expected: dict[str, str | None] | None = None) -> dict[str, MergeResult]:
@@ -391,7 +401,7 @@ def _verify_direct_preimage(root: Directory, source: str, path: str, expected: d
     try:
         digest, _ = _direct_preimage(root, path)
     except (SandboxApplyError, OSError, PreviewError):
-        raise SandboxApplyError(f'Host file changed since preview; re-preview: {key}') from None
+        raise SandboxApplyError(f'Unsafe or unreadable host destination; re-preview: {key}') from None
     if digest != expected[key]:
         raise SandboxApplyError(f'Host file changed since preview; re-preview: {key}')
 
@@ -477,10 +487,12 @@ def _delete(root: Directory, path: str) -> None:
 
 
 def prepare_sandbox_apply(job_id: str, *, sources: list[str] | None = None, files: list[str] | None = None,
-                          allow_overwrite: bool = False) -> tuple[Path, SandboxApplyPlan, str]:
+                          allow_overwrite: bool = False,
+                          installation_root: Path | None = None) -> tuple[Path, SandboxApplyPlan, str]:
     db = default_queue_db_path()
     job = _load_job(db, job_id)
     selections, normalized = _read_selection(job, sources, files, allow_overwrite)
+    _check_runtime_destinations(selections, installation_root)
     bundle_sha256 = _bundle_digest(job, selections, allow_overwrite)
     preview = _Preview()
     merges = _preflight(selections, allow_overwrite, preview)
@@ -490,7 +502,8 @@ def prepare_sandbox_apply(job_id: str, *, sources: list[str] | None = None, file
     return selections[0].source.path, plan, preview.render(plan, selections)
 
 
-def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
+def apply_sandbox_apply(plan: SandboxApplyPlan, *,
+                        installation_root: Path | None = None) -> tuple[EditStatus, str]:
     try:
         job = _load_job(Path(plan.queue_db_path), plan.job_id)
         if (str(job.request.review_dir) != plan.review_dir
@@ -500,6 +513,7 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
             selections, _ = _read_selection(job, plan.sources, plan.files, plan.allow_overwrite)
         except (OSError, ValueError, PreviewError, RecursionError):
             return 'rejected', 'Sandbox apply rejected: bundle_sha256 could not be re-verified (missing or unsafe export).'
+        _check_runtime_destinations(selections, installation_root)
         actual = _bundle_digest(job, selections, plan.allow_overwrite)
         # Reproduce the reviewed result. A strict preview never authorizes a
         # new 3-way merge, even if the original export bytes are unchanged.
@@ -510,7 +524,7 @@ def apply_sandbox_apply(plan: SandboxApplyPlan) -> tuple[EditStatus, str]:
                                     '3-way merge. No host files were changed. Prepare and review a new merged F9 proposal.')
             return 'rejected', ('Sandbox apply rejected: bundle_sha256 mismatch (export or reviewed merge changed); '
                                 'no host files were changed. Prepare and review a new merged F9 proposal.')
-    except SandboxApplyError as exc:
+    except (SandboxApplyError, RuntimeWriteError) as exc:
         return 'rejected', _redact(f'Sandbox apply rejected: {exc}\nNo host files were changed.')
     except (OSError, ValueError, PreviewError, sqlite3.Error, RecursionError):
         return 'rejected', 'Sandbox apply rejected: could not verify the job or host destinations. No files were changed.'

@@ -374,7 +374,7 @@ def test_background_worker_counts_as_active_and_uses_decision_lock(tmp_path, wor
     runtime, _ = make_runtime(tmp_path)
     entered, release = Event(), Event()
 
-    def wait_for_release(_plan):
+    def wait_for_release(_plan, *, installation_root):
         entered.set()
         assert release.wait(timeout=5)
         return 'rejected', 'fixture did not write'

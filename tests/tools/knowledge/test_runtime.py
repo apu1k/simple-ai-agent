@@ -3,8 +3,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from tools.knowledge.config import QdrantConfig, QdrantDataCollectionConfig
 from tools.knowledge import runtime
+from tools.knowledge.config import QdrantConfig, QdrantDataCollectionConfig
 
 
 class FakeEmbeddingModel:
@@ -93,7 +93,7 @@ def test_background_task_is_daemon_and_contains_failures(caplog):
 def test_schedule_chat_turn_index_passes_exact_turn(monkeypatch, tmp_path):
     calls = []
 
-    def fake_index(path: Path, session_id: str, turn_index: int):
+    def fake_index(path: Path, session_id: str, turn_index: int, config: QdrantConfig):
         calls.append((path, session_id, turn_index))
 
     monkeypatch.setattr(runtime, "index_persisted_chat_turn", fake_index)

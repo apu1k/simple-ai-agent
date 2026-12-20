@@ -113,7 +113,9 @@ class AgentRuntime:
         self._agent: Agent | None = None
         self._condition = Condition(RLock())
         self._file_decision_lock = RLock()
-        self.head_safety = head_safety or getattr(state, "head_safety", None) or HeadSafetyController(state.cwd)
+        self.head_safety = head_safety or state.head_safety or HeadSafetyController(state.workspace_root)
+        if state.installation_root is not None:
+            self.head_safety.installation_root = state.installation_root
         self._events: deque[RuntimeEvent] = deque(maxlen=event_limit)
         self._sequence = 0
         self._messages: list[tuple[str, str]] = []
@@ -689,7 +691,8 @@ class AgentRuntime:
     def _system_prompt(self, llm: LLMClient) -> str:
         assert self._agent is not None
         return build_system_prompt(
-            None if getattr(llm, "local_replay_configured", False) is True else self.state,
+            self.state,
+            include_runtime_snapshot=getattr(llm, "local_replay_configured", False) is not True,
             use_native_tools=getattr(llm, "supports_native_tools", False),
             tool_registry=self._agent.registry,
         )

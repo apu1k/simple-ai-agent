@@ -20,6 +20,8 @@ from collections.abc import Iterable, Iterator
 from fnmatch import fnmatch
 from pathlib import Path
 
+from runtime.runtime_guard import require_runtime_write
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -44,11 +46,22 @@ MAX_OPERATION_PREVIEW_ENTRIES = 100
 # Path helpers
 # ---------------------------------------------------------------------------
 
-def resolve_path(state, path=".") -> Path:
-    """Resolve a path string relative to state.cwd, or keep it absolute."""
+def _requested_path(state, path) -> Path:
     target = Path(path).expanduser()
     if not target.is_absolute():
         target = state.cwd / target
+    return target
+
+
+def resolve_path(state, path=".") -> Path:
+    """Resolve a path string relative to state.cwd, or keep it absolute."""
+    return _requested_path(state, path).resolve()
+
+
+def resolve_write_path(state, path, *, include_ancestors=False) -> Path:
+    """Check the requested name before resolution erases its lexical identity."""
+    target = _requested_path(state, path)
+    require_runtime_write(target, getattr(state, "installation_root", None), include_ancestors=include_ancestors)
     return target.resolve()
 
 

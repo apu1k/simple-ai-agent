@@ -11,6 +11,7 @@ from threading import RLock
 from typing import Literal, cast, get_args
 
 import safety
+from runtime.runtime_guard import RuntimeWriteError, require_runtime_write
 from safety import policy
 from safety.models import Status
 
@@ -84,8 +85,10 @@ class HeadSafetyController:
         store: safety.SafetyIncidentStore | None = None,
         watcher: safety.SafetyWatcher | None = None,
         state_path: Path | None = None,
+        installation_root: Path | None = None,
     ) -> None:
         self.repo_root = Path(repo_root or Path.cwd()).resolve()
+        self.installation_root = installation_root
         self.config = config or safety.load_safety_config()
         self._db_path = store.path if store is not None else safety.default_safety_db_path()
         self._state_path = (state_path or self._db_path.with_name(self._db_path.name + ".auto_apply.json")).absolute()
@@ -180,6 +183,7 @@ class HeadSafetyController:
             return AutoApplyDecision(False, "invalid proposal")
         try:
             for path in paths:
+                require_runtime_write(self.repo_root / path, self.installation_root)
                 allowed, reason = policy.can_auto_apply(
                     operation=operation,
                     target_path=path,
@@ -203,6 +207,8 @@ class HeadSafetyController:
                         return AutoApplyDecision(False, "outside trusted paths")
                     if diff_bytes > _TRUSTED_DIFF_BYTES:
                         return AutoApplyDecision(False, "diff exceeds trusted limit")
+        except RuntimeWriteError as exc:
+            return AutoApplyDecision(False, str(exc))
         except (OSError, RuntimeError, ValueError):
             return AutoApplyDecision(False, "cannot safely resolve target path")
         try:

@@ -59,12 +59,13 @@ def _state(tmp_path):
 
 
 def _configure(monkeypatch, synthesizer, *, fallback_to_raw=True):
-    monkeypatch.setattr(knowledge_tool_module, "_ENGINE", FakeEngine())
-    monkeypatch.setattr(knowledge_tool_module, "_SYNTHESIZER", synthesizer)
+    monkeypatch.setattr(knowledge_tool_module, "_knowledge_engine", lambda *_: FakeEngine())
+    monkeypatch.setattr(knowledge_tool_module, "KnowledgeSynthesizer", lambda _: synthesizer)
     monkeypatch.setattr(
         knowledge_tool_module,
-        "_CONFIG",
-        SimpleNamespace(
+        "load_knowledge_config",
+        lambda **_: SimpleNamespace(
+            qdrant=None,
             synthesis=SimpleNamespace(
                 enabled=True,
                 fallback_to_raw=fallback_to_raw,
@@ -174,7 +175,7 @@ def test_search_filters_have_typed_optional_schema_and_reach_engine(monkeypatch,
             assert request.category == "decision"
             return super().search(request)
 
-    monkeypatch.setattr(knowledge_tool_module, "_ENGINE", FilterAssertingEngine())
+    monkeypatch.setattr(knowledge_tool_module, "_knowledge_engine", lambda *_: FilterAssertingEngine())
     knowledge_tool_module.knowledge_search(
         _state(tmp_path), "test query", response_mode="raw", since_days=14, category="decision",
     )

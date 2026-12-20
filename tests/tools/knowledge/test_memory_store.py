@@ -51,7 +51,7 @@ def test_tools_update_supersede_list_and_forget(tmp_path, monkeypatch):
     store = MemoryStore(tmp_path)
     calls = []
     monkeypatch.setattr(
-        memory_tools.runtime, "schedule_memory_sync", lambda *args: calls.append(args)
+        memory_tools.runtime, "schedule_memory_sync", lambda *args, **_: calls.append(args)
     )
     timestamps = iter([f"2025-01-01T00:00:0{n}+00:00" for n in range(4)])
     monkeypatch.setattr(memory_store, "_utc_now", lambda: next(timestamps))

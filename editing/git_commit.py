@@ -12,8 +12,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
 from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 from editing.model import EditStatus, GitCommitPlan
+from runtime.runtime_guard import require_runtime_write
 
 MAX_FILES = 2000
 MAX_REVIEW_BYTES = 100_000
@@ -306,18 +308,42 @@ def _review_diff(repo: Path, base: str, tree: str, files: list[str], env: dict[s
     return summary, excerpt
 
 
-def prepare_commit(location: Path, files: list[str], message: str) -> tuple[Path, GitCommitPlan, str]:
+def _check_git_destinations(installation_root: Path | None, *paths: Path) -> None:
+    for path in paths:
+        require_runtime_write(path, installation_root)
+
+
+def _check_local_push(repo: Path, url: str, installation_root: Path | None) -> None:
+    """A local Git remote is another filesystem write destination."""
+    if installation_root is None:
+        return
+    if url.lower().startswith('file://'):
+        path = Path(url2pathname(urlsplit(url).path))
+    elif Path(url).is_absolute() or ':' not in url.split('/', 1)[0]:
+        path = Path(url).expanduser()  # Plain local path, not host:path or a network URL.
+    else:
+        return
+    target = repo / path
+    _check_git_destinations(installation_root, target, target / '.git')
+
+
+def prepare_commit(location: Path, files: list[str], message: str, *,
+                   installation_root: Path | None = None) -> tuple[Path, GitCommitPlan, str]:
+    require_runtime_write(location, installation_root)
     if (not isinstance(message, str) or not message.strip() or len(message) > 4000
             or any(c not in '\r\n\t' and not c.isprintable() for c in message)):
         raise GitError('Provide a nonempty commit message of at most 4000 characters')
     message = message.replace('\r\n', '\n').replace('\r', '\n').rstrip('\n') + '\n'
     repo, git_dir, common_dir = _repo_dirs(location)
+    _check_git_destinations(installation_root, repo, git_dir, common_dir)
     selected = _file_list(repo, files)
+    _check_git_destinations(installation_root, *(repo / name for name in selected))
     _repo_ready(repo, git_dir, common_dir)
     branch, base, remote, ref, upstream = _branch(repo)
     if _git(repo, 'rev-parse', '--verify', upstream).decode().strip() != base:
         raise GitError('Synchronize the local branch with its upstream first; other commits will not be pushed')
     url = _push_url(repo, remote)
+    _check_local_push(repo, url, installation_root)
     with TemporaryDirectory(prefix='agent-git-preview-') as tmp:
         temp = Path(tmp)
         objects = temp / 'objects'
@@ -384,17 +410,22 @@ def _verify_commit(repo: Path, plan: GitCommitPlan, commit: str, *,
         raise GitError('Local commit does not match the reviewed tree, parent or message (possibly due to a Git hook)')
 
 
-def apply_commit(repo: Path, plan: GitCommitPlan) -> tuple[EditStatus, str]:
+def apply_commit(repo: Path, plan: GitCommitPlan, *,
+                 installation_root: Path | None = None) -> tuple[EditStatus, str]:
     """Execute one approved plan. Never retry or roll back a local commit."""
     commit: str | None = None
     commit_started = False
     push_started = False
     try:
+        require_runtime_write(repo, installation_root)
         resolved_root, git_dir, common_dir = _repo_dirs(repo)
+        _check_git_destinations(installation_root, resolved_root, git_dir, common_dir)
         if resolved_root != repo or _file_list(repo, plan.files) != plan.files:
             raise GitError('Repository or file paths changed after review')
+        _check_git_destinations(installation_root, *(repo / name for name in plan.files))
         _repo_ready(repo, git_dir, common_dir)
         apply_base, url = _resolve_apply_base(repo, plan)
+        _check_local_push(repo, url, installation_root)
         remote_tip = _git(repo, 'ls-remote', '--refs', '--exit-code', '--', url, plan.remote_ref,
                           timeout=_NETWORK_TIMEOUT)
         if remote_tip.splitlines() != [f'{apply_base}\t{plan.remote_ref}'.encode()]:

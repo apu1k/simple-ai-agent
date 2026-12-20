@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -67,27 +67,32 @@ class KnowledgeConfig:
     synthesis: KnowledgeSynthesisConfig = field(default_factory=KnowledgeSynthesisConfig)
 
 
-def load_knowledge_config(path: Path = DEFAULT_KNOWLEDGE_CONFIG_PATH) -> KnowledgeConfig:
-    """Load knowledge-engine configuration with safe defaults.
+def load_knowledge_config(
+    path: Path = DEFAULT_KNOWLEDGE_CONFIG_PATH, *, data_root: Path | None = None,
+) -> KnowledgeConfig:
+    """Load knowledge configuration, rooting relative storage paths at data_root."""
+    if data_root is not None:
+        data_root = data_root.absolute()
+        path = data_root / path
 
-    Missing or invalid config files intentionally fall back to a disabled,
-    fully-local Qdrant config so local keyword search keeps working.
-    """
-    if not path.exists() or not path.is_file() or yaml is None:
-        return KnowledgeConfig()
-
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except OSError:
-        return KnowledgeConfig()
-
-    if not isinstance(raw, dict):
-        return KnowledgeConfig()
-
-    return KnowledgeConfig(
+    raw = None
+    if yaml is not None:
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError):
+            pass  # Keep local keyword search available without a valid config.
+    config = KnowledgeConfig(
         qdrant=_parse_qdrant_config(raw.get("qdrant", {})),
         synthesis=_parse_synthesis_config(raw.get("synthesis", {})),
-    )
+    ) if isinstance(raw, dict) else KnowledgeConfig()
+    if data_root is None:
+        return config
+    qdrant = config.qdrant
+    model = qdrant.embedding_model
+    if model and (data_root / model).is_dir():
+        # Local directories are rooted; model IDs may still refer to a cache.
+        model = str(data_root / model)
+    return replace(config, qdrant=replace(qdrant, local_path=data_root / qdrant.local_path, embedding_model=model))
 
 
 def _parse_synthesis_config(data: Any) -> KnowledgeSynthesisConfig:

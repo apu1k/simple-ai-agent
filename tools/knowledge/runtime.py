@@ -60,11 +60,11 @@ def index_persisted_chat_turn(
                 close()
 
 
-def start_embedding_warmup() -> threading.Thread:
+def start_embedding_warmup(*, data_root: Path) -> threading.Thread:
     """Start non-blocking embedding warmup in a daemon thread."""
     return _start_daemon(
         name="knowledge-embedding-warmup",
-        action=warmup_embeddings,
+        action=lambda: warmup_embeddings(load_knowledge_config(data_root=data_root).qdrant),
     )
 
 
@@ -72,12 +72,15 @@ def schedule_chat_turn_index(
     path: Path,
     session_id: str,
     turn_index: int,
+    *,
+    data_root: Path | None = None,
 ) -> threading.Thread:
     """Schedule non-blocking incremental indexing for one persisted turn."""
-    return _start_daemon(
-        name=f"knowledge-chat-index-{session_id[:8]}-{turn_index}",
-        action=lambda: index_persisted_chat_turn(path, session_id, turn_index),
-    )
+    def index() -> int:
+        config = load_knowledge_config(data_root=data_root).qdrant
+        return index_persisted_chat_turn(path, session_id, turn_index, config)
+
+    return _start_daemon(name=f"knowledge-chat-index-{session_id[:8]}-{turn_index}", action=index)
 
 
 @contextmanager
@@ -93,16 +96,16 @@ def open_query_client(config: QdrantConfig) -> Iterator[Any]:
                 close()
 
 
-def schedule_memory_sync(path: Path, *memory_ids: str) -> threading.Thread:
+def schedule_memory_sync(path: Path, *memory_ids: str, data_root: Path | None = None) -> threading.Thread:
     """Mirror committed memories into Qdrant without blocking the caller."""
     return _start_daemon(
         name="knowledge-memory-sync",
-        action=lambda: _sync_persisted_memories(path, memory_ids),
+        action=lambda: _sync_persisted_memories(path, memory_ids, data_root),
     )
 
 
-def _sync_persisted_memories(path: Path, memory_ids: tuple[str, ...]) -> None:
-    config = load_knowledge_config().qdrant
+def _sync_persisted_memories(path: Path, memory_ids: tuple[str, ...], data_root: Path | None) -> None:
+    config = load_knowledge_config(data_root=data_root).qdrant
     if not config.enabled or DEFAULT_MEMORY_SOURCE_KEY not in config.data_collections:
         return
 

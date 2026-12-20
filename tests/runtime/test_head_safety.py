@@ -271,9 +271,9 @@ def test_auto_approval_uses_conflict_checks_and_durable_history(tmp_path, monkey
         assert "Auto-applied" in create_file(runtime.state, "first", "saved")
         approve = runtime.state.edit_store.approve
 
-        def intervene(identity):
+        def intervene(identity, **kwargs):
             path.write_text("concurrent change")
-            return approve(identity)
+            return approve(identity, **kwargs)
 
         monkeypatch.setattr(runtime.state.edit_store, "approve", intervene)
         output = propose_file_replace(runtime.state, "file", "stale")

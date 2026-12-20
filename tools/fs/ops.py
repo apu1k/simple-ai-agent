@@ -20,8 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from tools._base import tool
-from tools.fs._shared import format_path, parse_bool, resolve_path
-
+from tools.fs._shared import format_path, parse_bool, resolve_path, resolve_write_path
 
 PROTECTED_DELETE_NAMES = {
     ".git",
@@ -69,8 +68,11 @@ def move_file(state, source: str, destination: str, force=False) -> str:
     except ValueError as e:
         return f"Error: {e}"
 
-    src = resolve_path(state, source)
-    dst = resolve_path(state, destination)
+    try:
+        src = resolve_write_path(state, source, include_ancestors=True)
+        dst = resolve_write_path(state, destination, include_ancestors=True)
+    except ValueError as e:
+        return f"Error: {e}"
 
     try:
         pending, preview = state.edit_store.propose_move(src, dst, force=force)
@@ -78,7 +80,7 @@ def move_file(state, source: str, destination: str, force=False) -> str:
         return f"Error: {e}"
     except PermissionError:
         return f"Error: Permission denied while proposing move: {src} -> {dst}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose move: {e}"
 
     return (
@@ -120,7 +122,10 @@ def delete_path(state, path: str, recursive=False, force=False) -> str:
     except ValueError as e:
         return f"Error: {e}"
 
-    target = resolve_path(state, path)
+    try:
+        target = resolve_write_path(state, path, include_ancestors=True)
+    except ValueError as e:
+        return f"Error: {e}"
 
     protected_err = _protected_delete_error(target, force=force)
     if protected_err:
@@ -136,7 +141,7 @@ def delete_path(state, path: str, recursive=False, force=False) -> str:
         return f"Error: {e}"
     except PermissionError:
         return f"Error: Permission denied while proposing delete: {target}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose delete: {e}"
 
     return (
@@ -180,7 +185,10 @@ def copy_file(state, source: str, destination: str, recursive=False, force=False
         return f"Error: {e}"
 
     src = resolve_path(state, source)
-    dst = resolve_path(state, destination)
+    try:
+        dst = resolve_write_path(state, destination, include_ancestors=True)
+    except ValueError as e:
+        return f"Error: {e}"
 
     try:
         pending, preview = state.edit_store.propose_copy(
@@ -193,7 +201,7 @@ def copy_file(state, source: str, destination: str, recursive=False, force=False
         return f"Error: {e}"
     except PermissionError:
         return f"Error: Permission denied while proposing copy: {src} -> {dst}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - tool boundary includes persistence failures
         return f"Error: Failed to propose copy: {e}"
 
     return (
@@ -231,7 +239,10 @@ def create_folder(state, path: str, parents=True, exist_ok=True) -> str:
     except ValueError as e:
         return f"Error: {e}"
 
-    directory = resolve_path(state, path)
+    try:
+        directory = resolve_write_path(state, path)
+    except ValueError as e:
+        return f"Error: {e}"
 
     if directory.exists() and not directory.is_dir():
         return f"Error: Path already exists and is not a directory: {directory}"
@@ -242,7 +253,7 @@ def create_folder(state, path: str, parents=True, exist_ok=True) -> str:
         return f"Error: Directory already exists: {directory}"
     except PermissionError:
         return f"Error: Permission denied while creating directory: {directory}"
-    except Exception as e:
+    except OSError as e:
         return f"Error: Failed to create directory '{directory}': {e}"
 
     return f"Directory ready: {directory}"
@@ -291,7 +302,7 @@ def file_info(state, path: str) -> str:
         if target.is_symlink():
             try:
                 lines.append(f"Symlink target: {target.readlink()}")
-            except Exception as e:
+            except OSError as e:
                 lines.append(f"Symlink target: <failed to read: {e}>")
 
         if target.is_dir():
@@ -305,5 +316,5 @@ def file_info(state, path: str) -> str:
 
     except PermissionError:
         return f"Error: Permission denied while reading metadata: {target}"
-    except Exception as e:
+    except (OSError, ValueError, OverflowError) as e:
         return f"Error: Failed to get file info for '{target}': {e}"

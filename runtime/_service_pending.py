@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from editing.model import EditStatus, PendingEdit
 from runtime.persistence import PersistenceError
 from runtime.privileged_turn import PendingPrivilege
+from runtime.runtime_guard import RuntimeWriteError
 
 if TYPE_CHECKING:
     from runtime.service import AgentRuntime
@@ -46,11 +47,22 @@ def decide_pending(
                 return self._start_sandbox_job_approval(identity)
             if accept and edit is not None and edit.kind == 'sandbox_apply':
                 return self._start_sandbox_apply_approval(identity)
-            operation = self.state.edit_store.approve if accept else self.state.edit_store.reject
             # Shared by all runtimes on a multi-chat host. Revalidation and
             # application must not race another chat's filesystem approval.
             with self._file_decision_lock:
-                message = operation(identity)
+                if accept:
+                    try:
+                        message = self.state.edit_store.approve(
+                            identity, installation_root=self.state.installation_root,
+                        )
+                    except RuntimeWriteError as exc:
+                        # The store has durably rejected this proposal. Make the
+                        # removal visible to other clients even though F9 failed.
+                        self._message("Approval", f"Proposal #{identity} rejected: {exc}")
+                        self._publish("state_changed")
+                        raise
+                else:
+                    message = self.state.edit_store.reject(identity)
             self._message("System", message)
             if accept:
                 cwd_message = self._ensure_existing_cwd()
@@ -93,7 +105,9 @@ def _execute_git_approval(self: AgentRuntime, edit: PendingEdit) -> None:
             status, result = 'rejected', f"Safety watcher halted commit: {review['summary']}"
         else:
             with self._file_decision_lock:
-                status, result = service.apply_commit(edit.path, edit.git_commit)
+                status, result = service.apply_commit(
+                    edit.path, edit.git_commit, installation_root=self.state.installation_root,
+                )
     except Exception:  # noqa: BLE001
         status = 'outcome_unknown'
         result = 'Git outcome unknown. Inspect the local branch and remote before retrying.'
@@ -194,7 +208,9 @@ def _execute_sandbox_apply_approval(self: AgentRuntime, edit: PendingEdit) -> No
     assert plan is not None
     try:
         with self._file_decision_lock:
-            status, result = service.apply_sandbox_apply(plan)
+            status, result = service.apply_sandbox_apply(
+                plan, installation_root=self.state.installation_root,
+            )
     except Exception:  # noqa: BLE001 - the durable one-shot claim must be finalized.
         status = 'outcome_unknown'
         result = f'Apply outcome unknown for {plan.job_id}. Inspect the working tree before retrying.'

@@ -19,17 +19,25 @@ ambiguous, conflicting, and whole-file replacements are rejected as stale.
 from __future__ import annotations
 
 import shutil
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 from threading import RLock
-from typing import Callable, Concatenate, ParamSpec, TypeVar
+from typing import Concatenate, ParamSpec, TypeVar
 
 from editing.diff import create_unified_diff
-from editing.model import EditStatus, FileEdit, GitCommitPlan, PendingEdit, SandboxApplyPlan, SandboxJobPlan
-
+from editing.model import (
+    EditStatus,
+    FileEdit,
+    GitCommitPlan,
+    PendingEdit,
+    SandboxApplyPlan,
+    SandboxJobPlan,
+)
+from runtime.runtime_guard import RuntimeWriteError, require_runtime_write
 
 MAX_OPERATION_PREVIEW_ENTRIES = 100
 MAX_CHARACTER_DIFF_CELLS = 1_000_000
@@ -39,7 +47,7 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 
 
-def _locked(method: Callable[Concatenate["EditStore", _P], _R]) -> Callable[Concatenate["EditStore", _P], _R]:
+def _locked(method: Callable[Concatenate[EditStore, _P], _R]) -> Callable[Concatenate[EditStore, _P], _R]:
     @wraps(method)
     def guarded(self: EditStore, *args: _P.args, **kwargs: _P.kwargs) -> _R:
         with self._lock:
@@ -51,7 +59,8 @@ def _locked(method: Callable[Concatenate["EditStore", _P], _R]) -> Callable[Conc
 
 
 class EditStore:
-    def __init__(self):
+    def __init__(self, installation_root: Path | None = None):
+        self.installation_root = installation_root
         self._lock = RLock()
         self._edits: dict[int, PendingEdit] = {}
         self._next_id: int = 1
@@ -88,6 +97,7 @@ class EditStore:
         Returns (pending_edit, diff_string).
         Raises ValueError if an edit find-block is not found or matches multiple times.
         """
+        require_runtime_write(path, self.installation_root)
         original_content = path.read_text(encoding="utf-8")
         updated_content = original_content
 
@@ -116,6 +126,7 @@ class EditStore:
         Create a pending proposal for creating a brand-new file.
         Does NOT write to disk until approve() is called.
         """
+        require_runtime_write(path, self.installation_root)
         if path.exists():
             raise ValueError(f"File already exists: {path}")
 
@@ -149,6 +160,7 @@ class EditStore:
         If create_if_missing is true and the file does not exist, this delegates
         to propose_create().
         """
+        require_runtime_write(path, self.installation_root)
         if not path.exists():
             if create_if_missing:
                 return self.propose_create(path, content)
@@ -193,6 +205,8 @@ class EditStore:
         Create a pending proposal for moving/renaming a file or directory.
         Does NOT touch disk until approve() is called.
         """
+        require_runtime_write(source, self.installation_root, include_ancestors=True)
+        require_runtime_write(destination, self.installation_root, include_ancestors=True)
         if not source.exists():
             raise ValueError(f"Source does not exist: {source}")
         if source == destination:
@@ -241,6 +255,7 @@ class EditStore:
         Create a pending proposal for deleting a file or directory.
         Does NOT touch disk until approve() is called.
         """
+        require_runtime_write(path, self.installation_root, include_ancestors=True)
         if not path.exists():
             if not force:
                 raise ValueError(f"Path does not exist: {path}")
@@ -304,6 +319,7 @@ class EditStore:
         Create a pending proposal for copying a file or directory.
         Does NOT touch disk until approve() is called.
         """
+        require_runtime_write(destination, self.installation_root, include_ancestors=True)
         if not source.exists():
             raise ValueError(f"Source does not exist: {source}")
         if source == destination:
@@ -352,6 +368,7 @@ class EditStore:
     def propose_git_commit(
         self, path: Path, plan: GitCommitPlan, preview: str,
     ) -> tuple[PendingEdit, str]:
+        require_runtime_write(path, self.installation_root)
         pending = PendingEdit(self._next_id, path, '', '', preview, [],
                               kind='git_commit', git_commit=deepcopy(plan))
         self._next_id += 1
@@ -404,6 +421,7 @@ class EditStore:
 
     @_locked
     def propose_sandbox_apply(self, path: Path, plan: SandboxApplyPlan, preview: str) -> tuple[PendingEdit, str]:
+        require_runtime_write(path, self.installation_root)
         pending = PendingEdit(self._next_id, path, '', '', preview, [],
                               kind='sandbox_apply', sandbox_apply=deepcopy(plan))
         self._next_id += 1
@@ -434,7 +452,7 @@ class EditStore:
     # ------------------------------------------------------------------
 
     @_locked
-    def approve(self, edit_id: int) -> str:
+    def approve(self, edit_id: int, *, installation_root: Path | None = None) -> str:
         edit = self._edits.get(edit_id)
         if edit is None:
             raise KeyError(f"Pending edit #{edit_id} does not exist.")
@@ -446,6 +464,17 @@ class EditStore:
             raise ValueError('Sandbox jobs must be approved through the runtime')
         if edit.kind == 'sandbox_apply':
             raise ValueError('Sandbox apply requests must be approved through the runtime')
+        # Reject before recording an execution intent: no effect was attempted.
+        root = installation_root or self.installation_root
+        try:
+            if edit.kind != "copy":
+                require_runtime_write(edit.path, root,
+                                      include_ancestors=edit.kind in ("move", "delete"))
+            if edit.kind in ("copy", "move"):
+                require_runtime_write(_require_destination(edit), root, include_ancestors=True)
+        except RuntimeWriteError:
+            self.reject(edit_id)
+            raise
         # Commit intent before touching the filesystem. A crash after this point
         # never resurrects an executable approval, even if the effect completed.
         self._persist(replace(edit, status="applying"))
@@ -661,6 +690,8 @@ def _handle_remove_error(function, path, exc_info) -> None:
 
 
 def _make_writable(path: Path) -> None:
+    if path.is_symlink() or path.is_junction():
+        return  # Never chmod the referent of a link being removed.
     try:
         path.chmod(path.stat().st_mode | 0o700)
     except FileNotFoundError:

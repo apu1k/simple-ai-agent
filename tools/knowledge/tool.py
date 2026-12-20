@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
+from runtime.state import runtime_data_root
 from tools._base import tool
 from tools.knowledge.config import QdrantConfig, load_knowledge_config
 from tools.knowledge.engine import KnowledgeEngine
+from tools.knowledge.executor import CapabilityExecutor
 from tools.knowledge.memory_store import MEMORY_CATEGORIES, normalize_category
 from tools.knowledge.models import KnowledgeSearchRequest
-from tools.knowledge.registry import CapabilityRegistry
+from tools.knowledge.registry import (
+    DEFAULT_CAPABILITIES_DIR,
+    CapabilityRegistry,
+    load_capability_definitions,
+)
 from tools.knowledge.runtime import open_query_client
 from tools.knowledge.synthesizer import KnowledgeSynthesizer
 
@@ -24,12 +31,15 @@ class _EmbeddedRouterClient:
             return client.query_points(**kwargs)
 
 
-_CONFIG = load_knowledge_config()
-_ENGINE = KnowledgeEngine(registry=CapabilityRegistry(
-    qdrant_config=_CONFIG.qdrant,
-    qdrant_client=_EmbeddedRouterClient(_CONFIG.qdrant) if _CONFIG.qdrant.mode == "local" else None,
-))
-_SYNTHESIZER = KnowledgeSynthesizer(_CONFIG.synthesis)
+def _knowledge_engine(data_root: Path, qdrant: QdrantConfig) -> KnowledgeEngine:
+    return KnowledgeEngine(
+        registry=CapabilityRegistry(
+            capabilities=load_capability_definitions(data_root / DEFAULT_CAPABILITIES_DIR),
+            qdrant_config=qdrant,
+            qdrant_client=_EmbeddedRouterClient(qdrant) if qdrant.mode == "local" else None,
+        ),
+        executor=CapabilityExecutor(qdrant_config=qdrant),
+    )
 
 
 @tool(
@@ -121,6 +131,8 @@ def knowledge_search(
     if since_days is not None and (type(since_days) is not int or since_days < 1):
         raise ValueError("since_days must be a positive integer.")
     mode = _parse_response_mode(response_mode)
+    root = runtime_data_root(state).absolute()
+    config = load_knowledge_config(data_root=root)
     request = KnowledgeSearchRequest(
         query=query,
         max_results=int(max_results),
@@ -128,12 +140,12 @@ def knowledge_search(
         sources=_parse_sources(sources),
         include_trace=_parse_bool(include_trace, default=False),
         allow_network=_parse_bool(allow_network, default=False),
-        cwd=str(state.cwd),
+        cwd=str(root),
         since_days=since_days,
         category=normalize_category(category) if category is not None else None,
     )
 
-    result = _ENGINE.search(request)
+    result = _knowledge_engine(root, config.qdrant).search(request)
     raw = result.to_dict()
 
     if mode == "raw":
@@ -143,7 +155,7 @@ def knowledge_search(
             indent=2,
         )
 
-    if not _CONFIG.synthesis.enabled:
+    if not config.synthesis.enabled:
         return json.dumps(
             {
                 "response_mode": "raw",
@@ -156,9 +168,9 @@ def knowledge_search(
         )
 
     try:
-        synthesized = _SYNTHESIZER.synthesize(result, state)
+        synthesized = KnowledgeSynthesizer(config.synthesis).synthesize(result, state)
     except Exception as exc:
-        if not _CONFIG.synthesis.fallback_to_raw:
+        if not config.synthesis.fallback_to_raw:
             raise
         return json.dumps(
             {

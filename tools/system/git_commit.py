@@ -25,7 +25,10 @@ def propose_git_commit(state, repo_path: str, files: list[str], message: str) ->
     try:
         if not isinstance(repo_path, str) or not repo_path.strip():
             raise ValueError('Provide a Git worktree directory')
-        root, plan, preview = prepare_commit(state.cwd / Path(repo_path).expanduser(), files, message)
+        root, plan, preview = prepare_commit(
+            state.cwd / Path(repo_path).expanduser(), files, message,
+            installation_root=getattr(state, "installation_root", None),
+        )
         pending, _ = state.edit_store.propose_git_commit(root, plan, preview)
     except (OSError, ValueError) as exc:
         return f'Error: {exc}'
