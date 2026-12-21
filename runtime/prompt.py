@@ -62,6 +62,7 @@ def _runtime_context(state: AgentState) -> str:
     return (
         f"{RUNTIME_CONTEXT_HEADER}"
         f"- current working directory: {state.cwd}\n"
+        f"- workspace root: {getattr(state, 'workspace_root', None) or state.cwd}\n"
         f"- selected provider: {state.model_config.provider_label}\n"
         f"- selected model: {state.model_config.model}\n\n"
         f"{RUNTIME_CONTEXT_GUIDANCE}"

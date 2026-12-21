@@ -4,13 +4,14 @@ tools/fs/read.py
 Filesystem read tools: pwd, ls, cd, and read_file.
 
 All tools here work on the local filesystem relative to state.cwd.
-They only import from tools/_base.py and tools/fs/_shared.py.
+Path resolution is shared with the other filesystem tools.
 """
 
 import json
 from pathlib import Path
 
 import tools.fs._shared as _s
+from runtime.workspace import existing_directory, workspace_for
 from tools._base import tool
 
 # ---------------------------------------------------------------------------
@@ -97,21 +98,25 @@ def ls(state, path=".") -> str:
     example={"action": "cd", "input": {"path": "tools"}},
 )
 def cd(state, path: str) -> str:
-    directory = _s.resolve_path(state, path)
-
     try:
+        directory = _s.resolve_path(state, path)
         if not directory.exists():
             return f"Error: Path does not exist: {directory}"
         if not directory.is_dir():
             return f"Error: Path is not a directory: {directory}"
-
-        state.cwd = directory
-        return f"Changed directory to: {state.cwd}"
-
     except PermissionError:
-        return f"Error: Permission denied: {directory}"
-    except Exception as e:  # noqa: BLE001 - Return a tool error to the caller.
-        return f"Error: Failed to change directory to '{directory}': {e}"
+        return f"Error: Permission denied: {path}"
+    except (OSError, RuntimeError, ValueError) as error:
+        return f"Error: Failed to change directory to '{path}': {error}"
+
+    previous_root = getattr(state, "workspace_root", None)
+    root = workspace_for(directory, existing_directory(previous_root))
+    if (directory, root) != (state.cwd, previous_root):
+        state.cwd, state.workspace_root = directory, root
+        on_change = getattr(state, "on_directory_changed", None)
+        if on_change is not None:
+            on_change()
+    return f"Changed directory to: {state.cwd}"
 
 
 # ---------------------------------------------------------------------------

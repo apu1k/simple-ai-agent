@@ -1,10 +1,11 @@
 """One host, independent per-chat runtimes; selection belongs to clients."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Condition, RLock
-from typing import Any, Callable
+from typing import Any
 
 from runtime.chat_store import ChatStore
 from runtime.conversation_store import ConversationStorage, validate_chat_id
@@ -144,7 +145,11 @@ class ConversationManager:
             self._require_open()
             source = self.get(source_id).state if source_id is not None else None
             identity = self.history.new_session(source, title=title)
-            self.get(identity, source=source)
+            runtime = self.get(identity, source=source)
+            if source is None:
+                # A fresh chat without a source still has an initial location,
+                # even if it never records a turn or changes directory.
+                self.history.save_location(runtime.state)
             return identity
 
     def execute(self, identity: str, operation: str, arguments: dict[str, Any]):

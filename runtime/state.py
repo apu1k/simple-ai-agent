@@ -3,7 +3,7 @@ runtime/state.py
 
 AgentState holds everything the agent needs at runtime:
   - cwd:             current working directory (updated by cd tool)
-  - workspace_root:  current development project, independent of cd
+  - workspace_root:  current development project (updated on workspace changes)
   - installation_root: protected live application directory
   - data_root:       persistent runtime data and configuration
   - model_config:    currently selected LLM provider + model
@@ -106,6 +106,7 @@ class AgentState:
     installation_root: Path | None = None
     data_root: Path | None = None
     workspace_root: Path | None = None
+    on_directory_changed: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         if self.workspace_root is None:

@@ -161,6 +161,39 @@ class ChatStore:
 
         return turn_index
 
+    def save_location(self, state: AgentState) -> None:
+        """Record cd even if there is no subsequent completed turn."""
+        session_id = state.chat_session_id
+        if not session_id:
+            return
+        with self._lock:
+            self._append_jsonl(self.sessions_path, {
+                "type": "session_location",
+                "session_id": session_id,
+                "after_turn": self._next_turn_index_unlocked(session_id) - 1,
+                "state": _location_snapshot(state),
+            })
+
+    def load_location(self, session_id: str, turns: list[dict[str, Any]]) -> dict[str, Any]:
+        """Resolve the latest location from session creation, turns, and idle cd records."""
+        initial, changed = {}, {}
+        after_turn = 0
+        with self._lock:
+            for record in self._read_jsonl(self.sessions_path):
+                if record.get("session_id") != session_id or not isinstance(record.get("state"), dict):
+                    continue
+                if record.get("type") == "session_created":
+                    initial = record["state"]
+                elif record.get("type") == "session_location" and type(record.get("after_turn")) is int:
+                    changed, after_turn = record["state"], record["after_turn"]
+        for turn in reversed(turns):
+            if int(turn.get("turn_index", 0)) <= after_turn:
+                break
+            state = turn.get("state")
+            if isinstance(state, dict) and state.get("cwd"):
+                return state
+        return changed or initial
+
     def list_sessions(self, limit: int = 20) -> list[ChatSessionSummary]:
         """Return recent chat sessions, newest activity first."""
         sessions: dict[str, dict[str, Any]] = {}
@@ -355,7 +388,14 @@ def record_final_turn(state: AgentState, user_text: str, assistant_text: str) ->
 
 
 def _utc_now() -> str:
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")
+
+
+def _location_snapshot(state: AgentState) -> dict[str, Any]:
+    return {
+        "cwd": str(state.cwd.absolute()),
+        "workspace_root": str((state.workspace_root or state.cwd).absolute()),
+    }
 
 
 def _state_snapshot(state: AgentState | None) -> dict[str, Any]:
@@ -364,7 +404,7 @@ def _state_snapshot(state: AgentState | None) -> dict[str, Any]:
 
     model_config = state.model_config
     return {
-        "cwd": str(state.cwd),
+        **_location_snapshot(state),
         "provider_key": model_config.provider_key,
         "provider_label": model_config.provider_label,
         "model": model_config.model,

@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import asdict, replace
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.context_compaction import INTERNAL_USER_KEY
@@ -102,7 +101,9 @@ def _checkpoint(self: AgentRuntime) -> None:
             "events": [asdict(event) for event in self._events],
             "messages": self._messages,
             "run": asdict(self._run) if self._run is not None else None,
-            "cwd": str(self.state.cwd), "chat_session_id": self.state.chat_session_id,
+            "cwd": str(self.state.cwd.absolute()),
+            "workspace_root": str((self.state.workspace_root or self.state.cwd).absolute()),
+            "chat_session_id": self.state.chat_session_id,
             "model": {"provider_key": self.state.model_config.provider_key,
                       "model": self.state.model_config.model,
                       "api_type": self.state.model_config.api_type},
@@ -158,10 +159,9 @@ def _recover(self: AgentRuntime) -> None:
             self.state.model_config = config
         self.state.model_settings = ModelSettings(**saved["model_settings"])
         self.state.chat_session_id = saved["chat_session_id"]
-        self.state.cwd = Path(saved["cwd"])
-        cwd_warning = self._ensure_existing_cwd()
-        if cwd_warning:
-            warnings.append(cwd_warning)
+        location_notice = self._restore_location(saved)
+        if location_notice:
+            warnings.append(location_notice)
         self._sequence = saved["sequence"]
         self._messages = [(message[0], message[1]) for message in saved["messages"]]
         self._events.clear()

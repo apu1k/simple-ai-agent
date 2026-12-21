@@ -9,13 +9,15 @@ from runtime.state import AgentState, ModelConfig, ModelSettings
 from tests.runtime_helpers import StubAgent
 
 
-def make_manager(root, *, durable=False, max_parallel_runs=4):
+def make_manager(root, *, durable=False, max_parallel_runs=4, installation_root=None, data_root=None):
     history = ChatStore(root / "history")
     agents = {}
 
     def factory(identity, store, source):
         state = AgentState(
-            cwd=source.cwd if source else root,
+            cwd=source.cwd if source else installation_root or root,
+            workspace_root=source.workspace_root if source else None,
+            installation_root=installation_root, data_root=data_root,
             model_config=replace(source.model_config) if source else ModelConfig(
                 provider_key="fixture", provider_label="Fixture", model="fixture-model",
                 api_key=None, base_url=None, api_type="chat_completions",

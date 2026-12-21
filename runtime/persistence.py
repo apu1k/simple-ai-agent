@@ -4,11 +4,12 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from threading import RLock
-from typing import Any, ContextManager, Iterator, Protocol, get_args
+from typing import Any, Protocol, get_args
 
 from editing.model import (
     FileEdit,
@@ -34,7 +35,7 @@ class RuntimeStateStore(Protocol):
     def recover_proposals(self) -> list[PendingEdit]: ...
     def execution(self, identity: str, run_id: str, payload: dict[str, Any]) -> None: ...
     def recover_executions(self, run_id: str) -> list[dict[str, Any]]: ...
-    def transaction(self) -> ContextManager[sqlite3.Connection]: ...
+    def transaction(self) -> AbstractContextManager[sqlite3.Connection]: ...
     def close(self) -> None: ...
 
 
@@ -117,7 +118,7 @@ class RuntimeStore:
                 return None
             saved = json.loads(row[0])
             if not isinstance(saved, dict):
-                raise ValueError("Invalid runtime checkpoint object; refusing to discard saved state")
+                raise TypeError("Invalid runtime checkpoint object; refusing to discard saved state")
             return saved
 
     def save(self, checkpoint: dict[str, Any]) -> None:
@@ -213,6 +214,9 @@ def validate_checkpoint(saved: dict[str, Any]) -> None:
         require(saved["version"] == 1)
         require(type(saved["sequence"]) is int and saved["sequence"] >= 0)
         require(isinstance(saved["cwd"], str) and Path(saved["cwd"]).is_absolute())
+        # Version 1 checkpoints from before workspace persistence only have cwd.
+        if "workspace_root" in saved:
+            require(isinstance(saved["workspace_root"], str) and Path(saved["workspace_root"]).is_absolute())
         require(identity(saved["chat_session_id"]) and identity(saved["context_run_id"]))
         require(pairs(saved["messages"]))
         model, settings, context = saved["model"], saved["model_settings"], saved["context"]

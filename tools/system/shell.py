@@ -9,11 +9,13 @@ import json
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from tools._base import tool
 
 MAX_TIMEOUT = 120
 MAX_OUTPUT_BYTES = 50_000
+PYTHON_COMMANDS = frozenset({"python", "python3", "pip", "pip3", "pytest", "ruff", "mypy"})
 
 if os.name == "nt":
     STANDALONE_COMMANDS = frozenset([
@@ -63,6 +65,7 @@ def _build_shell_tool_description() -> str:
         f"Allowed standalone commands: {standalone}. "
         f"Allowed command subcommands: {subcommands_text}. "
         "Runs in the current working directory with no shell parsing. "
+        "Python commands prefer executables from a workspace .venv when available. "
         "Pass arguments as a JSON array of strings, for example "
         "[\"status\", \"--short\"]. "
         f"Output is limited to {MAX_OUTPUT_BYTES} bytes. "
@@ -94,6 +97,57 @@ def _normalize_args(args) -> list[str] | str:
             return decoded
 
     return ARGS_ERROR
+
+
+def _workspace_executable(state, command: str) -> tuple[Path | None, Path | None]:
+    """Find the nearest executable, or note that a workspace venv exists."""
+    if command not in PYTHON_COMMANDS:
+        return None, None
+
+    cwd = state.cwd.absolute()
+    root = (getattr(state, "workspace_root", None) or cwd).absolute()
+    windows = os.name == "nt"
+    aliases = {"python3": "python", "pip3": "pip"} if windows else {"python3": "python", "python": "python3"}
+    names = (command, aliases[command]) if command in aliases else (command,)
+    nearest_venv = None
+    for directory in (cwd, *cwd.parents):
+        venv = directory / ".venv"
+        if venv.is_dir():
+            nearest_venv = nearest_venv or venv
+            bin_dir = venv / ("Scripts" if windows else "bin")
+            for name in names:
+                executable = bin_dir / (f"{name}.exe" if windows else name)
+                # Don't resolve interpreter symlinks: Python uses the venv path to
+                # locate pyvenv.cfg, even if the underlying binary is shared.
+                if executable.is_file() and (windows or os.access(executable, os.X_OK)):
+                    return executable, venv
+        if directory == root or not directory.is_relative_to(root):
+            break
+    return None, nearest_venv
+
+
+def _path_executable(state, command: str, venv: Path | None, env: dict[str, str]) -> str | None:
+    executable = shutil.which(command)
+    installation = getattr(state, "installation_root", None)
+    if not (executable and venv and installation):
+        return executable
+
+    live_venv = Path(os.path.realpath(installation / ".venv"))
+
+    def in_live_venv(directory: Path) -> bool:
+        # Compare directories rather than executables: venv Python may link to system Python.
+        return Path(os.path.realpath(directory)).is_relative_to(live_venv)
+
+    root = getattr(state, "workspace_root", None) or state.cwd
+    if root.absolute() == installation.absolute() or not in_live_venv(Path(executable).parent):
+        return executable
+
+    # An incomplete dev venv may fall back to global PATH, but not the live venv.
+    env["PATH"] = os.pathsep.join(entry for entry in os.get_exec_path(env) if not in_live_venv(Path(entry)))
+    if env.get("VIRTUAL_ENV") and in_live_venv(Path(env["VIRTUAL_ENV"])):
+        env.pop("VIRTUAL_ENV")
+    executable = shutil.which(command, path=env["PATH"])
+    return executable if executable and not in_live_venv(Path(executable).parent) else None
 
 
 @tool(
@@ -157,14 +211,19 @@ def run_shell_command(state, command: str, args: list[str] | None = None, timeou
     # 3. Execute
     display_command = [cmd_base] + args
 
-    executable = shutil.which(cmd_base)
+    env = os.environ.copy()
+    local_executable, venv = _workspace_executable(state, cmd_base)
+    executable = str(local_executable) if local_executable else _path_executable(state, cmd_base, venv, env)
     if executable is None:
         return f"Error: Command '{cmd_base}' not found in PATH."
 
     run_command = [executable] + args
 
+    if local_executable and venv:
+        env["VIRTUAL_ENV"] = str(venv)
+        env["PATH"] = os.pathsep.join(filter(None, (str(local_executable.parent), env.get("PATH"))))
+        env.pop("PYTHONHOME", None)  # Like venv activation, don't override its Python home.
     # Prevent interactive prompts and pagers from hanging the tool.
-    env = os.environ.copy()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GIT_ASKPASS", "")
     env.setdefault("SSH_ASKPASS", "")

@@ -66,6 +66,7 @@ from runtime.state import (
     GeminiThinkingLevel,
     ModelSettingValue,
 )
+from runtime.workspace import existing_directory, saved_path, workspace_for
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +108,8 @@ class AgentRuntime:
         if event_limit < 1:
             raise ValueError("event_limit must be positive")
         self.state = state
+        self._startup_cwd = state.cwd.absolute()
+        self._startup_workspace = (state.workspace_root or state.cwd).absolute()
         self.llm = llm
         self._agent_factory = agent_factory or create_agent
         self._history_recorder = history_recorder or record_final_turn
@@ -149,6 +152,7 @@ class AgentRuntime:
                 raise
         state.head_safety = self.head_safety
         state.auto_apply_context = self._auto_apply_context
+        state.on_directory_changed = self._on_directory_changed
         if desktop_review is not None:
             self._desktop_client_id = self.attach_client(can_approve=True)
 
@@ -395,6 +399,8 @@ class AgentRuntime:
                     if self.state.head_safety is self.head_safety:
                         self.state.head_safety = None
                         self.state.auto_apply_context = None
+                    if self.state.on_directory_changed == self._on_directory_changed:
+                        self.state.on_directory_changed = None
                 self.head_safety.close()
 
     def new_chat(self, title: str = "") -> str:
@@ -480,9 +486,12 @@ class AgentRuntime:
                 except Exception as error:  # noqa: BLE001
                     warnings.append(f"Failed to restore provider/model from chat state: {error}")
             self.state.chat_session_id = session_id
+            location_notice = self._restore_location(self.state.chat_store.load_location(session_id, all_turns))
             self._restore_saved_turns(all_turns, reason="chat_load")
             for warning in warnings:
                 self._message("Error", warning)
+            if location_notice:
+                self._message("System", location_notice)
             self._message("System", f"Loaded chat session: {session_id}")
 
     def switch_model(self, provider_key: str, model: str) -> None:
@@ -511,6 +520,14 @@ class AgentRuntime:
             # A model switch must not transfer an unused next-turn privilege grant.
             self.state.privileged_turn.revoke()
             self._publish("state_changed")
+
+    def _on_directory_changed(self) -> None:
+        with self._condition:
+            self._checkpoint()
+            try:
+                self.state.chat_store.save_location(self.state)
+            except OSError as error:
+                self._message("System", f"Warning: chat directory could not be saved to history: {error}")
 
     def change_directory(self, path: str) -> str:
         from tools.fs.read import cd
@@ -805,21 +822,39 @@ class AgentRuntime:
         self._refresh_context_telemetry()
         self._capture_context()
 
+    def _restore_location(self, saved: dict) -> str | None:
+        requested_cwd = saved_path(saved.get("cwd")) or self._startup_cwd
+        requested_root = saved_path(saved.get("workspace_root"))
+        startup_root = existing_directory(self._startup_workspace)
+        boundary = requested_root or self._startup_workspace
+        workspace = existing_workspace = existing_directory(boundary)
+        cwd = existing_directory(requested_cwd)
+        notices = []
+        if cwd is None:
+            # Prefer the nearest surviving parent inside the workspace. If
+            # the workspace is gone too, don't land in an unrelated ancestor.
+            if workspace is not None and requested_cwd.is_relative_to(boundary):
+                for parent in requested_cwd.parents:
+                    if not parent.is_relative_to(boundary):
+                        break
+                    cwd = existing_directory(parent)
+                    if cwd is not None:
+                        break
+            cwd = (cwd or workspace or existing_directory(self._startup_cwd)
+                   or existing_directory(self.state.installation_root) or Path(self._startup_cwd.anchor))
+            notices.append(f"Current directory was removed or unavailable. Using: {cwd}")
+        if requested_root is None or workspace is None or not cwd.is_relative_to(workspace):
+            workspace = workspace_for(cwd, startup_root)
+        if requested_root is not None and existing_workspace != workspace:
+            notices.append(f"Saved workspace is unavailable or no longer contains the directory. Using: {workspace}")
+        self.state.cwd, self.state.workspace_root = cwd, workspace
+        return " ".join(notices) or None
+
     def _ensure_existing_cwd(self) -> str | None:
-        cwd = self.state.cwd
-        original = cwd
-        while True:
-            try:
-                if cwd.is_dir():
-                    if cwd != original:
-                        self.state.cwd = cwd
-                        return f"Current directory was removed. Moved up to: {cwd}"
-                    return None
-            except OSError:
-                pass
-            if cwd.parent == cwd:
-                return f"Warning: current directory was removed and no existing parent could be found: {original}"
-            cwd = cwd.parent
+        notice = self._restore_location({"cwd": str(self.state.cwd), "workspace_root": str(self.state.workspace_root)})
+        if notice:
+            self._on_directory_changed()
+        return notice
 
     def pending(self) -> dict[int | str, PendingEdit | PendingPrivilege]:
         return _service_pending.pending(self)

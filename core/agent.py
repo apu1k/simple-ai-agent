@@ -313,6 +313,7 @@ class Agent:
         return (
             f"{RUNTIME_CONTEXT_HEADER}"
             f"- current working directory: {self.state.cwd}\n"
+            f"- workspace root: {getattr(self.state, 'workspace_root', None) or self.state.cwd}\n"
             f"- selected provider: {self.state.model_config.provider_label}\n"
             f"- selected model: {self.state.model_config.model}\n"
             f"- proposal diff results: {diff_setting}\n"
