@@ -35,6 +35,7 @@ from editing.model import (
     GitCommitPlan,
     GitPushPlan,
     PendingEdit,
+    RuntimePromotePlan,
     SandboxApplyPlan,
     SandboxJobPlan,
 )
@@ -404,6 +405,35 @@ class EditStore:
         self._persist(edit)
 
     @_locked
+    def propose_runtime_promote(self, plan: RuntimePromotePlan, preview: str) -> tuple[PendingEdit, str]:
+        # The live installation is the intentional destination of this one
+        # operation. Only the coordinated restart controller may write there.
+        pending = PendingEdit(self._next_id, Path(plan.installation_root), '', '', preview, [],
+                              kind='runtime_promote', runtime_promote=plan)
+        self._next_id += 1
+        self._edits[pending.id] = pending
+        return deepcopy(pending), preview
+
+    @_locked
+    def begin_runtime_promote(self, edit_id: int) -> RuntimePromotePlan:
+        edit = self._edits[edit_id]
+        if edit.kind != 'runtime_promote' or edit.status != 'pending' or edit.runtime_promote is None:
+            raise ValueError(f'Runtime promotion #{edit_id} is no longer pending')
+        intent = replace(edit, status='applying')
+        self._persist(intent)
+        self._edits[edit_id] = intent
+        return edit.runtime_promote
+
+    @_locked
+    def finish_runtime_promote(self, edit_id: int, status: EditStatus) -> None:
+        edit = self._edits[edit_id]
+        if edit.kind != 'runtime_promote' or edit.status != 'applying':
+            raise ValueError(f'Runtime promotion #{edit_id} was not accepted')
+        outcome = replace(edit, status=status)
+        self._persist(outcome)
+        self._edits[edit_id] = outcome
+
+    @_locked
     def propose_sandbox_job(self, path: Path, plan: SandboxJobPlan, preview: str) -> tuple[PendingEdit, str]:
         pending = PendingEdit(self._next_id, path, '', '', preview, [], kind='sandbox_job', sandbox_job=plan)
         self._next_id += 1
@@ -470,6 +500,8 @@ class EditStore:
             raise ValueError(f"Pending edit #{edit_id} is already {edit.status}.")
         if edit.kind in ('git_commit', 'git_push'):
             raise ValueError('Git requests must be approved through the runtime')
+        if edit.kind == 'runtime_promote':
+            raise ValueError('Runtime promotion must be approved in Pending (F9)')
         if edit.kind == 'sandbox_job':
             raise ValueError('Sandbox jobs must be approved through the runtime')
         if edit.kind == 'sandbox_apply':
@@ -650,7 +682,9 @@ class EditStore:
         self._persist(replace(edit, status="rejected"))
         edit.status = "rejected"
         label = {'git_commit': 'Git commit', 'git_push': 'Git push', 'sandbox_job': 'Sandbox job',
-                 'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'pending edit')
+                 'sandbox_apply': 'Sandbox apply', 'runtime_promote': 'live runtime promotion'}.get(
+            edit.kind, 'pending edit',
+        )
         return f'Rejected {label} #{edit_id}.'
 
     # ------------------------------------------------------------------

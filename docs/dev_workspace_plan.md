@@ -62,8 +62,9 @@ From Milestone 1 onward, the runtime separates four distinct path concepts (even
 - Add F9-gated `workspace_remove` blocking deletion when dirty/untracked files, unmerged commits, active jobs, pending proposals, or active chats exist unless explicitly confirmed.
 
 ### Milestone 5 — Verified Fast-Forward Promotion & Coordinated Activation
-- Add F9-gated `propose_runtime_promote` (fast-forward only from a clean, verified feature commit to `main`).
-- Require candidate verification bound to the exact commit OID (clean tree, fast-forward ancestry, import smoke check, recorded test/lint run invalidated on any branch change).
+- Add F9-gated `propose_runtime_promote` (fast-forward only from a clean development checkout to live). It defaults to the current workspace and `main`, and accepts linked worktrees and separate local clones. Read the candidate's test/lint output yourself before approving the card in Pending (F9); no verification ledger is kept. Use a trusted checkout: proposal and approval both import its Python modules.
+- The managed Windows controller stops both live processes before updating the tree, then verifies Backend and Textual startup. Approval starts revalidation. The handoff message confirms the controller was launched, not that activation succeeded. Check the controller's `logs/runtime-promote-*.log` output for the result and `logs/runtime-promotions.log` for the previous OID and rollback command. Stop Backend and Textual before running the rollback command. Promotion never pushes.
+- Pin the exact candidate OID and recheck clean trees, fast-forward ancestry, and candidate imports on approval. The approver reviews test and lint output manually.
 - Show a **LIVE RUNTIME PROMOTION** F9 card (current `main` OID, candidate OID, commit list, diffstat, verification status, `Remote push: NO`).
 - Coordinate activation through `restart_agent.ps1`:
   1. Re-verify `main` is clean/unchanged and candidate is a clean fast-forward.

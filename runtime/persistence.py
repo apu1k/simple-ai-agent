@@ -16,6 +16,7 @@ from editing.model import (
     GitCommitPlan,
     GitPushPlan,
     PendingEdit,
+    RuntimePromotePlan,
     SandboxApplyPlan,
     SandboxJobPlan,
     validate_worker_model_settings,
@@ -200,6 +201,8 @@ def _decode_proposal(item: dict[str, Any]) -> PendingEdit:
         item["git_commit"] = GitCommitPlan(**commit)
     if item.get("git_push") is not None:
         item["git_push"] = GitPushPlan(**item["git_push"])
+    if item.get("runtime_promote") is not None:
+        item["runtime_promote"] = RuntimePromotePlan(**item["runtime_promote"])
     if item.get("sandbox_job") is not None:
         item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
     if item.get("sandbox_apply") is not None:

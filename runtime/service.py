@@ -128,6 +128,7 @@ class AgentRuntime:
         self._git_worker: Thread | None = None
         self._sandbox_worker: Thread | None = None
         self._sandbox_apply_worker: Thread | None = None
+        self._runtime_promote_worker: Thread | None = None
         self._progress = ""
         self._context_rebase_recent = False
         self._closed = False
@@ -379,7 +380,8 @@ class AgentRuntime:
             self._closed = True
             self._clients.clear()
             self.state.privileged_turn.revoke()
-            workers = (self._worker, self._git_worker, self._sandbox_worker, self._sandbox_apply_worker)
+            workers = (self._worker, self._git_worker, self._sandbox_worker, self._sandbox_apply_worker,
+                       self._runtime_promote_worker)
             if first_close:
                 try:
                     self._publish("state_changed")

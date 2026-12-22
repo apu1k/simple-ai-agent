@@ -10,7 +10,9 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
+from uuid import uuid4
 
+from editing.model import RuntimePromotePlan
 from runtime.remote import RemoteRuntimeClient
 
 
@@ -91,22 +93,34 @@ def _import_failure(message: str, *, stderr: str | bytes | None, stdout: str | b
 
 def _check_python_imports(
     root: Path, platform_name: str, run: Callable[..., subprocess.CompletedProcess[str]],
+    *, promotion: bool = False,
 ) -> None:
+    action = "promotion" if promotion else "reload"
+    command = ["-c", "import runtime.server, adapters.textual.app"]
+    if promotion:
+        # Do not import from the live checkout via PYTHONPATH or write bytecode
+        # into the candidate checkout. An installed copy is not a valid smoke test.
+        command = ["-E", "-B", "-c", (
+            "from pathlib import Path\n"
+            "import runtime.server, adapters.textual.app\n"
+            "assert Path(runtime.server.__file__).resolve() == Path.cwd() / 'runtime/server.py'\n"
+            "assert Path(adapters.textual.app.__file__).resolve() == Path.cwd() / 'adapters/textual/app.py'\n"
+        )]
     venv_python = root / (".venv/Scripts/python.exe" if platform_name == "nt" else ".venv/bin/python")
     try:
         python_exe = str(venv_python) if venv_python.is_file() else sys.executable
         result = run(
-            [python_exe, "-c", "import runtime.server, adapters.textual.app"],
+            [python_exe, *command],
             cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as error:
-        raise _import_failure("Python import smoke check timed out after 15 seconds; reload aborted.",
+        raise _import_failure(f"Python import smoke check timed out after 15 seconds; {action} aborted.",
                               stderr=error.stderr, stdout=error.stdout) from None
     except OSError as error:
         raise RuntimeReloadError(_redact(f"Cannot run the Python import smoke check: {error}")) from None
     if result.returncode:
-        raise _import_failure(f"Python import smoke check failed (exit {result.returncode}); reload aborted.",
+        raise _import_failure(f"Python import smoke check failed (exit {result.returncode}); {action} aborted.",
                               stderr=result.stderr, stdout=result.stdout)
 
 
@@ -168,3 +182,37 @@ def trigger_runtime_reload(
         f"Logs: {out_path} and {err_path}\n"
         "Refresh your browser in a few seconds, once the backend and Textual Serve are back up."
     )
+
+
+def launch_runtime_promote(
+    plan: RuntimePromotePlan, *, platform_name: str | None = None,
+    spawner: Callable[..., object] | None = None,
+) -> str:
+    """Hand off an approved promotion; only the controller changes the live tree."""
+    if (platform_name or os.name) != "nt":
+        raise RuntimeReloadError("Runtime promotion requires the managed Windows startup stack.")
+    root = Path(plan.installation_root)
+    for script in _REQUIRED_SCRIPTS:
+        if not (root / script).is_file():
+            raise RuntimeReloadError(f"Missing launcher {script.as_posix()}. Install the managed startup stack first.")
+    command = [
+        *_restart_command(root, "-NonInteractive"),
+        "-PromoteFromRepo", plan.source_repo_path, "-TargetBranch", plan.target_branch,
+        "-ExpectedBaseOid", plan.base_oid, "-TargetCommitOid", plan.candidate_oid,
+    ]
+    logs = root / "logs"
+    prefix = f"runtime-promote-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    out_path = logs / f"{prefix}.out.log"
+    err_path = logs / f"{prefix}.err.log"
+    spawn = subprocess.Popen if spawner is None else spawner
+    try:
+        logs.mkdir(exist_ok=True)
+        with out_path.open("xb") as out_f, err_path.open("xb") as err_f:
+            spawn(
+                command, cwd=root, stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, close_fds=True,
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)),
+            )
+    except OSError as error:
+        raise RuntimeReloadError(_redact(f"Cannot launch the runtime promotion or open its logs: {error}")) from None
+    return f"Runtime promotion controller launched (not yet promoted). Logs: {out_path} and {err_path}"

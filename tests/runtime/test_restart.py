@@ -1,12 +1,17 @@
 """Local maintenance drain is authenticated, reviewed and atomic with submit."""
-from concurrent.futures import ThreadPoolExecutor
 import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier, Event
+from unittest.mock import Mock
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
 import pytest
+from fastapi.testclient import TestClient
 
+from editing.model import RuntimePromotePlan
+from runtime.reload import launch_runtime_promote
 from runtime.server import create_server
 from runtime.service import RuntimeBusyError
 from tests.runtime_helpers import make_runtime
@@ -145,3 +150,52 @@ def test_concurrent_submit_and_drain_cannot_close_an_active_run(tmp_path):
     finally:
         release.set()
         runtime.close()
+
+
+def test_promotion_handoff_pins_arguments_and_detaches(tmp_path, monkeypatch):
+    live = tmp_path / "live installation"
+    scripts = live / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("restart_agent.ps1", "start_backend.ps1", "start_textual.ps1"):
+        (scripts / name).touch()
+    source = tmp_path / "dev checkout"
+    source.mkdir()
+    plan = RuntimePromotePlan(str(live), str(source), "production", "1" * 40, "2" * 40)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, raising=False)
+    spawn = Mock()
+    message = launch_runtime_promote(plan, platform_name="nt", spawner=spawn)
+    spawn.assert_called_once()
+    args, kwargs = spawn.call_args
+    assert args == ([
+        "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scripts / "restart_agent.ps1"),
+        "-NonInteractive", "-PromoteFromRepo", str(source), "-TargetBranch", "production",
+        "-ExpectedBaseOid", plan.base_oid, "-TargetCommitOid", plan.candidate_oid,
+    ],)
+    assert kwargs["cwd"] == live and kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["close_fds"] and kwargs["creationflags"] == 0x08000200
+    for stream in ("stdout", "stderr"):
+        path = Path(kwargs[stream].name)
+        assert path.is_file() and path.parent == live / "logs" and str(path) in message
+    assert "not yet promoted" in message
+
+
+def test_promotion_controller_has_validation_stop_merge_and_readiness_in_order():
+    root = Path(__file__).resolve().parents[2]
+    controller = (root / "scripts/restart_agent.ps1").read_text(encoding="utf-8")
+    for declaration in ("[string]$PromoteFromRepo", "[string]$TargetBranch = 'main'",
+                        "[string]$ExpectedBaseOid", "[string]$TargetCommitOid"):
+        assert declaration in controller
+    steps = [
+        "Assert-AgentPromotionPreconditions", "Enter-AgentRestartDrain", "Stop-AgentRestartProcesses -Processes $tree",
+        "Stop-AgentRestartProcesses -Processes @($backend.Process)", "Wait-AgentRestartBackendReleased",
+        "'fetch', '--no-tags'", "Assert-AgentPromotionHead -Repo $project -ExpectedOid $ExpectedBaseOid",
+        "'merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore'", "previous_oid = $ExpectedBaseOid",
+        "runtime-promotions.log",
+        "Start-AgentRestartLauncher -Project $project -Name backend", "Wait-AgentBackendReady",
+        "$replacement.ServerId -ceq $status.ServerId", "runtime-reload.generation",
+        "Start-AgentRestartLauncher -Project $project -Name textual", "Wait-AgentRestartTextualReady",
+    ]
+    offsets = [controller.index(step) for step in steps]
+    assert offsets == sorted(offsets)
+    assert "reset --hard $ExpectedBaseOid" in controller and "rollback_command = $rollback" in controller

@@ -1,6 +1,7 @@
 """Restart-controller tests use only scratch launchers and fake processes/APIs."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -8,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from tests.runtime.test_runtime_promote import commit, git
 from tests.runtime.test_windows_startup import TOKEN, fake_backend, powershell
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -164,6 +166,8 @@ if ($target.Process.Id -ne 321) { throw 'Wrong target' }
     "success", "busy", "cancel", "drain-failed", "check-only",
     "noninteractive", "noninteractive-busy", "noninteractive-legacy",
     "noninteractive-legacy-closed", "noninteractive-check-only",
+    "promote-clone", "promote-worktree", "promote-dirty", "promote-late-drift", "promote-ignored-collision",
+    "promote-start-failed",
 ])
 def test_controller_never_touches_live_stack_and_stops_only_after_confirmation_and_drain(tmp_path, mode):
     scripts = tmp_path / "scripts"
@@ -177,7 +181,8 @@ def test_controller_never_touches_live_stack_and_stops_only_after_confirmation_a
         f"function Get-AgentStartupMutexName {{ param($Project,$Purpose) return 'Local\\restart-test-{uuid4().hex}' }}\n",
         encoding="utf-8",
     )
-    (scripts / "agent_restart.ps1").write_text(r"""
+    helpers = (SCRIPTS / "agent_restart.ps1").read_text(encoding="utf-8")
+    (scripts / "agent_restart.ps1").write_text(helpers + r"""
 function Trace { param($Text) Add-Content -LiteralPath $env:AI_TEST_TRACE -Value $Text }
 function FakeProcess {
     param($Number)
@@ -206,12 +211,38 @@ function Assert-AgentRestartTargetCurrent { param($Target,$Port) Trace "verify:$
 function Enter-AgentRestartDrain {
     param($Status,$Target)
     Trace 'drain'
+    Assert-TestNotPromoted
     if ($env:AI_TEST_MODE -eq 'drain-failed') { throw "Simulated drain refusal: $env:AI_AGENT_TOKEN" }
 }
 function Stop-AgentRestartProcesses { param($Processes) foreach ($process in $Processes) { Trace "stop:$($process.Id)" } }
-function Wait-AgentRestartBackendReleased { param($Project) Trace 'released' }
-function Start-AgentRestartLauncher { param($Project,$Name,$Script) Trace "start:$Name" }
-function Wait-AgentBackendReady { param($TimeoutSeconds) Trace 'ready:backend' }
+function Assert-TestNotPromoted {
+    if (-not $env:AI_TEST_BASE) { return }
+    $head = git rev-parse HEAD
+    if ($head -ne $env:AI_TEST_BASE) { throw 'HEAD changed before both processes stopped' }
+    if ($env:AI_TEST_MODE -eq 'promote-clone') {
+        git rev-parse --verify --quiet ($env:AI_TEST_CANDIDATE + '^{commit}') | Out-Null
+        if ($LASTEXITCODE -ne 1) { throw 'Unexpected candidate object before both processes stopped' }
+    }
+}
+function Wait-AgentRestartBackendReleased {
+    param($Project)
+    Trace 'released'
+    Assert-TestNotPromoted
+    if ($env:AI_TEST_MODE -eq 'promote-late-drift') { New-Item 'late-drift.txt' -ItemType File | Out-Null }
+}
+function Start-AgentRestartLauncher {
+    param($Project,$Name,$Script)
+    Trace "start:$Name"
+    if ($env:AI_TEST_BASE) {
+        if ((git rev-parse HEAD) -ne $env:AI_TEST_CANDIDATE) { throw 'Started without promoted HEAD' }
+        if ((Test-Path 'logs/runtime-reload.generation') -ne ($Name -eq 'textual')) { throw 'Generation marker out of order' }
+    }
+}
+function Wait-AgentBackendReady {
+    param($TimeoutSeconds)
+    Trace 'ready:backend'
+    if ($env:AI_TEST_MODE -eq 'promote-start-failed') { throw 'Simulated backend startup failure' }
+}
 function Get-AgentRestartPortOwner { param($Port) return $null }
 function Wait-AgentRestartTextualReady { Trace 'ready:textual' }
 """, encoding="utf-8")
@@ -221,14 +252,67 @@ function Wait-AgentRestartTextualReady { Trace 'ready:textual' }
         script += " -NonInteractive"
     if mode.endswith("check-only"):
         script += " -CheckOnly"
-    result = powershell(script, env={
-        "AI_TEST_ENTRY": str(entry), "AI_TEST_TRACE": str(trace), "AI_TEST_MODE": mode, "AI_AGENT_TOKEN": TOKEN,
-    })
+    env = {"AI_TEST_ENTRY": str(entry), "AI_TEST_TRACE": str(trace), "AI_TEST_MODE": mode, "AI_AGENT_TOKEN": TOKEN}
+    if mode.startswith("promote-"):
+        live = tmp_path
+        source = tmp_path / "dev checkout"
+        git(live, "init", "-b", "main")
+        # Keep all files under tmp_path without making the nested fixture clone
+        # or controller output a change in the installation's tracked tree.
+        (live / ".gitignore").write_text("/logs/\n/trace.txt\n/dev checkout/\n/local-settings.txt\n", encoding="utf-8")
+        base = commit(live, "Controller fixture")
+        if mode == "promote-worktree":
+            git(live, "worktree", "add", "-b", "candidate", str(source))
+        else:
+            git(live, "clone", "--no-local", str(live), str(source))
+        (source / "promoted.txt").touch()
+        if mode == "promote-ignored-collision":
+            (live / "local-settings.txt").write_text("live settings", encoding="utf-8")
+            (source / "local-settings.txt").write_text("candidate settings", encoding="utf-8")
+            git(source, "add", "--force", "local-settings.txt")
+        candidate = commit(source, "Candidate fixture")
+        if mode == "promote-dirty":
+            (source / "unexpected.txt").touch()
+        env.update(AI_TEST_SOURCE=str(source), AI_TEST_BASE=base, AI_TEST_CANDIDATE=candidate)
+        script += (" -NonInteractive -PromoteFromRepo $env:AI_TEST_SOURCE -TargetBranch main"
+                   " -ExpectedBaseOid $env:AI_TEST_BASE -TargetCommitOid $env:AI_TEST_CANDIDATE")
+    result = powershell(script, env=env, timeout=30)
     assert TOKEN not in result.stdout + result.stderr
     events = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
     stops = [event for event in events if event.startswith("stop:")]
     starts = [event for event in events if event.startswith("start:")]
-    if mode in {"success", "noninteractive", "noninteractive-legacy-closed"}:
+    if mode.startswith("promote-"):
+        log = live / "logs" / "runtime-promotions.log"
+        marker = live / "logs" / "runtime-reload.generation"
+        if mode in {"promote-dirty", "promote-late-drift"}:
+            assert result.returncode != 0
+            assert "Checkout is not clean" in result.stdout
+            assert git(live, "rev-parse", "HEAD") == base
+            assert not starts and not log.exists() and not marker.exists()
+            assert ("drain" in events) == (mode == "promote-late-drift")
+            assert stops == (["stop:502", "stop:501"] if mode == "promote-late-drift" else [])
+        elif mode == "promote-ignored-collision":
+            assert result.returncode != 0 and "Promotion git merge failed" in result.stdout
+            assert git(live, "rev-parse", "HEAD") == base
+            assert (live / "local-settings.txt").read_text(encoding="utf-8") == "live settings"
+            assert stops == ["stop:502", "stop:501"] and not starts and not log.exists() and not marker.exists()
+        else:
+            assert git(live, "rev-parse", "HEAD") == candidate, result.stdout + result.stderr
+            assert (live / "promoted.txt").exists()
+            assert stops == ["stop:502", "stop:501"]
+            assert events.index("drain") < events.index("stop:502") < events.index("released") < events.index("start:backend")
+            record = json.loads(log.read_text(encoding="utf-8"))
+            assert record["timestamp"] and record["previous_oid"] == base and record["promoted_oid"] == candidate
+            assert Path(record["source_repo"]) == source
+            assert f"reset --hard {base}" in record["rollback_command"] and "restart_agent.ps1" in record["rollback_command"]
+            assert f"Previous main OID: {base}" in result.stdout and "reset --hard" in result.stdout
+            if mode == "promote-start-failed":
+                assert result.returncode != 0 and "Simulated backend startup failure" in result.stdout
+                assert starts == ["start:backend"] and not marker.exists()
+            else:
+                assert result.returncode == 0, result.stderr + result.stdout
+                assert starts == ["start:backend", "start:textual"] and marker.exists()
+    elif mode in {"success", "noninteractive", "noninteractive-legacy-closed"}:
         assert result.returncode == 0, result.stderr + result.stdout
         assert stops == ["stop:502", "stop:501"]
         assert starts == ["start:backend", "start:textual"]

@@ -117,7 +117,7 @@ def _render_pending_diff(self: AgentTextualApp) -> None:
         return
 
     label = {'git_commit': 'Git commit', 'git_push': 'Git push', 'sandbox_job': 'Sandbox job',
-             'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'Edit')
+             'sandbox_apply': 'Sandbox apply', 'runtime_promote': 'LIVE RUNTIME PROMOTION'}.get(edit.kind, 'Edit')
     metadata = Text(
         f"{label} #{edit.id} [{edit.kind}] {edit.status}\n{edit.path}\n\n",
         style="bold",

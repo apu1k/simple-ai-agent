@@ -22,7 +22,10 @@ class FileEdit:
 
 
 EditStatus = Literal["pending", "applying", "applied", "rejected", "outcome_unknown"]
-EditKind = Literal["edit", "create", "move", "delete", "copy", "git_commit", "git_push", "sandbox_job", "sandbox_apply"]
+EditKind = Literal[
+    "edit", "create", "move", "delete", "copy", "git_commit", "git_push", "sandbox_job", "sandbox_apply",
+    "runtime_promote",
+]
 
 
 @dataclass(frozen=True)
@@ -43,6 +46,15 @@ class GitPushPlan:
     remote: str
     remote_ref: str
     url_sha256: str
+
+
+@dataclass(frozen=True)
+class RuntimePromotePlan:
+    installation_root: str
+    source_repo_path: str
+    target_branch: str
+    base_oid: str
+    candidate_oid: str
 
 
 def validate_worker_model_settings(raw: object) -> dict[str, Any]:
@@ -188,3 +200,4 @@ class PendingEdit:
     git_push: GitPushPlan | None = None
     sandbox_job: SandboxJobPlan | None = None
     sandbox_apply: SandboxApplyPlan | None = None
+    runtime_promote: RuntimePromotePlan | None = None

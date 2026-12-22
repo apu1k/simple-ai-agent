@@ -1,5 +1,51 @@
 # Local restart helpers. Dot-source only; importing this file never stops a process.
 
+function Invoke-AgentPromotionGit {
+    param([string]$Repo, [string[]]$Arguments, [switch]$AllowMissing)
+    # Use the pinned checkouts, never inherited Git directories/indices or a
+    # network transport (including for partial-clone lazy fetches).
+    $saved = @(Get-ChildItem Env: | Where-Object Name -like 'GIT_*')
+    $settings = @{
+        GIT_ALLOW_PROTOCOL = 'file'; GIT_NO_LAZY_FETCH = '1'; GIT_NO_REPLACE_OBJECTS = '1'
+        GIT_OPTIONAL_LOCKS = '0'; GIT_TERMINAL_PROMPT = '0'
+    }
+    try {
+        foreach ($entry in $saved) { Remove-Item -LiteralPath "Env:$($entry.Name)" }
+        foreach ($name in $settings.Keys) { Set-Item -LiteralPath "Env:$name" -Value $settings[$name] }
+        $output = & git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c submodule.recurse=false -C $Repo @Arguments
+        if ($AllowMissing -and $LASTEXITCODE -eq 1) { return }
+        if ($LASTEXITCODE -ne 0) { throw "Promotion git $($Arguments[0]) failed (exit $LASTEXITCODE) in $Repo." }
+        return $output
+    }
+    finally {
+        foreach ($name in $settings.Keys) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        foreach ($entry in $saved) { Set-Item -LiteralPath "Env:$($entry.Name)" -Value $entry.Value }
+    }
+}
+
+function Assert-AgentPromotionHead {
+    param([string]$Repo, [string]$ExpectedOid, [string]$Branch)
+    $prefix = Invoke-AgentPromotionGit -Repo $Repo -Arguments @('rev-parse', '--show-prefix')
+    if ($prefix) { throw "Not a top-level Git checkout: $Repo" }
+    if ($Branch) {
+        $ref = Invoke-AgentPromotionGit -Repo $Repo -Arguments @('rev-parse', '--symbolic-full-name', 'HEAD')
+        if ($ref -cne "refs/heads/$Branch") { throw "Installation must be on $Branch, not detached: $Repo" }
+    }
+    $head = Invoke-AgentPromotionGit -Repo $Repo -Arguments @('rev-parse', '--verify', 'HEAD^{commit}')
+    if ($head -cne $ExpectedOid) { throw "HEAD drift in ${Repo}: expected $ExpectedOid, found $head." }
+    $dirty = Invoke-AgentPromotionGit -Repo $Repo -Arguments @('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+    $hidden = (Invoke-AgentPromotionGit -Repo $Repo -Arguments @('ls-files', '-v')) -cmatch '^[a-zS] '
+    if ($dirty -or $hidden) { throw "Checkout is not clean (or its index hides changes): $Repo" }
+}
+
+function Assert-AgentPromotionPreconditions {
+    param([string]$Project, [string]$Source, [string]$Branch, [string]$BaseOid, [string]$CandidateOid)
+    Assert-AgentPromotionHead -Repo $Project -ExpectedOid $BaseOid -Branch $Branch
+    Assert-AgentPromotionHead -Repo $Source -ExpectedOid $CandidateOid
+    # A separate local clone can know the ancestry before live has the object.
+    Invoke-AgentPromotionGit -Repo $Source -Arguments @('merge-base', '--is-ancestor', $BaseOid, $CandidateOid) | Out-Null
+}
+
 function Invoke-AgentRestartHttp {
     param(
         [Parameter(Mandatory)][string]$Path,
