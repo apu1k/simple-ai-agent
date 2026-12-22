@@ -22,10 +22,11 @@ from typing import Any, Literal, Protocol, Self
 from editing.model import validate_worker_model_settings
 from llm.base import LLMClient
 from night_shifts.backends.hyperv_socket import FramedSocketTransport
-from night_shifts.gate_b_iso import build_input_iso
+from night_shifts.gate_b_iso import build_frozen_input_iso, build_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
-from night_shifts.gate_b_profile import Profile, parse_profile
+from night_shifts.gate_b_profile import Profile, parse_profile, requires_snapshot
 from night_shifts.gate_b_runner import TransportFactory, run_attached_workspace_session
+from night_shifts.gate_b_stage import load_sealed_workspace
 from night_shifts.gate_c_agent import GateCError, GateCProgress, make_gate_c_session
 from night_shifts.gate_c_live import (
     _check_output_paths,
@@ -68,7 +69,6 @@ from night_shifts.sandbox_watcher import (
     write_quarantine_bundle,
 )
 from runtime.state import ModelSettings
-
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _RELOAD_MARKER = Path("logs/runtime-reload.generation")
@@ -331,7 +331,15 @@ class SandboxRunner:
                 return "cancelled", "cleaned", None, None
             profile = parse_profile(request.profile_json.encode("ascii"))
             work, review = request.work_root.resolve(), request.review_dir.resolve()
-            _check_output_paths(_source_paths(profile), work, review)
+            frozen = None
+            if requires_snapshot(profile):
+                if (request.snapshot_dir is None or request.snapshot_manifest_sha256 is None
+                        or work != request.work_root or review != request.review_dir):
+                    raise SandboxQueueError("missing frozen snapshot or unsafe run directory")
+                frozen = load_sealed_workspace(request.snapshot_dir, profile, request.preview_sha256,
+                                               request.snapshot_manifest_sha256)
+            else:
+                _check_output_paths(_source_paths(profile), work, review)
             if os.path.lexists(request.review_dir) and (review != request.review_dir or not review.is_dir()):
                 raise SandboxQueueError("unsafe review directory")
             error_code = "checkpoint_load_failed"
@@ -342,7 +350,8 @@ class SandboxRunner:
             if checkpoint is not None and checkpoint["exported"] is not None:
                 verify_export_sources(checkpoint["exported"], writable)
             error_code = "workspace_validation_failed"
-            preview = _verified_preview(profile, request.preview_sha256, allow_sensitive_names=request.allow_sensitive_names)
+            if frozen is None:
+                preview = _verified_preview(profile, request.preview_sha256, allow_sensitive_names=request.allow_sensitive_names)
             error_code = "disk_guard_failed"
             storage = _broker_storage_root(self.broker)
             disk_paths = {work, review}
@@ -357,11 +366,14 @@ class SandboxRunner:
             work.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix=f"{job.job_id}-", dir=work, ignore_cleanup_errors=True) as name:
                 root = Path(name)
-                preview_path = root / "preview.json"
-                preview_path.write_bytes(canonical(preview))
                 iso_path = root / "workspace.iso"
                 error_code = "workspace_staging_failed"
-                iso_info = build_input_iso(profile, preview_path, request.preview_sha256, iso_path)
+                if frozen is not None:
+                    iso_info = build_frozen_input_iso(frozen, iso_path)
+                else:
+                    preview_path = root / "preview.json"
+                    preview_path.write_bytes(canonical(preview))
+                    iso_info = build_input_iso(profile, preview_path, request.preview_sha256, iso_path)
                 if lease.cancellation_requested():
                     return "cancelled", "cleaned", None, None
                 limits = request.limits
@@ -721,6 +733,8 @@ def _enqueue(queue: SandboxQueue, args: argparse.Namespace) -> SandboxJob:
     with args.profile.open("rb") as stream:
         raw = stream.read(256 * 1024 + 1)
     profile = parse_profile(raw)
+    if requires_snapshot(profile):
+        raise ValueError("working_tree jobs must be approved through F9 to freeze the preview")
     work, review = args.work_root.resolve(), args.review_dir.resolve()
     _check_output_paths(_source_paths(profile), work, review)
     if review.exists():

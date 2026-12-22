@@ -445,7 +445,9 @@ def test_detached_runner_launch_uses_fixed_entrypoint(tmp_path, monkeypatch):
     process = SimpleNamespace(Popen=lambda *args, **kw: calls.append((args, kw)), DEVNULL=-3,
                               CREATE_NO_WINDOW=no_window, CREATE_NEW_PROCESS_GROUP=group)
     monkeypatch.setattr(sandbox_runner, 'subprocess', process)
-    monkeypatch.setattr(sandbox_runner, 'sys', SimpleNamespace(platform='win32', executable='trusted-python'))
+    windows = SimpleNamespace(platform='win32', executable='trusted-python')
+    monkeypatch.setattr(sandbox_runner, 'sys', windows)
+    monkeypatch.setattr(sandbox_job, 'sys', windows)
     db = tmp_path / 'queue.db'
     monkeypatch.setattr(sandbox_job, 'broker_installed', lambda: False)
     monkeypatch.setenv('AI_AGENT_SANDBOX_AUTO_START_RUNNER', '1')

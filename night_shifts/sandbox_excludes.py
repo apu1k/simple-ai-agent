@@ -11,6 +11,12 @@ from night_shifts.gate_b_profile import PreviewError, _patterns
 DEFAULT_SENSITIVE_EXCLUDES: tuple[str, ...] = (
     ".env*", "**/.env*", "providers.toml", "**/providers.toml", "*.pem", "**/*.pem", "*.key", "**/*.key",
 )
+# Match directories at any depth. The scanner also applies directory rules to
+# descendants, while allowing a later explicit ! rule to re-include a file.
+DEFAULT_WORKING_TREE_EXCLUDES = DEFAULT_SENSITIVE_EXCLUDES + tuple(f"**/{name}" for name in (
+    ".venv", "venv", ".agent_chat_history", ".agent_memory", ".agent_state", "logs", "__pycache__",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", "*.db", "*.sqlite", "*.sqlite3", "*.sqlite-wal", "*.sqlite-shm",
+))
 _MAX_IGNORE_BYTES = 32 * 1024
 
 

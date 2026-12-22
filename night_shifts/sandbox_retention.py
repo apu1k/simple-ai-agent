@@ -128,6 +128,8 @@ def prune_finished_runs(
     The queue has no review acknowledgement field. Callers must pass unreviewed
     job IDs in ``protected_job_ids``. Byte counts are logical regular-file sizes
     for whole folders successfully planned or removed, not allocated disk blocks.
+    Approval-time snapshots are part of their run folder: queued and paused
+    jobs keep them, and finished snapshots count toward the same on-disk floor.
     """
     if type(keep_finished) is not int or keep_finished < MIN_KEEP_FINISHED:
         raise ValueError(f"keep_finished must be an integer >= {MIN_KEEP_FINISHED}")

@@ -137,10 +137,17 @@ def _review(profile: Profile, raw: dict[str, Any], approved: str) -> _Review:
         settings = {"name": spec.name, "kind": spec.kind, "access": spec.access, "path": str(spec.path),
                     "revision_requested": spec.revision if spec.kind == "git" else None,
                     "upstream": spec.upstream, "allow_unpublished": spec.allow_unpublished,
-                    "include": list(spec.include), "exclude": list(spec.exclude)}
+                    "include": spec.include, "exclude": spec.exclude}
+        expected_fields = {"entries", "name", "kind", "access", "revision"}
+        if spec.input_mode == "working_tree":
+            expected_fields.add("input_mode")
+            settings["include_default_excludes"] = spec.include_default_excludes
         if (not isinstance(info, dict) or not isinstance(record, dict) or spec.name in reviewed
-                or any(info.get(key) != value for key, value in settings.items())
-                or set(record) != {"entries", "name", "kind", "access", "revision"}
+                or any(info.get(key) != value and not (isinstance(value, tuple) and info.get(key) == list(value))
+                       for key, value in settings.items())
+                or info.get("input_mode") != spec.input_mode
+                or set(record) != expected_fields
+                or record.get("input_mode") != ("working_tree" if spec.input_mode == "working_tree" else None)
                 or any(record[key] != settings[key] for key in ("name", "kind", "access"))):
             raise PreviewError(f"reviewed settings do not match source {spec.name!r}")
         revision, tip = record["revision"], info.get("upstream_tip")
@@ -149,8 +156,8 @@ def _review(profile: Profile, raw: dict[str, Any], approved: str) -> _Review:
         if spec.kind == "git":
             if (not isinstance(revision, str) or not OID.fullmatch(revision)
                     or (spec.revision != "HEAD" and revision != spec.revision)
-                    or (spec.allow_unpublished and tip is not None)
-                    or (not spec.allow_unpublished and (not isinstance(tip, str) or not OID.fullmatch(tip)))):
+                    or (spec.git_mode != "published" and tip is not None)
+                    or (spec.git_mode == "published" and (not isinstance(tip, str) or not OID.fullmatch(tip)))):
                 raise PreviewError(f"invalid reviewed Git provenance for {spec.name!r}")
         elif revision is not None or tip is not None:
             raise PreviewError("unexpected Git provenance on a folder source")
@@ -215,7 +222,12 @@ def _verify_payload(destination: Path, review: _Review, max_bytes: int) -> None:
 
 def stage_workspace(profile: Profile, preview_path: Path, approved: str, destination: Path) -> dict[str, str]:
     """Write only to a fresh child of an operator-controlled local directory."""
-    review = _review(profile, _read_review(preview_path), approved)
+    return stage_preview(profile, _read_review(preview_path), approved, destination)
+
+
+def stage_preview(profile: Profile, preview: dict[str, Any], approved: str, destination: Path) -> dict[str, str]:
+    # The live rescan below verifies every copied byte against this review.
+    review = _review(profile, preview, approved)
     if not destination.is_absolute() or ".." in destination.parts or len(destination.parts) < 3:
         raise PreviewError("destination must be an absolute new directory under a local work folder")
     portable(destination.parts[1:])
@@ -260,6 +272,49 @@ def stage_workspace(profile: Profile, preview_path: Path, approved: str, destina
                 raise PreviewError(f"could not remove incomplete staging directory {str(destination)!r}; do not use it") from exc
             raise
     return seal
+
+
+@dataclass(frozen=True)
+class SealedWorkspace:
+    path: Path
+    review: _Review
+    max_bytes: int
+
+    def verify_payload(self) -> None:
+        _verify_payload(self.path, self.review, self.max_bytes)
+
+
+def load_sealed_workspace(destination: Path, profile: Profile, approved: str, manifest_sha: str) -> SealedWorkspace:
+    """Read snapshot metadata no-follow, bound to the two digests in the queue.
+
+    Consumers verify the payload they use: the ISO builder verifies the whole
+    tree and its ISO readback; merge verifies the selected preimages.
+    """
+    expected_seal = {"preview_sha256": approved, "manifest_sha256": manifest_sha}
+    if not _is_sha(approved) or not _is_sha(manifest_sha):
+        raise PreviewError("invalid frozen snapshot digests")
+    with open_directory(destination) as root:
+        with root.file(_SEAL) as stream:
+            encoded = canonical(expected_seal)
+            if stream.read(len(encoded) + 1) != encoded:
+                raise PreviewError("frozen snapshot seal does not match the approved job")
+        with root.file(_MANIFEST) as stream:
+            data = stream.read(_MAX_REVIEW_BYTES + 1)
+    if len(data) > _MAX_REVIEW_BYTES:
+        raise PreviewError("frozen manifest exceeds its size limit")
+    manifest = json.loads(data, object_pairs_hook=_unique)
+    if sha256(manifest) != manifest_sha or data != canonical(manifest):
+        raise PreviewError("frozen manifest does not match the approved job")
+    records = manifest["sources"]
+    sources = {}
+    for spec, record in zip(profile.sources, records, strict=True):
+        mode = "working_tree" if spec.input_mode == "working_tree" else None
+        if (spec.name, spec.kind, spec.access, mode) != (
+            record["name"], record["kind"], record["access"], record.get("input_mode")
+        ):
+            raise PreviewError("frozen snapshot does not match the job profile")
+        sources[spec.name] = _ReviewedSource(record["revision"], None, _entries(record["entries"]))
+    return SealedWorkspace(destination, _Review(manifest, sources, approved, manifest_sha), profile.max_bytes)
 
 
 def main() -> int:

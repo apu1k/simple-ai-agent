@@ -1,4 +1,4 @@
-"""Read raw committed Git blobs; no checkout, filters, lazy fetch or network."""
+"""Read Git metadata and raw blobs without checkout, filters, lazy fetch or network."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class GitTree:
     env: Mapping[str, str]
     revision: str
     upstream_tip: str | None
+    branch: str | None = None
 
     def command(self, *args: str) -> list[str]:
         return [str(self.exe), "--no-replace-objects", *self.checkout.git_args(),
@@ -41,7 +42,19 @@ class GitTree:
     @contextmanager
     def reader(self, *args: str, batch: bool = False) -> Iterator[tuple[IO[bytes] | None, IO[bytes]]]:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        with subprocess.Popen(self.command(*args), cwd=self.exe.parent, env=self.env,
+        cwd, env = self.exe.parent, self.env
+        if args[0] == "ls-files":
+            cwd = self.checkout.work_tree
+            args = ("-c", "core.fsmonitor=false", *args)
+            if "--exclude-standard" in args:
+                # ls-files applies ignore rules without running clean/smudge
+                # filters. Honor the user's standard global ignore file too.
+                env = {**env, **{key: value for key, value in os.environ.items() if key.upper() in {
+                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
+                }}}
+                if "GIT_CONFIG_GLOBAL" not in os.environ:
+                    del env["GIT_CONFIG_GLOBAL"]
+        with subprocess.Popen(self.command(*args), cwd=cwd, env=env,
                               stdin=subprocess.PIPE if batch else subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags) as process:
             assert process.stdout is not None
@@ -60,25 +73,40 @@ class GitTree:
                     process.kill()
 
     def listing(self, stream: IO[bytes]) -> Iterator[tuple[str, str, str, tuple[str, ...]]]:
-        tail = b""
-        while block := stream.read(64 * 1024):
-            *records, tail = (tail + block).split(b"\0")
-            for record in records:
-                if len(record) > 8192:
-                    raise PreviewError("oversized Git tree entry")
-                try:
-                    header, path = record.split(b"\t", 1)
-                    mode, kind, oid = header.decode("ascii").split()
-                    parts = tuple(path.decode("utf-8").split("/"))
-                except (ValueError, UnicodeError) as exc:
-                    raise PreviewError("malformed or non-UTF-8 Git tree entry") from exc
-                if not OID.fullmatch(oid) or any(part.casefold() == ".git" for part in parts):
-                    raise PreviewError("invalid Git tree object or reserved .git path")
-                yield mode, kind, oid, parts
-            if len(tail) > 8192:
-                raise PreviewError("oversized Git tree entry")
-        if tail:
-            raise PreviewError("Git tree listing was truncated")
+        for record in git_records(stream):
+            try:
+                header, path = record.split(b"\t", 1)
+                mode, kind, oid = header.decode("ascii").split()
+                parts = git_path(path)
+            except (ValueError, UnicodeError) as exc:
+                raise PreviewError("malformed or non-UTF-8 Git tree entry") from exc
+            if not OID.fullmatch(oid):
+                raise PreviewError("invalid Git tree object")
+            yield mode, kind, oid, parts
+
+
+def git_records(stream: IO[bytes]) -> Iterator[bytes]:
+    tail = b""
+    while block := stream.read(64 * 1024):
+        *records, tail = (tail + block).split(b"\0")
+        for record in records:
+            if len(record) > 8192:
+                raise PreviewError("oversized Git listing entry")
+            yield record
+        if len(tail) > 8192:
+            raise PreviewError("oversized Git listing entry")
+    if tail:
+        raise PreviewError("Git listing was truncated")
+
+
+def git_path(path: bytes) -> tuple[str, ...]:
+    try:
+        parts = tuple(path.decode("utf-8").split("/"))
+    except UnicodeError as exc:
+        raise PreviewError("non-UTF-8 Git path") from exc
+    if any(part.casefold() == ".git" for part in parts):
+        raise PreviewError("reserved .git path")
+    return parts
 
 
 def blob_size(writer: IO[bytes], reader: IO[bytes], oid: str) -> int:
@@ -93,7 +121,7 @@ def blob_size(writer: IO[bytes], reader: IO[bytes], oid: str) -> int:
 
 
 @contextmanager
-def open_git(source: Source) -> Iterator[GitTree]:
+def open_git(source: Source, *, report_branch: bool = False) -> Iterator[GitTree]:
     # The local Git installation, config and object store are trusted.
     with ExitStack() as stack:
         try:
@@ -127,14 +155,27 @@ def open_git(source: Source) -> Iterator[GitTree]:
                 raise PreviewError(f"Git reference is unavailable locally: {rev!r}")
             return oid
 
+        def branch_name() -> str | None:
+            result = run("symbolic-ref", "--quiet", "HEAD")
+            if result.returncode == 1 or (result.returncode == 0 and not result.stdout.startswith(b"refs/heads/")):
+                return None
+            if result.returncode != 0:
+                raise PreviewError("could not read the current Git branch")
+            return result.stdout.removeprefix(b"refs/heads/").rstrip(b"\n").decode("utf-8", errors="replace")
+
+        if source.git_mode == "working_tree" and source.revision != "HEAD":
+            raise PreviewError("working_tree input_mode requires revision HEAD")
         revision = resolve(source.revision, peel=True)
         if source.revision != "HEAD" and source.revision != revision:
             raise PreviewError("the pinned Git object must be the commit itself, not a tag")
         tip = None
-        if not source.allow_unpublished:
+        if source.git_mode == "published":
             if source.upstream is None or run("symbolic-ref", "-q", source.upstream).returncode != 1:
                 raise PreviewError("use a direct local remote-tracking branch, not a symbolic reference")
             tip = resolve(source.upstream, peel=False)
             if run("merge-base", "--is-ancestor", revision, tip).returncode != 0:
                 raise PreviewError("commit is not proven reachable from the local upstream tip; fetch first or opt in")
-        yield GitTree(checkout, exe, env, revision, tip)
+        branch = branch_name() if report_branch or source.input_mode is not None else None
+        yield GitTree(checkout, exe, env, revision, tip, branch)
+        if source.git_mode == "working_tree" and (resolve("HEAD", peel=True), branch_name()) != (revision, branch):
+            raise PreviewError("working tree HEAD changed during snapshot")

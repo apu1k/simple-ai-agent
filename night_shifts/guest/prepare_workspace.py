@@ -239,7 +239,8 @@ def _chown_tree(path: Path, uid: int, gid: int) -> None:
             chown(Path(root) / f, uid, gid)
 
 
-def _init_git_baseline(repo_dir: Path, *, uid: int | None = None, gid: int | None = None) -> None:
+def _init_git_baseline(repo_dir: Path, *, uid: int | None = None, gid: int | None = None,
+                       raw_bytes: bool = False) -> None:
     """Create a local baseline commit inside the writable copy so git diff tracks all edits."""
     env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -258,18 +259,29 @@ def _init_git_baseline(repo_dir: Path, *, uid: int | None = None, gid: int | Non
             "env": env,
             "capture_output": True,
             "text": True,
-            "check": False,
         }
         geteuid = getattr(os, "geteuid", None)
         if os.name == "posix" and uid is not None and gid is not None and geteuid is not None and geteuid() == 0:
             kwargs["user"] = uid
             kwargs["group"] = gid
-        res = subprocess.run(["git", *args], **kwargs)
+        res = subprocess.run(["git", *args], check=False, **kwargs)
         if res.returncode != 0:
             raise WorkspacePrepError(f"git {' '.join(args)} failed: {res.stderr.strip()}")
 
     run_git("init", "-q", "-b", "baseline")
-    run_git("add", "-A")
+    if raw_bytes:
+        run_git("config", "core.autocrlf", "false")
+        # Highest precedence, even over a nested .gitattributes from the ISO.
+        # Working-tree inputs are already checkout bytes, not clean-filtered
+        # blobs. Keep the same bytes in the index, diffs, and checkpoint replay.
+        info = repo_dir / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_bytes(b"* -text -crlf !eol !filter !working-tree-encoding -ident !diff\n")
+        if uid is not None and gid is not None and getattr(os, "geteuid", lambda: -1)() == 0:
+            os.chown(info / "attributes", uid, gid)
+    # The ISO manifest is already policy-filtered; .gitignore must not drop
+    # files that were tracked (or deliberately included) on the host.
+    run_git("add", "-A", "-f")
     run_git("commit", "-q", "--allow-empty", "-m", "night-shift-baseline")
 
 
@@ -330,7 +342,7 @@ def prepare_workspace(
             if uid is not None and gid is not None:
                 _chown_tree(dst, uid, gid)
             if kind == "git":
-                _init_git_baseline(dst, uid=uid, gid=gid)
+                _init_git_baseline(dst, uid=uid, gid=gid, raw_bytes=source.get("input_mode") == "working_tree")
             if os.name == "posix":
                 os.symlink(str(dst), str(link_path), target_is_directory=True)
             guest_path = str(dst)

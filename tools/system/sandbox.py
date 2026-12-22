@@ -37,14 +37,17 @@ def _opt(kind: str, description: str, default: Any = None, **bounds: Any) -> dic
 
 
 _WORKSPACE: dict[str, str | dict[str, Any]] = {
-    'repo_path': _opt('string', 'Local committed Git checkout, relative to agent cwd or absolute.', ''),
+    'repo_path': _opt('string', 'Local Git checkout, relative to agent cwd or absolute.', ''),
     'profile_path': _opt('string', 'Local multi-source profile JSON. Exactly one workspace path is required.', ''),
+    'input_mode': _opt('string', 'Git input: published (requires upstream), committed, or working_tree (HEAD only). '
+                       'Omit to use legacy upstream/allow_unpublished behavior. Repo_path only.',
+                       enum=['published', 'committed', 'working_tree']),
     'revision': _opt('string', 'HEAD (default) or an exact commit OID; repo_path only.'),
     'upstream': _opt('string', 'Local refs/remotes/... reference for a publication check; repo_path only.'),
     'allow_unpublished': _opt('boolean', 'Allow local commits; defaults to true without upstream. Repo_path only.'),
     'exclude': _opt('array', 'Ordered slash-separated exclusion globs; ! re-includes a match. Repo_path only.',
                     items={'type': 'string'}, maxItems=64),
-    'include_default_excludes': _opt('boolean', 'Exclude common sensitive filenames by default; repo_path only.', True),
+    'include_default_excludes': _opt('boolean', 'Apply default exclusions (also private/runtime files for working_tree); repo_path only.', True),
     'access': _opt('string', 'Repo access; defaults to writable.', enum=['read-only', 'writable']),
 }
 
@@ -71,11 +74,12 @@ def _json(value: object) -> str:
 def sandbox_preview(state: AgentState, repo_path: str = '', profile_path: str = '', revision: str | None = None,
                     upstream: str | None = None, allow_unpublished: bool | None = None,
                     exclude: list[str] | None = None, access: str | None = None,
-                    include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES) -> str:
+                    include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES,
+                    input_mode: str | None = None) -> str:
     try:
         _, profile = build_profile_for_tool(state.cwd, repo_path=repo_path, profile_path=profile_path, revision=revision,
                                             upstream=upstream, allow_unpublished=allow_unpublished, exclude=exclude,
-                                            access=access, include_default_excludes=include_default_excludes)
+                                            access=access, include_default_excludes=include_default_excludes, input_mode=input_mode)
         return _json({**compute_preview(profile), 'broker_installed': broker_installed()})
     except (OSError, PreviewError):
         return 'Error: Could not read the local profile or build a complete Sandbox preview.'
@@ -160,7 +164,7 @@ def propose_sandbox_job(
     reasoning_effort: str | None = None, thinking_level: str | None = None,
     allowed_write_globs: list[str] | None = None, denied_write_globs: list[str] | None = None,
     compact_every_steps: int = 16, max_cost_usd: float = 0.0, max_stalled_epochs: int = 3, allow_overlap: bool = True,
-    verify_command: str = '', verify_source: str = '',
+    verify_command: str = '', verify_source: str = '', input_mode: str | None = None,
 ) -> str:
     try:
         if type(compact_trigger_kb) is not int or not 0 <= compact_trigger_kb < 2048:
@@ -182,7 +186,7 @@ def propose_sandbox_job(
         path, profile = build_profile_for_tool(state.cwd, repo_path=repo_path, profile_path=profile_path,
                                                revision=revision, upstream=upstream, allow_unpublished=allow_unpublished,
                                                exclude=exclude, access=access,
-                                               include_default_excludes=include_default_excludes)
+                                               include_default_excludes=include_default_excludes, input_mode=input_mode)
         path, plan, preview = prepare_sandbox_job(path, profile, provider=target, model=model, task_prompt=task_prompt,
                                                   limits=limits, depends_on_job_id=depends_on_job_id or None,
                                                   allow_sensitive_names=allow_sensitive_names, model_settings=settings,

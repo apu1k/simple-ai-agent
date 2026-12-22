@@ -9,13 +9,14 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Protocol
 
-from night_shifts.gate_b_files import Directory, open_directory, signature
-from night_shifts.gate_b_git import blob_size, open_git
+from night_shifts.gate_b_files import Directory, _extended, open_directory, signature
+from night_shifts.gate_b_git import GitTree, blob_size, git_path, git_records, open_git
 from night_shifts.gate_b_profile import (
     MAX_DEPTH,
     PreviewError,
@@ -25,6 +26,10 @@ from night_shifts.gate_b_profile import (
     load_profile,
     matches,
     portable,
+)
+from night_shifts.sandbox_excludes import (
+    DEFAULT_WORKING_TREE_EXCLUDES,
+    load_sandboxignore,
 )
 
 _MAX_ENTRIES = 200_000
@@ -82,6 +87,30 @@ class _CopySink(Protocol):
     def file(self, path: str, stream: IO[bytes], length: int, mode: str) -> str: ...
 
 
+@contextmanager
+def _working_file(root: Directory, parts: tuple[str, ...], *, gitlink: bool) -> Iterator[IO[bytes] | None]:
+    """Open a selected file no-follow, distinguishing deletions from unsafe links."""
+    with ExitStack() as stack:
+        for index, part in enumerate(parts):
+            target = part if root.posix_fd is not None else _extended(root.path / part)
+            try:
+                info = os.stat(target, dir_fd=root.posix_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                yield None
+                return
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                raise PreviewError(f"link or reparse point in working tree: {'/'.join(parts)!r}")
+            if index == len(parts) - 1:
+                if gitlink and stat.S_ISDIR(info.st_mode):
+                    raise PreviewError(f"Git submodule or nested checkout in working tree: {'/'.join(parts)!r}")
+                yield None if stat.S_ISDIR(info.st_mode) else stack.enter_context(root.file(part))
+                return
+            if stat.S_ISREG(info.st_mode):  # A directory was replaced by a file.
+                yield None
+                return
+            root = stack.enter_context(root.child(part))
+
+
 @dataclass
 class _Scan:
     source: Source
@@ -96,6 +125,9 @@ class _Scan:
     files: int = 0
     revision: str | None = None
     upstream_tip: str | None = None
+    branch: str | None = None
+    dirty_counts: dict[str, int] = field(default_factory=lambda: {"modified": 0, "added": 0, "deleted": 0})
+    effective_exclude: tuple[str, ...] = ()
 
     def exclude(self, parts: tuple[str, ...]) -> bool:
         excluded = False
@@ -125,7 +157,7 @@ class _Scan:
             path = portable(parts[:depth])
             self._entry(path, {"path": path, "kind": "directory"})
 
-    def file(self, parts: tuple[str, ...], stream: IO[bytes], length: int, mode: str) -> None:
+    def file(self, parts: tuple[str, ...], stream: IO[bytes], length: int, mode: str) -> str:
         path = portable(parts)
         self.directory(parts[:-1])
         self.budget.bytes(length)
@@ -133,6 +165,7 @@ class _Scan:
         self._entry(path, {"path": path, "kind": "file", "size": length, "sha256": digest, "mode": mode})
         self.size += length
         self.files += 1
+        return digest
 
     def folder(self, directory: Directory, prefix: tuple[str, ...] = ()) -> None:
         for name, is_dir in directory.entries():
@@ -159,11 +192,94 @@ class _Scan:
                     if stream.read(1) or signature(before) != signature(os.fstat(stream.fileno())):
                         raise PreviewError(f"file changed while it was being read: {'/'.join(parts)!r}")
 
+    def working_tree(self, git: GitTree) -> None:
+        # The base and index together define tracked paths (including staged
+        # additions and staged removals). Git supplies only names, never bytes
+        # or stat-cache decisions for the live payload.
+        base: dict[tuple[str, ...], tuple[str, str]] = {}
+        index: dict[tuple[str, ...], str] = {}
+        others: set[tuple[str, ...]] = set()
+        with git.reader("ls-tree", "--full-tree", "-rz", git.revision) as (_, listing):
+            for mode, _, oid, parts in git.listing(listing):
+                self.budget.entry(parts)
+                base[parts] = (mode, oid)
+        with git.reader("ls-files", "--stage", "-z", "--") as (_, listing):
+            for record in git_records(listing):
+                header, _, raw = record.partition(b"\t")
+                fields = header.split()
+                if len(fields) != 3 or not raw:
+                    raise PreviewError("invalid Git index entry")
+                parts = git_path(raw)
+                if parts not in base and parts not in index:
+                    self.budget.entry(parts)
+                mode = fields[0].decode("ascii")
+                # Unmerged stages may disagree on mode. Prefer stage 0/ours
+                # for the Windows executable bit; reject current gitlinks.
+                if parts not in index or fields[2] == b"2" or mode == "160000":
+                    index[parts] = mode
+        with git.reader("ls-files", "--others", "--exclude-standard", "-z", "--") as (_, listing):
+            for record in git_records(listing):
+                parts = git_path(record.removesuffix(b"/"))
+                self.budget.entry(parts)
+                if record.endswith(b"/"):
+                    index[parts] = "160000"  # Untracked nested Git checkout.
+                else:
+                    others.add(parts)
+
+        defaults = DEFAULT_WORKING_TREE_EXCLUDES if self.source.include_default_excludes else ()
+        local_rules = (*load_sandboxignore(self.source.path), *self.source.exclude)
+        self.effective_exclude = (*defaults, *local_rules)
+        with (open_directory(self.source.path) as root,
+              git.reader("cat-file", "--batch", batch=True) as (stdin, blobs)):
+            assert stdin is not None
+            for parts in sorted(base.keys() | index.keys() | others):
+                def applies(rule: str, path: tuple[str, ...]) -> bool:
+                    return any(matches(rule, path[:n]) for n in range(1, len(path) + 1))
+
+                folded = tuple(part.casefold() for part in parts)
+                excluded = any(applies(rule, folded) for rule in defaults)
+                for rule in local_rules:
+                    if applies(rule.removeprefix("!"), parts):
+                        excluded = not rule.startswith("!")
+                if excluded:
+                    self.excluded += 1
+                    continue
+                if not self.include(parts):
+                    self.not_included += 1
+                    continue
+                path = portable(parts)
+                base_mode, oid = base.get(parts, ("100644", None))
+                index_mode = index.get(parts, base_mode)
+                with _working_file(root, parts, gitlink=index_mode == "160000") as stream:
+                    if stream is None:
+                        self.dirty_counts["deleted"] += int(oid is not None)
+                        continue
+                    before = os.fstat(stream.fileno())
+                    executable = (index_mode == "100755" if os.name == "nt" else before.st_mode & stat.S_IXUSR)
+                    mode = "100755" if executable else "100644"
+                    digest = self.file(parts, stream, before.st_size, mode)
+                    if stream.read(1) or signature(before) != signature(os.fstat(stream.fileno())):
+                        raise PreviewError(f"file changed while it was being read: {path!r}")
+                if oid is None:
+                    self.dirty_counts["added"] += 1
+                elif mode != base_mode:
+                    self.dirty_counts["modified"] += 1
+                else:
+                    size = blob_size(stdin, blobs, oid)
+                    # Compare raw bytes, not Git's normalized/filtered view.
+                    self.dirty_counts["modified"] += int(_hash_stream(blobs, size) != digest)
+                    if blobs.read(1) != b"\n":
+                        raise PreviewError("Git blob delimiter is missing")
+
     def git(self) -> None:
         with open_git(self.source) as git:
             self.revision, self.upstream_tip = git.revision, git.upstream_tip
+            self.branch = git.branch
             if self.sink is not None:
                 self.sink.bind_git(git.revision, git.upstream_tip)
+            if self.source.git_mode == "working_tree":
+                self.working_tree(git)
+                return
             with (git.reader("ls-tree", "--full-tree", "-rtz", git.revision) as (_, listing),
                   git.reader("cat-file", "--batch", batch=True) as (stdin, blobs)):
                 assert stdin is not None
@@ -191,7 +307,9 @@ class _Scan:
 
     def manifest(self) -> dict[str, object]:
         return {"name": self.source.name, "kind": self.source.kind, "access": self.source.access,
-                "revision": self.revision, "entries": [self.entries[path] for path in sorted(self.entries)]}
+                "revision": self.revision,
+                **({"input_mode": "working_tree"} if self.source.input_mode == "working_tree" else {}),
+                "entries": [self.entries[path] for path in sorted(self.entries)]}
 
     def summary(self) -> dict[str, object]:
         return {"name": self.source.name, "kind": self.source.kind, "access": self.source.access,
@@ -200,7 +318,12 @@ class _Scan:
                 "allow_unpublished": self.source.allow_unpublished, "include": self.source.include,
                 "exclude": self.source.exclude, "files": self.files, "directories": len(self.entries) - self.files,
                 "bytes": self.size, "excluded_entries": self.excluded, "not_included_files": self.not_included,
-                "sensitive_name_warnings": sorted(self.warnings)}
+                "sensitive_name_warnings": sorted(self.warnings),
+                **({"input_mode": self.source.input_mode, "branch": self.branch, "base_commit": self.revision}
+                   if self.source.input_mode is not None else {}),
+                **({"dirty_counts": self.dirty_counts, "effective_exclude": self.effective_exclude,
+                    "include_default_excludes": self.source.include_default_excludes}
+                   if self.source.input_mode == "working_tree" else {})}
 
 
 def build_preview(profile: Profile) -> dict[str, object]:

@@ -204,12 +204,14 @@ def test_parallel_atomic_claim_uses_scope_under_contention(tmp_path: Path) -> No
         assert {job.job_id for job in pool.map(claim, range(2)) if job is not None} == {first.job_id, second.job_id}
 
 
-def test_policy_column_migrates_and_readonly_legacy_rows_default(tmp_path: Path) -> None:
+def test_policy_and_snapshot_columns_migrate_with_legacy_defaults(tmp_path: Path) -> None:
     db = tmp_path / 'queue.db'
     queue = SandboxQueue(db)
     legacy = queue.enqueue(_request(tmp_path, 'legacy'))
     with closing(sqlite3.connect(db)) as connection, connection:
         connection.execute('ALTER TABLE sandbox_jobs DROP COLUMN policy_json')
+        connection.execute('ALTER TABLE sandbox_jobs DROP COLUMN snapshot_manifest_sha256')
+    assert legacy.request.snapshot_dir is None
     assert SandboxQueue(db, read_only=True).get(legacy.job_id) == legacy
     queue = SandboxQueue(db)
     assert queue.get(legacy.job_id) == legacy

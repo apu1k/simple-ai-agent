@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import unicodedata
@@ -12,11 +13,23 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from editing.model import EditStatus, SandboxJobPlan, resolve_sandbox_verify_source, validate_sandbox_verification
+from editing.model import (
+    EditStatus,
+    SandboxJobPlan,
+    resolve_sandbox_verify_source,
+    validate_sandbox_verification,
+)
 from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_git import open_git
 from night_shifts.gate_b_preview import build_preview, canonical
-from night_shifts.gate_b_profile import PreviewError, Profile, Source, parse_profile
+from night_shifts.gate_b_profile import (
+    PreviewError,
+    Profile,
+    Source,
+    parse_profile,
+    requires_snapshot,
+)
+from night_shifts.gate_b_stage import stage_preview
 from night_shifts.gate_c_live import _reject_elevated_host
 from night_shifts.sandbox_broker_client import SandboxBrokerClient
 from night_shifts.sandbox_broker_protocol import SandboxBrokerError
@@ -32,7 +45,11 @@ from night_shifts.sandbox_queue import (
     SandboxQueue,
     SandboxQueueError,
 )
-from night_shifts.sandbox_runner import _verified_preview, default_queue_db_path, spawn_supervisor
+from night_shifts.sandbox_runner import (
+    _verified_preview,
+    default_queue_db_path,
+    spawn_supervisor,
+)
 
 
 def default_runs_root() -> Path:
@@ -63,6 +80,7 @@ def build_profile_for_tool(
     cwd: Path, *, repo_path: str = '', profile_path: str = '', revision: str | None = None,
     upstream: str | None = None, allow_unpublished: bool | None = None, exclude: list[str] | None = None,
     access: str | None = None, include_default_excludes: bool | _DefaultExcludes = DEFAULT_EXCLUDES,
+    input_mode: str | None = None,
 ) -> tuple[Path, Profile]:
     if (not isinstance(repo_path, str) or not isinstance(profile_path, str)
             or bool(repo_path.strip()) == bool(profile_path.strip())):
@@ -72,21 +90,28 @@ def build_profile_for_tool(
     location = Path(os.path.abspath(cwd / Path(selected_path).expanduser()))
     if profile_path.strip():
         if (include_default_excludes is not DEFAULT_EXCLUDES
-                or any(value is not None for value in (revision, upstream, allow_unpublished, exclude, access))):
-            raise ValueError('Revision, upstream, allow_unpublished, exclude, access and include_default_excludes '
-                             'are for repo_path only')
+                or any(value is not None for value in (revision, upstream, allow_unpublished, exclude, access, input_mode))):
+            raise ValueError('Revision, upstream, allow_unpublished, exclude, access, input_mode and '
+                             'include_default_excludes are for repo_path only')
         with open_directory(location.parent) as directory, directory.file(location.name) as stream:
             profile = parse_profile(stream.read(256 * 1024 + 1))
     else:
         enabled = True if include_default_excludes is DEFAULT_EXCLUDES else include_default_excludes
         if not isinstance(enabled, bool):
             raise ValueError('include_default_excludes must be a boolean')
-        rules = resolve_repo_excludes(location, exclude=exclude, include_default_excludes=enabled)
+        if input_mode not in (None, 'published', 'committed', 'working_tree'):
+            raise ValueError('input_mode must be published, committed or working_tree')
+        rules = ([] if exclude is None else exclude) if input_mode == 'working_tree' else resolve_repo_excludes(
+            location, exclude=exclude, include_default_excludes=enabled,
+        )
+        allow = (upstream is None if input_mode is None else input_mode != 'published')
         profile = parse_profile(canonical({'version': 1, 'sources': [{
             'name': 'code', 'kind': 'git', 'path': str(location),
             'access': 'writable' if access is None else access,
             'revision': 'HEAD' if revision is None else revision, 'upstream': upstream,
-            'allow_unpublished': upstream is None if allow_unpublished is None else allow_unpublished,
+            'allow_unpublished': allow if allow_unpublished is None else allow_unpublished,
+            **({'input_mode': input_mode} if input_mode is not None else {}),
+            **({'include_default_excludes': enabled} if input_mode == 'working_tree' else {}),
             'exclude': rules,
         }]}))
     _check_paths(profile, default_queue_db_path(), default_runs_root())
@@ -101,6 +126,10 @@ def _profile_json(profile: Profile) -> str:
         if source.kind != 'git':
             for key in ('revision', 'upstream', 'allow_unpublished'):
                 item.pop(key)
+        if source.input_mode is None:
+            item.pop('input_mode')
+        if source.input_mode != 'working_tree':
+            item.pop('include_default_excludes')
         sources.append(item)
     raw = canonical({'version': 1, 'max_bytes': profile.max_bytes, 'sources': sources})
     parse_profile(raw)  # Enforce size and schema on the persisted form too.
@@ -112,7 +141,7 @@ def pin_git_revisions(profile: Profile) -> Profile:
     changed = False
     pinned: list[Source] = []
     for source in profile.sources:
-        if source.kind == 'git' and source.revision == 'HEAD':
+        if source.kind == 'git' and source.revision == 'HEAD' and source.input_mode != 'working_tree':
             with open_git(source) as git:
                 pinned.append(replace(source, revision=git.revision))
             changed = True
@@ -122,12 +151,25 @@ def pin_git_revisions(profile: Profile) -> Profile:
 
 
 def compute_preview(profile: Profile) -> dict[str, Any]:
-    preview = build_preview(pin_git_revisions(profile))
+    profile = pin_git_revisions(profile)
+    preview = build_preview(profile)
     sources = preview['sources']
     assert isinstance(sources, list)
     fields = ('name', 'kind', 'access', 'path', 'revision', 'files', 'bytes', 'sensitive_name_warnings')
     summary = {key: preview[key] for key in ('preview_sha256', 'total_files', 'total_bytes')}
-    summary['sources'] = [{key: source[key] for key in fields} for source in sources]
+    summary['sources'] = []
+    for spec, raw in zip(profile.sources, sources, strict=True):
+        source = {key: raw[key] for key in fields}
+        if spec.kind == 'git':
+            branch = raw.get('branch')
+            if spec.input_mode is None:
+                # Keep legacy approvals/digests insensitive to branch renames.
+                with open_git(spec, report_branch=True) as git:
+                    branch = git.branch
+            source.update(input_mode=spec.git_mode, branch=branch, base_commit=raw['revision'])
+        if spec.input_mode == 'working_tree':
+            source.update(dirty_counts=raw['dirty_counts'], effective_exclude=raw['effective_exclude'])
+        summary['sources'].append(source)
     if len(canonical(summary)) > 64 * 1024:
         raise ValueError('Sandbox preview has too many warnings to review; narrow the workspace or exclude sensitive files')
     return summary
@@ -238,15 +280,21 @@ def prepare_sandbox_job(
     if warnings:
         lines.append('WARNING: Credential-like filenames are included under the requested override. Verify every warning.')
     for source, spec in zip(summary['sources'], profile.sources, strict=True):
-        exclusions = ', '.join(ascii(rule) for rule in spec.exclude)
+        rules = source.get('effective_exclude', spec.exclude)
+        exclusions = ', '.join(ascii(rule) for rule in rules)
         if len(exclusions) > 512:
             exclusions = exclusions[:512] + '… (truncated)'
         lines.append(f"- {source['name']}: {source['kind']} ({source['access']}), "
                      f"{source['files']} files / {source['bytes']} bytes")
         lines.append(f"  Path: {source['path']}")
-        lines.append(f"  Exclusions ({len(spec.exclude)} rules, in order): {exclusions or 'none'}")
+        lines.append(f"  Exclusions ({len(rules)} rules, in order): {exclusions or 'none'}")
         if source['revision'] is not None:
-            lines.append(f"  Commit: {source['revision']}")
+            branch = ascii(source['branch']) if source['branch'] is not None else '(detached HEAD)'
+            lines.append(f"  Branch: {branch} · Base commit: {source['base_commit']} · Snapshot mode: {source['input_mode']}")
+        if source.get('input_mode') == 'working_tree':
+            counts = source['dirty_counts']
+            lines.append(f"  Selected snapshot vs HEAD: Modified {counts['modified']} / Added {counts['added']} / "
+                         f"Deleted {counts['deleted']}")
         for name in source['sensitive_name_warnings']:
             lines.append(f'  WARNING: {name!r}')
     lines.extend(('', 'Exact task to send (do not include secrets):', '---', task_prompt))
@@ -302,7 +350,7 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
         _check_paths(profile, db_path, runs_root)
         if not re.fullmatch(r'sbx-[0-9a-f]{32}', plan.job_id):
             raise ValueError('invalid approved job ID')
-        _verified_preview(profile, plan.preview_sha256, allow_sensitive_names=plan.allow_sensitive_names)
+        preview = _verified_preview(profile, plan.preview_sha256, allow_sensitive_names=plan.allow_sensitive_names)
         job_root = runs_root / plan.job_id
         if os.path.lexists(job_root):
             raise ValueError('Job output directory already exists')
@@ -315,12 +363,30 @@ def apply_sandbox_job(plan: SandboxJobPlan) -> tuple[EditStatus, str]:
         )
         if limits.verify_command or limits.verify_source:
             resolve_sandbox_verify_source(limits.verify_source, [s.name for s in profile.sources if s.access == 'writable'])
-        job = SandboxQueue(db_path).enqueue(ApprovedSandboxJob(
-            profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
-            model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',
-            limits=limits, preview_summary_json=plan.preview_summary_json, depends_on_job_id=plan.depends_on_job_id,
-            allow_sensitive_names=plan.allow_sensitive_names, model_settings=plan.model_settings, policy=plan.policy,
-        ), job_id=plan.job_id)
+        queue = SandboxQueue(db_path)
+        manifest_sha = None
+        created_run = False
+        try:
+            if requires_snapshot(profile):
+                runs_root.mkdir(parents=True, exist_ok=True)
+                with open_directory(runs_root, allow_dir_writes=True):
+                    job_root.mkdir(mode=0o700, exist_ok=False)
+                created_run = True
+                seal = stage_preview(profile, preview, plan.preview_sha256, job_root / 'snapshot')
+                manifest_sha = seal['manifest_sha256']
+            job = queue.enqueue(ApprovedSandboxJob(
+                profile_json=plan.profile_json, preview_sha256=plan.preview_sha256, provider=plan.provider,
+                model=plan.model, task_prompt=plan.task_prompt, work_root=job_root / 'work', review_dir=job_root / 'review',
+                limits=limits, preview_summary_json=plan.preview_summary_json, depends_on_job_id=plan.depends_on_job_id,
+                allow_sensitive_names=plan.allow_sensitive_names, model_settings=plan.model_settings, policy=plan.policy,
+                snapshot_manifest_sha256=manifest_sha,
+            ), job_id=plan.job_id)
+        except (OSError, ValueError, RuntimeError):
+            # SQLite errors are intentionally not caught here: do not remove a
+            # snapshot if the queue transaction's outcome is unknown.
+            if created_run:
+                shutil.rmtree(job_root, ignore_errors=True)
+            raise
     except SandboxQueueError as exc:
         return 'rejected', f'Sandbox job was not queued: {exc}.'
     except (PreviewError, OSError, ValueError, RuntimeError):

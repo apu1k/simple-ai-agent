@@ -99,7 +99,7 @@ def test_migrate_legacy_status_constraint_and_limits(tmp_path):
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.executescript(sandbox_queue._JOBS_SCHEMA.replace("'paused',", '').replace(
             ',\n    resume_count INTEGER NOT NULL DEFAULT 0', '',
-        ))
+        ).replace('    snapshot_manifest_sha256 TEXT,\n', ''))
         conn.execute(
             "INSERT INTO sandbox_jobs(job_id,created_at,updated_at,status,cleanup_status,profile_json,preview_sha256,"
             "preview_summary_json,provider,model,task_prompt,limits_json,work_root,review_dir) "
@@ -108,6 +108,7 @@ def test_migrate_legacy_status_constraint_and_limits(tmp_path):
              str(tmp_path / 'review')),
         )
     [old] = SandboxQueue(db, read_only=True).list_jobs()
+    assert old.request.snapshot_dir is None and old.request.snapshot_manifest_sha256 is None
     queue = SandboxQueue(db)
     assert queue.get(old.job_id) == old
     dependent = queue.enqueue(replace(old.request, review_dir=tmp_path / 'dependent', depends_on_job_id=old.job_id))

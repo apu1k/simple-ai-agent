@@ -25,6 +25,9 @@ _MAX_PROFILE_BYTES = 256 * 1024
 MAX_DEPTH = 64
 
 
+InputMode = Literal["published", "committed", "working_tree"]
+
+
 @dataclass(frozen=True)
 class Source:
     name: str
@@ -36,12 +39,22 @@ class Source:
     revision: str = "HEAD"
     upstream: str | None = None
     allow_unpublished: bool = False
+    input_mode: InputMode | None = None
+    include_default_excludes: bool = True  # working_tree only; legacy rules are unchanged
+
+    @property
+    def git_mode(self) -> InputMode:
+        return self.input_mode or ("committed" if self.allow_unpublished else "published")
 
 
 @dataclass(frozen=True)
 class Profile:
     sources: tuple[Source, ...]
     max_bytes: int = _DEFAULT_BYTES
+
+
+def requires_snapshot(profile: Profile) -> bool:
+    return any(source.input_mode == "working_tree" for source in profile.sources)
 
 
 def portable(parts: tuple[str, ...]) -> str:
@@ -103,7 +116,7 @@ def _patterns(raw: object, *, allow_negation: bool = False) -> tuple[str, ...]:
 
 def _source(raw: object) -> Source:
     common = {"name", "kind", "path", "access", "include", "exclude"}
-    git_fields = {"revision", "upstream", "allow_unpublished"}
+    git_fields = {"revision", "upstream", "allow_unpublished", "input_mode", "include_default_excludes"}
     if not isinstance(raw, dict):
         raise PreviewError("each source must be an object")
     kind = raw.get("kind")
@@ -121,7 +134,13 @@ def _source(raw: object) -> Source:
     portable(root.parts[1:])
     revision = raw.get("revision", "HEAD")
     upstream = raw.get("upstream")
-    allow = raw.get("allow_unpublished", False)
+    mode = raw.get("input_mode")
+    if mode is not None and mode not in ("published", "committed", "working_tree"):
+        raise PreviewError("input_mode must be published, committed or working_tree")
+    defaults = raw.get("include_default_excludes", True)
+    if type(defaults) is not bool or ("include_default_excludes" in raw and mode != "working_tree"):
+        raise PreviewError("include_default_excludes is a boolean for working_tree profile sources only")
+    allow = raw.get("allow_unpublished", mode in ("committed", "working_tree"))
     if (not isinstance(revision, str) or (revision != "HEAD" and not OID.fullmatch(revision))
             or type(allow) is not bool
             or (upstream is not None and (not isinstance(upstream, str) or len(upstream) > 200
@@ -129,8 +148,12 @@ def _source(raw: object) -> Source:
         raise PreviewError("invalid Git revision, upstream or allow_unpublished flag")
     if kind == "git" and ((upstream is not None) == allow):
         raise PreviewError("Git source requires a remote-tracking upstream or explicit allow_unpublished: true")
+    if mode is not None and allow != (mode != "published"):
+        raise PreviewError("input_mode conflicts with upstream or allow_unpublished")
+    if mode == "working_tree" and revision != "HEAD":
+        raise PreviewError("working_tree input_mode requires revision HEAD")
     return Source(name, kind, root, access, _patterns(raw.get("include", [])),
-                  _patterns(raw.get("exclude", []), allow_negation=True), revision, upstream, allow)
+                  _patterns(raw.get("exclude", []), allow_negation=True), revision, upstream, allow, mode, defaults)
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:

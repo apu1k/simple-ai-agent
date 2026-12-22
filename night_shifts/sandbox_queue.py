@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from editing.model import validate_sandbox_verification, validate_worker_model_settings
-from night_shifts.gate_b_profile import PreviewError, parse_profile
+from night_shifts.gate_b_profile import PreviewError, parse_profile, requires_snapshot
 from night_shifts.sandbox_policy import (
     SandboxPolicy,
     policies_may_overlap,
@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS sandbox_jobs (
     profile_json TEXT NOT NULL,
     preview_sha256 TEXT NOT NULL,
     preview_summary_json TEXT NOT NULL,
+    snapshot_manifest_sha256 TEXT,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     model_settings_json TEXT NOT NULL DEFAULT '{}',
@@ -184,6 +185,13 @@ class ApprovedSandboxJob:
     allow_sensitive_names: bool = False
     model_settings: dict[str, Any] = field(default_factory=dict)
     policy: SandboxPolicy = field(default_factory=SandboxPolicy)
+    snapshot_manifest_sha256: str | None = None
+
+    @property
+    def snapshot_dir(self) -> Path | None:
+        # Keep it alongside work/review so retention treats all artifacts as
+        # one run. No independently supplied path is trusted from the queue.
+        return self.review_dir.parent / "snapshot" if self.snapshot_manifest_sha256 is not None else None
 
 
 @dataclass(frozen=True)
@@ -260,6 +268,7 @@ def _job(row: sqlite3.Row) -> SandboxJob:
             preview_summary_json=row["preview_summary_json"], depends_on_job_id=row["depends_on_job_id"],
             allow_sensitive_names=("allow_sensitive_names" in columns and bool(row["allow_sensitive_names"])),
             model_settings=validate_worker_model_settings(settings), policy=validate_sandbox_policy(policy),
+            snapshot_manifest_sha256=row["snapshot_manifest_sha256"] if "snapshot_manifest_sha256" in columns else None,
         ), status=row["status"], cleanup_status=row["cleanup_status"], created_at=row["created_at"],
         updated_at=row["updated_at"], started_at=row["started_at"], finished_at=row["finished_at"],
         cancellation_requested=bool(row["cancellation_requested"]), runner_id=row["runner_id"],
@@ -302,6 +311,8 @@ class SandboxQueue:
             if 'estimated_cost_usd' not in columns:
                 db.execute('ALTER TABLE sandbox_jobs ADD COLUMN estimated_cost_usd '
                            'REAL NOT NULL DEFAULT 0.0 CHECK(estimated_cost_usd >= 0)')
+            if 'snapshot_manifest_sha256' not in columns:
+                db.execute('ALTER TABLE sandbox_jobs ADD COLUMN snapshot_manifest_sha256 TEXT')
             if 'epoch' not in columns:
                 db.execute('ALTER TABLE sandbox_jobs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0 CHECK(epoch >= 0)')
             schema = db.execute("SELECT sql FROM sqlite_master WHERE name='sandbox_jobs'").fetchone()[0]
@@ -369,6 +380,19 @@ class SandboxQueue:
         job_id = f"sbx-{uuid.uuid4().hex}" if job_id is None else job_id
         if not _JOB_ID.fullmatch(job_id):
             raise ValueError("invalid sandbox job ID")
+        # Only enforce the new invariant on frozen jobs; retain the queue's
+        # existing handling of legacy profile JSON.
+        sources = json.loads(profile).get("sources")
+        working_tree = isinstance(sources, list) and any(
+            isinstance(source, dict) and source.get("input_mode") == "working_tree" for source in sources
+        )
+        manifest_sha = request.snapshot_manifest_sha256
+        if working_tree or manifest_sha is not None:
+            root = request.review_dir.parent
+            if (not isinstance(manifest_sha, str) or not _SHA.fullmatch(manifest_sha) or root.name != job_id
+                    or request.review_dir != root / "review" or request.work_root != root / "work"
+                    or not requires_snapshot(parse_profile(profile.encode("ascii")))):
+                raise ValueError("working_tree requires approved frozen snapshot metadata and standard run layout")
         with self._write() as db:
             now = time.time()
             dependency = request.depends_on_job_id
@@ -377,11 +401,12 @@ class SandboxQueue:
             db.execute(
                 """INSERT INTO sandbox_jobs (job_id, created_at, updated_at, status, cleanup_status,
                    depends_on_job_id, profile_json, preview_sha256, preview_summary_json, provider, model,
-                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names, model_settings_json, policy_json)
-                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   task_prompt, limits_json, work_root, review_dir, allow_sensitive_names, model_settings_json,
+                   policy_json, snapshot_manifest_sha256)
+                   VALUES (?, ?, ?, 'queued', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, now, now, dependency, profile, request.preview_sha256, summary, request.provider,
                  request.model, request.task_prompt, _json(asdict(request.limits)), str(request.work_root),
-                 str(request.review_dir), int(request.allow_sensitive_names), model_settings, policy),
+                 str(request.review_dir), int(request.allow_sensitive_names), model_settings, policy, request.snapshot_manifest_sha256),
             )
             return self._required(db, job_id)
 

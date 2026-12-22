@@ -99,6 +99,8 @@ def resolve_sandbox_verify_source(source: str, writable_sources: Collection[str]
 
 @dataclass(frozen=True)
 class SandboxJobPlan:
+    """F9 proposal, not a queued run; the snapshot is created only at approval."""
+
     job_id: str
     profile_json: str
     preview_sha256: str

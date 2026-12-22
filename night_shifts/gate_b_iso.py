@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import Any
 
 from night_shifts.gate_b_files import open_directory
+from night_shifts.gate_b_preview import canonical
 from night_shifts.gate_b_profile import PreviewError, Profile, load_profile, portable
-from night_shifts.gate_b_stage import stage_workspace
+from night_shifts.gate_b_stage import SealedWorkspace, stage_workspace
 
 VOLUME_LABEL = "NSWORKSPACE"
 _CHUNK_BYTES = 1024 * 1024
@@ -52,13 +53,19 @@ def _sha256_iso_member(reader: Any, rr_path: str) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
-def _build_iso_from_staged(staged_root: Path, output_iso: Path) -> dict[str, Any]:
+def _build_iso_from_staged(staged_root: Path, output_iso: Path, *, frozen: SealedWorkspace | None = None) -> dict[str, Any]:
     import pycdlib  # type: ignore[import-not-found]
 
     manifest_path = staged_root / "manifest.json"
     seal_path = staged_root / "sealed.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    seal = json.loads(seal_path.read_text(encoding="utf-8"))
+    if frozen is None:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        seal = json.loads(seal_path.read_text(encoding="utf-8"))
+        seal_bytes = seal_path.read_bytes()
+    else:
+        manifest = frozen.review.manifest
+        seal = {"manifest_sha256": frozen.review.manifest_sha256, "preview_sha256": frozen.review.preview_sha256}
+        seal_bytes = canonical(seal)
 
     iso = pycdlib.PyCdlib()
     iso.new(
@@ -152,7 +159,7 @@ def _build_iso_from_staged(staged_root: Path, output_iso: Path) -> dict[str, Any
     _verify_iso(
         output_iso=output_iso,
         expected_manifest_sha=seal["manifest_sha256"],
-        expected_seal_bytes=seal_path.read_bytes(),
+        expected_seal_bytes=seal_bytes,
         expected_dirs=expected_dirs,
         expected_files=expected_files,
     )
@@ -233,6 +240,30 @@ def _verify_iso(
         reader.close()
 
 
+def _check_iso_path(output_iso: Path) -> None:
+    if not output_iso.is_absolute() or ".." in output_iso.parts or len(output_iso.parts) < 3:
+        raise PreviewError("output ISO must be an absolute path inside a local work folder")
+    if output_iso.suffix.lower() != ".iso":
+        raise PreviewError("output path must have an .iso extension")
+    portable(output_iso.parts[1:])
+
+
+def build_frozen_input_iso(snapshot: SealedWorkspace, output_iso: Path) -> dict[str, Any]:
+    """Package the immutable approval-time payload without consulting any live source."""
+    _check_iso_path(output_iso)
+    if output_iso.is_relative_to(snapshot.path):
+        raise PreviewError("output ISO must not be inside the frozen snapshot")
+    with open_directory(output_iso.parent):
+        if os.path.lexists(output_iso):
+            raise PreviewError("output ISO already exists")
+        snapshot.verify_payload()
+        try:
+            return _build_iso_from_staged(snapshot.path, output_iso, frozen=snapshot)
+        except BaseException:
+            output_iso.unlink(missing_ok=True)
+            raise
+
+
 def build_input_iso(
     profile: Profile,
     preview_path: Path,
@@ -242,12 +273,7 @@ def build_input_iso(
     staging_parent: Path | None = None,
 ) -> dict[str, Any]:
     """Stage an approved preview, package it as a read-only ISO, and verify readback."""
-    if not output_iso.is_absolute() or ".." in output_iso.parts or len(output_iso.parts) < 3:
-        raise PreviewError("output ISO must be an absolute path inside a local work folder")
-    if output_iso.suffix.lower() != ".iso":
-        raise PreviewError("output path must have an .iso extension")
-    portable(output_iso.parts[1:])
-
+    _check_iso_path(output_iso)
     parent = output_iso.parent
     with open_directory(parent):
         for source in profile.sources:

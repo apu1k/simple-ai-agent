@@ -1,6 +1,7 @@
 """Read-only three-way evaluation and validation of untrusted Sandbox Git patches."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -15,6 +16,7 @@ from tempfile import TemporaryDirectory
 from night_shifts.gate_b_files import Directory, open_directory
 from night_shifts.gate_b_git import _git_exe
 from night_shifts.gate_b_profile import OID, PreviewError, collisions_key, portable
+from night_shifts.gate_b_stage import SealedWorkspace
 from night_shifts.git_checkout import GitCheckout, resolve_git_checkout
 
 _HUNK = re.compile(rb'@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@(?: .*)?')
@@ -44,11 +46,13 @@ class MergeConflict:
 class MergeResult:
     ok: bool
     used_three_way: bool
-    merged_files: dict[str, bytes]
+    merged_files: dict[str, bytes | None]
     conflicts: list[MergeConflict]
     summary: str
     # Internal guard against host changes after preflight and before replacement.
-    _preimages: dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
+    _preimages: dict[str, bytes | None] = field(default_factory=dict, repr=False, compare=False)
+    # Frozen-only, for added files and explicit mode changes.
+    _modes: dict[str, int] = field(default_factory=dict, repr=False, compare=False)
 
 
 class SandboxApplyError(ValueError):
@@ -104,6 +108,7 @@ class _Section:
     old_blob: str | None
     text_edit: bool
     content_only: bool
+    new_mode: bytes | None
 
 
 def _path(value: str) -> str:
@@ -258,7 +263,8 @@ def _section(data: bytes) -> _Section:
     old_blob = meta[b'index'].split(b'..', 1)[0].decode('ascii') if b'index' in meta else None
     return _Section((old,) if old == new else (old, new), files, data, old_blob,
                     text and files == (('M', new),) and not mode_change,
-                    not (move or deleted or mode_change) and meta.get(b'new file mode', b'100644') == b'100644')
+                    not (move or deleted or mode_change) and meta.get(b'new file mode', b'100644') == b'100644',
+                    meta.get(b'new mode', meta.get(b'new file mode')))
 
 
 def _sections(data: bytes) -> list[_Section]:
@@ -509,18 +515,24 @@ def _excerpt(data: bytes, *, near: int = 0) -> str:
     return data[start:start + _MAX_EXCERPT - len(_TRUNCATED)].decode('utf-8', errors='replace') + _TRUNCATED
 
 
-def _apply_in_scratch(exe: Path, scratch: Path, section: _Section, preimage: bytes | None) -> bytes | None:
+def _apply_in_scratch(exe: Path, scratch: Path, section: _Section, preimage: bytes | None,
+                      *, base_mode: str = '100644') -> bytes | None:
     # Reconstruct only this section's postimage, with no host attributes,
     # config, filters, index or object store involved in the apply.
-    path = section.paths[0]
     with TemporaryDirectory(dir=scratch) as work:
         directory = Path(work)
-        target = directory / path
-        target.parent.mkdir(parents=True, exist_ok=True)
         if preimage is not None:
+            target = directory / section.paths[0]
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(preimage)
+            if os.name != 'nt' and base_mode == '100755':
+                target.chmod(0o755)
         if _git_run(exe, directory, *_APPLY, patch=section.data).returncode:
             return None
+        if section.files == (('D', section.paths[0]),):
+            return b''  # The caller records an absent postimage for a successful deletion.
+        path = section.paths[-1]
+        target = directory / path
         if target.stat().st_size > _MAX_MERGE_BYTES:
             raise SandboxApplyError(f'Cannot merge {path}: patched file exceeds the merge byte limit')
         return target.read_bytes()
@@ -533,9 +545,15 @@ def _merge_edit(exe: Path, repo: GitCheckout, scratch: Path, section: _Section, 
     theirs = _apply_in_scratch(exe, scratch, section, base)
     if theirs is None:
         raise SandboxApplyError(f'Cannot merge {path}: patch does not apply to its base')
+    return _merge_contents(exe, scratch, path, ours, base, theirs, normalize_eol=True)
+
+
+def _merge_contents(exe: Path, scratch: Path, path: str, ours: bytes, base: bytes, theirs: bytes,
+                    *, normalize_eol: bool = False) -> tuple[bytes | MergeConflict, str]:
     if any(b'\0' in data for data in (ours, base, theirs)):
         raise SandboxApplyError(f'Cannot merge {path}: overlapping binary changes are not supported')
-    base, theirs = _eol_for_merge(ours, base, theirs)
+    if normalize_eol:
+        base, theirs = _eol_for_merge(ours, base, theirs)
     for name, data in (('ours', ours), ('base', base), ('theirs', theirs)):
         (scratch / name).write_bytes(data)
     result = _git_run(exe, scratch, 'merge-file', '-p', '--diff3', '-L', 'ours', '-L', 'base', '-L', 'theirs',
@@ -552,12 +570,81 @@ def _merge_edit(exe: Path, repo: GitCheckout, scratch: Path, section: _Section, 
     return MergeConflict(path, _excerpt(base), _excerpt(ours), _excerpt(theirs), _excerpt(result.stdout, near=near)), detail
 
 
+@dataclass(frozen=True)
+class FrozenBaseline:
+    snapshot: SealedWorkspace
+    source: str
+
+    def entry(self, path: str) -> dict | None:
+        return self.snapshot.review.sources[self.source].entries.get(path)
+
+    def read(self, path: str) -> bytes | None:
+        entry = self.entry(path)
+        if entry is None:
+            return None
+        if entry['kind'] != 'file' or entry['size'] > _MAX_MERGE_BYTES:
+            raise SandboxApplyError(f'Cannot merge {path}: frozen base is not a file or exceeds the merge byte limit')
+        with open_directory(self.snapshot.path / 'workspace' / self.source) as root:
+            data = _current_file(root, path)
+        if data is None or len(data) != entry['size'] or hashlib.sha256(data).hexdigest() != entry['sha256']:
+            raise SandboxApplyError(f'Cannot merge {path}: frozen base differs from the approved snapshot')
+        return data
+
+
+def _evaluate_frozen_patch(root: Directory, repo: GitCheckout, sections: list[_Section],
+                           baseline: FrozenBaseline, exe: Path) -> MergeResult:
+    merged, preimages, modes, conflicts, details = {}, {}, {}, [], []
+    total = 0
+    used_three_way = False
+    with _scratch(repo) as scratch:
+        for section in sections:
+            path, target = section.paths[0], section.paths[-1]
+            addition = section.files == (('A', path),) and target == path
+            base = baseline.read(path)
+            if (base is None) != addition:
+                raise SandboxApplyError(f'{path}: patch operation does not match the frozen file inventory')
+            entry = baseline.entry(path)
+            base_mode = entry['mode'] if entry is not None else '100644'
+            ours = _current_file(root, path)
+            if target != path and (baseline.entry(target) is not None or _current_file(root, target) is not None):
+                raise SandboxApplyError(f'{target}: patch destination already exists')
+            theirs = _apply_in_scratch(exe, scratch, section, base, base_mode=base_mode)
+            if theirs is None:
+                raise SandboxApplyError(f'Cannot merge {path}: patch does not apply to the frozen base')
+            if section.content_only and not addition:
+                if ours is None:
+                    raise SandboxApplyError(f'Cannot merge {path}: host file is missing')
+                if ours != base and ours != theirs:
+                    assert base is not None
+                    used_three_way = True
+                    theirs, detail = _merge_contents(exe, scratch, path, ours, base, theirs)
+                    if isinstance(theirs, MergeConflict):
+                        conflicts.append(theirs)
+                        details.append(detail)
+                        continue
+            elif ours != base:
+                raise SandboxApplyError(f'{path}: host differs from the frozen base; requires manual review')
+            if addition or target != path or section.new_mode is not None:
+                mode = section.new_mode or base_mode.encode('ascii')
+                modes[target] = 0o755 if mode == b'100755' else 0o644
+            if ('D', path) in section.files:
+                merged[path], preimages[path] = None, ours
+            if section.files != (('D', path),):
+                merged[target], preimages[target] = theirs, ours if target == path else None
+            total += len(theirs) + len(ours or b'')
+            if total > 2 * _MAX_MERGE_BYTES:
+                raise SandboxApplyError('Merged files exceed the merge byte budget')
+    if conflicts:
+        return MergeResult(False, True, {}, conflicts, '3-way merge failed: ' + '; '.join(details))
+    status = '3-way merged cleanly against the frozen snapshot' if used_three_way else 'clean frozen snapshot patch apply'
+    return MergeResult(True, used_three_way, merged, [], status, preimages, modes)
+
 def _failed(summary: str, *, used_three_way: bool = False) -> MergeResult:
     return MergeResult(False, used_three_way, {}, [], summary)
 
 
 def try_three_way_merge_patch(repo_root: Path, patch_bytes: bytes, *, base_revision: str | None = None,
-                              git_exe: Path | None = None) -> MergeResult:
+                              git_exe: Path | None = None, baseline: FrozenBaseline | None = None) -> MergeResult:
     """Check a patch without writes to the host, then merge any rejected text edits.
 
     Sections that still pass strict apply are left to the caller, including
@@ -566,7 +653,7 @@ def try_three_way_merge_patch(repo_root: Path, patch_bytes: bytes, *, base_revis
     """
     try:
         with open_directory(repo_root) as root, resolve_git_checkout(root, error=SandboxApplyError) as repo:
-            return _evaluate_patch(root, repo, patch_bytes, base_revision=base_revision, git_exe=git_exe)
+            return _evaluate_patch(root, repo, patch_bytes, base_revision=base_revision, git_exe=git_exe, baseline=baseline)
     except SandboxApplyError as exc:
         return _failed(str(exc))
     except (OSError, PreviewError, ValueError):
@@ -574,7 +661,7 @@ def try_three_way_merge_patch(repo_root: Path, patch_bytes: bytes, *, base_revis
 
 
 def _evaluate_patch(root: Directory, repo: GitCheckout, patch_bytes: bytes, *, base_revision: str | None = None,
-                    git_exe: Path | None = None) -> MergeResult:
+                    git_exe: Path | None = None, baseline: FrozenBaseline | None = None) -> MergeResult:
     used_three_way = False
     try:
         exe = git_exe or _git_exe()
@@ -582,6 +669,8 @@ def _evaluate_patch(root: Directory, repo: GitCheckout, patch_bytes: bytes, *, b
             raise SandboxApplyError('Git executable must be an absolute path')
         sections = _merge_sections(patch_bytes)
         _check_paths(root, sections)
+        if baseline is not None:
+            return _evaluate_frozen_patch(root, repo, sections, baseline, exe)
         try:
             if sections:
                 _git(repo, *_CHECK, patch=patch_bytes, git_exe=exe)

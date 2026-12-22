@@ -1,0 +1,170 @@
+"""Gate B mode, selection, and sealed snapshot tests with real Git checkouts."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from night_shifts.gate_b_iso import build_frozen_input_iso
+from night_shifts.gate_b_preview import build_preview, canonical
+from night_shifts.gate_b_profile import PreviewError, parse_profile
+from night_shifts.gate_b_stage import load_sealed_workspace, stage_preview
+
+pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
+
+
+def git(repo: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+         '-c', 'core.autocrlf=false', '-c', 'commit.gpgSign=false', *args],
+        check=True, capture_output=True, timeout=20,
+    ).stdout
+
+
+def put(repo: Path, name: str, data: bytes) -> None:
+    path = repo / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def profile(repo: Path, **options):
+    return parse_profile(canonical({'version': 1, 'sources': [
+        {'name': 'code', 'kind': 'git', 'path': str(repo), 'access': 'writable', **options},
+    ]}))
+
+
+def files(preview):
+    return {item['path']: item['sha256'] for item in preview['manifest']['sources'][0]['entries'] if item['kind'] == 'file'}
+
+
+@pytest.fixture(params=[False, True], ids=['repository', 'linked-worktree'])
+def checkout(tmp_path, request):
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    git(repo, 'init', '--template=', '-b', 'main')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    for name, data in {'current.txt': b'published\n', 'staged.txt': b'old stage\n', 'delete.txt': b'bye\n',
+                       '.gitignore': b'ignored.txt\n', 'ignored.txt': b'tracked despite ignore\n'}.items():
+        put(repo, name, data)
+    git(repo, 'add', '-f', '.')
+    git(repo, 'commit', '-m', 'published')
+    published = git(repo, 'rev-parse', 'HEAD').decode().strip()
+    git(repo, 'update-ref', 'refs/remotes/origin/main', published)
+    if request.param:
+        git(repo, 'worktree', 'add', '-b', 'feature', str(tmp_path / 'linked'))
+        repo = tmp_path / 'linked'
+    put(repo, 'current.txt', b'committed\n')
+    git(repo, 'commit', '-am', 'local only')
+    committed = git(repo, 'rev-parse', 'HEAD').decode().strip()
+    return repo, published, committed, 'feature' if request.param else 'main'
+
+
+def test_modes_select_the_right_bytes_and_pin_provenance(checkout, tmp_path):
+    repo, published, committed, branch = checkout
+    put(repo, 'current.txt', b'staged version\n')
+    put(repo, 'staged.txt', b'staged edit\n')
+    put(repo, 'staged-add.txt', b'staged addition\n')
+    git(repo, 'add', 'current.txt', 'staged.txt', 'staged-add.txt')
+    put(repo, 'current.txt', b'latest working bytes\r\n')
+    put(repo, 'new.txt', b'untracked\n')
+    put(repo, 'nested/ignored.txt', b'do not include\n')
+    (repo / 'delete.txt').unlink()
+    upstream = 'refs/remotes/origin/main'
+    def digest(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+    with pytest.raises(PreviewError, match='not proven reachable'):
+        build_preview(profile(repo, input_mode='published', upstream=upstream))
+    for mode, options, oid, expected in (
+        ('published', {'upstream': upstream, 'revision': published}, published, b'published\n'),
+        ('committed', {'revision': committed}, committed, b'committed\n'),
+        ('working_tree', {}, committed, b'latest working bytes\r\n'),
+    ):
+        spec = profile(repo, input_mode=mode, **options)
+        preview = build_preview(spec)
+        info = preview['sources'][0]
+        assert (info['input_mode'], info['branch'], info['base_commit']) == (mode, branch, oid)
+        payload = files(preview)
+        assert payload['current.txt'] == digest(expected)
+        assert payload['ignored.txt'] == digest(b'tracked despite ignore\n')
+        assert 'nested/ignored.txt' not in payload
+        if mode == 'working_tree':
+            assert payload['staged.txt'] == digest(b'staged edit\n')
+            assert payload['new.txt'] == digest(b'untracked\n')
+            assert payload['staged-add.txt'] == digest(b'staged addition\n')
+            assert 'delete.txt' not in payload
+            assert info['dirty_counts'] == {'modified': 2, 'added': 2, 'deleted': 1}
+        else:
+            assert {'new.txt', 'staged-add.txt'}.isdisjoint(payload)
+            assert 'delete.txt' in payload
+        destination = tmp_path / mode
+        stage_preview(spec, preview, preview['preview_sha256'], destination)
+        assert (destination / 'workspace/code/current.txt').read_bytes() == expected
+    with pytest.raises(PreviewError, match='requires revision HEAD'):
+        profile(repo, input_mode='working_tree', revision=published)
+    with pytest.raises(PreviewError):
+        profile(repo, input_mode='published', upstream=upstream, allow_unpublished=True)
+    with pytest.raises(PreviewError):
+        profile(repo, input_mode='committed', upstream=upstream)
+    git(repo, 'checkout', '--detach', committed)
+    assert build_preview(profile(repo, input_mode='committed'))['sources'][0]['branch'] is None
+
+
+def test_working_tree_rules_are_ordered_and_never_override_git_ignore(checkout, tmp_path, monkeypatch):
+    repo, _, _, _ = checkout
+    global_ignore = tmp_path / 'global-ignore'
+    global_ignore.write_bytes(b'global-ignore.txt\n')
+    global_config = tmp_path / 'gitconfig'
+    git(repo, 'config', '--file', str(global_config), 'core.excludesFile', global_ignore.as_posix())
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(global_config))
+    private = ['.venv/payload', 'venv/payload', '.agent_chat_history/chat', '.agent_memory/private',
+               '.agent_state/state', 'logs/debug', 'cache/local.db', 'a.sqlite', 'a.sqlite3', 'a.sqlite-wal',
+               'a.sqlite-shm', 'nested/__pycache__/foo.pyc', '.pytest_cache/node', '.ruff_cache/file',
+               '.mypy_cache/file', 'nested/.env.secret', 'nested/providers.toml', 'token.key', 'token.pem',
+               'global-ignore.txt', 'other/ignored.txt', 'drop.txt']
+    for name in private:
+        put(repo, name, b'not for export\n')
+    # The extra defaults protect tracked files too; they are not Git ignore rules.
+    git(repo, 'add', '-f', 'logs/debug', 'cache/local.db')
+    git(repo, 'commit', '-m', 'tracked runtime fixtures')
+    assert {'logs/debug', 'cache/local.db'} <= files(build_preview(profile(repo, input_mode='committed'))).keys()
+    put(repo, '.sandboxignore', b'drop.txt\n!token.key\n')
+    put(repo, 'logs/keep', b'allowed\n')
+    spec = profile(repo, input_mode='working_tree', exclude=['token.key', '!logs/keep', '!nested/.env.secret',
+                                                            '!other/ignored.txt', '!global-ignore.txt'])
+    preview = build_preview(spec)
+    assert set(files(preview)).intersection(private) == {'nested/.env.secret'}
+    assert 'logs/keep' in files(preview)
+    assert preview['sources'][0]['sensitive_name_warnings'] == ['nested/.env.secret']
+    opted_out = build_preview(profile(repo, input_mode='working_tree', include_default_excludes=False))
+    assert set(files(opted_out)).intersection(private) == set(private) - {'global-ignore.txt', 'other/ignored.txt', 'drop.txt'}
+
+
+def test_selected_links_rejected_and_frozen_payload_verified(checkout, tmp_path):
+    repo, _, _, _ = checkout
+    outside = tmp_path / 'outside'
+    put(outside, 'current.txt', b'outside')
+    link = repo / 'link.txt'
+    try:
+        link.symlink_to(outside / 'current.txt')
+    except OSError:
+        pytest.skip('symlinks unavailable')
+    with pytest.raises(PreviewError, match='link or reparse point'):
+        build_preview(profile(repo, input_mode='working_tree'))
+    link.unlink()
+    (repo / 'dir').symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PreviewError):
+        build_preview(profile(repo, input_mode='working_tree'))
+    spec = profile(repo, input_mode='working_tree', exclude=['dir'])
+    preview = build_preview(spec)
+    dst = tmp_path / 'snapshot'
+    seal = stage_preview(spec, preview, preview['preview_sha256'], dst)
+    snapshot = load_sealed_workspace(dst, spec, preview['preview_sha256'], seal['manifest_sha256'])
+    (dst / 'workspace/code/current.txt').write_bytes(b'tampered!\n')
+    with pytest.raises(PreviewError, match='destination readback differs'):
+        build_frozen_input_iso(snapshot, tmp_path / 'out.iso')
+    assert not os.path.lexists(tmp_path / 'out.iso')
