@@ -116,7 +116,8 @@ def _render_pending_diff(self: AgentTextualApp) -> None:
         self.query_one('#pending_diff_scroll', VerticalScroll).scroll_home(animate=False)
         return
 
-    label = {'git_commit': 'Git request', 'sandbox_job': 'Sandbox job', 'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'Edit')
+    label = {'git_commit': 'Git commit', 'git_push': 'Git push', 'sandbox_job': 'Sandbox job',
+             'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'Edit')
     metadata = Text(
         f"{label} #{edit.id} [{edit.kind}] {edit.status}\n{edit.path}\n\n",
         style="bold",

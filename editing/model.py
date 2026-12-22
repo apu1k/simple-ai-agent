@@ -22,7 +22,7 @@ class FileEdit:
 
 
 EditStatus = Literal["pending", "applying", "applied", "rejected", "outcome_unknown"]
-EditKind = Literal["edit", "create", "move", "delete", "copy", "git_commit", "sandbox_job", "sandbox_apply"]
+EditKind = Literal["edit", "create", "move", "delete", "copy", "git_commit", "git_push", "sandbox_job", "sandbox_apply"]
 
 
 @dataclass(frozen=True)
@@ -30,13 +30,19 @@ class GitCommitPlan:
     files: list[str]
     message: str
     branch: str
-    remote: str
-    remote_ref: str
-    url_sha256: str
     base: str
     tree: str
     base_entries: dict[str, str] = field(default_factory=dict)
     reviewed_entries: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GitPushPlan:
+    branch: str
+    commit: str
+    remote: str
+    remote_ref: str
+    url_sha256: str
 
 
 def validate_worker_model_settings(raw: object) -> dict[str, Any]:
@@ -177,5 +183,6 @@ class PendingEdit:
     force: bool = False
     is_directory: bool = False
     git_commit: GitCommitPlan | None = None
+    git_push: GitPushPlan | None = None
     sandbox_job: SandboxJobPlan | None = None
     sandbox_apply: SandboxApplyPlan | None = None

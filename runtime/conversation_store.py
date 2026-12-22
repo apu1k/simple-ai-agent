@@ -1,12 +1,12 @@
 """Chat-scoped state on one SQLite connection and one backend writer lease."""
 from __future__ import annotations
 
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from editing.model import FileEdit, GitCommitPlan, PendingEdit, SandboxApplyPlan, SandboxJobPlan
+from editing.model import PendingEdit
 from llm.responses_transcript import (
     EXECUTION_REFS_KEY,
     REPLAY_KEY,
@@ -16,7 +16,13 @@ from llm.responses_transcript import (
     execution_output,
 )
 from runtime.chat_store import ChatStore
-from runtime.persistence import PersistenceError, RuntimeStore, _encode, validate_checkpoint
+from runtime.persistence import (
+    PersistenceError,
+    RuntimeStore,
+    _decode_proposal,
+    _encode,
+    validate_checkpoint,
+)
 
 
 def validate_chat_id(identity: str) -> str:
@@ -220,17 +226,7 @@ class ChatRuntimeStore:
                 if item["status"] == "applying":
                     item["status"] = "outcome_unknown"
                     db.execute("UPDATE chat_proposals SET payload=? WHERE chat_id=? AND id=?", (_encode(item), self.identity, item["id"]))
-                item["path"] = Path(item["path"])
-                if item["destination_path"] is not None:
-                    item["destination_path"] = Path(item["destination_path"])
-                item["edits"] = [FileEdit(**edit) for edit in item["edits"]]
-                if item.get("git_commit") is not None:
-                    item["git_commit"] = GitCommitPlan(**item["git_commit"])
-                if item.get("sandbox_job") is not None:
-                    item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
-                if item.get("sandbox_apply") is not None:
-                    item["sandbox_apply"] = SandboxApplyPlan(**item["sandbox_apply"])
-                proposals.append(PendingEdit(**item))
+                proposals.append(_decode_proposal(item))
             return proposals
 
     def execution(self, identity: str, run_id: str, payload: dict[str, Any]) -> None:

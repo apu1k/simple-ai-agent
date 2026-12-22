@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from core.context_harness import ContextTelemetrySnapshot
+from editing.model import EditKind
 from runtime.events import RunInfo, RuntimeEvent, RuntimeSnapshot
 from runtime.sandbox_rail import list_sandbox_workers
 
@@ -23,7 +24,7 @@ def proposal_revision(edit: Any, session_id: str | None = None) -> str:
 class PendingView:
     id: int
     path: str
-    kind: str
+    kind: EditKind
     status: str
     diff: str
     revision: str

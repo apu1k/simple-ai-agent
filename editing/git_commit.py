@@ -1,9 +1,7 @@
 """Prepare reviewed Git commits without touching the real index or refs."""
 from __future__ import annotations
 
-import hashlib
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -11,15 +9,14 @@ from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Timer
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes
 from urllib.request import url2pathname
 
 from editing.model import EditStatus, GitCommitPlan
-from runtime.runtime_guard import require_runtime_write
+from runtime.runtime_guard import RuntimeWriteError, require_runtime_write
 
 MAX_FILES = 2000
 MAX_REVIEW_BYTES = 100_000
-_NETWORK_TIMEOUT = 60
 _DIFF_OPTIONS = ('--no-ext-diff', '--no-textconv', '--no-color', '--no-renames')
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
@@ -65,7 +62,8 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None,
     # Do not let inherited GIT_DIR, GIT_INDEX_FILE, etc. redirect this operation.
     proc_env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     proc_env.update(GIT_TERMINAL_PROMPT='0', GCM_INTERACTIVE='never', GIT_OPTIONAL_LOCKS='0',
-                    GIT_ALLOW_PROTOCOL='file:http:https:ssh:git', GIT_NO_LAZY_FETCH='1',
+                    GIT_ALLOW_PROTOCOL='file:http:https:ssh:git' if args[0] == 'push' else '',
+                    GIT_NO_LAZY_FETCH='1',
                     GIT_NO_REPLACE_OBJECTS='1')
     proc_env.update(env or {})
     command = ['git', '--no-pager', '--literal-pathspecs', '-c', 'core.fsmonitor=false',
@@ -99,38 +97,15 @@ def _repo_dirs(location: Path) -> tuple[Path, Path, Path]:
     )
 
 
-def _branch(repo: Path) -> tuple[str, str, str, str, str]:
+def _branch(repo: Path) -> tuple[str, str]:
     try:
-        branch = _git(repo, 'symbolic-ref', '--quiet', 'HEAD').decode().strip()
+        branch = _git(repo, 'symbolic-ref', '--quiet', 'HEAD').decode().rstrip('\r\n')
+        if branch.startswith('refs/heads/'):
+            tip = _git(repo, 'rev-parse', '--verify', f'{branch}^{{commit}}').decode().strip()
+            return branch, tip
     except GitError as exc:
         raise GitError('Use a checked-out branch with an existing commit (not detached HEAD)') from exc
-    if not branch.startswith('refs/heads/'):
-        raise GitError('Configure a remote upstream branch before proposing a commit')
-    raw = _git(repo, 'for-each-ref',
-               '--format=%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)',
-               branch).decode().rstrip('\r\n')
-    if not raw:
-        raise GitError('Use a checked-out branch with an existing commit (not detached HEAD)')
-    fields = raw.split('\0')
-    if (len(fields) != 4 or not fields[0]
-            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_./-]*', fields[1])
-            or not fields[2].startswith('refs/heads/') or not fields[3].startswith('refs/remotes/')):
-        raise GitError('Configure a remote upstream branch before proposing a commit')
-    return branch, fields[0], fields[1], fields[2], fields[3]
-
-
-def _push_url(repo: Path, remote: str) -> str:
-    urls = _git(repo, 'remote', 'get-url', '--push', '--all', '--', remote).decode().splitlines()
-    if len(urls) != 1 or not urls[0] or not all(char.isprintable() for char in urls[0]):
-        raise GitError('The upstream must have exactly one printable push URL')
-    return urls[0]
-
-
-def _display_url(url: str) -> str:
-    if '://' not in url:
-        return url  # A local path or scp-style SSH address.
-    parts = urlsplit(url)
-    return f'{parts.scheme}://{parts.netloc.rsplit("@", 1)[-1]}{parts.path}'
+    raise GitError('Use a checked-out branch with an existing commit (not detached HEAD)')
 
 
 def _file_list(repo: Path, files: list[str]) -> list[str]:
@@ -317,14 +292,31 @@ def _check_local_push(repo: Path, url: str, installation_root: Path | None) -> N
     """A local Git remote is another filesystem write destination."""
     if installation_root is None:
         return
-    if url.lower().startswith('file://'):
-        path = Path(url2pathname(urlsplit(url).path))
-    elif Path(url).is_absolute() or ':' not in url.split('/', 1)[0]:
-        path = Path(url).expanduser()  # Plain local path, not host:path or a network URL.
-    else:
-        return
-    target = repo / path
-    _check_git_destinations(installation_root, target, target / '.git')
+    try:
+        if url.lower().startswith('file://'):
+            # Git ignores the file URL authority and treats ? and # as path characters.
+            _, slash, path_part = url[7:].partition('/')
+            if not slash:
+                raise GitError('The file push URL must contain a path')
+            encoded = slash + path_part
+            path = Path(url2pathname(encoded) if os.name == 'nt' else os.fsdecode(unquote_to_bytes(encoded)))
+        elif Path(url).drive or ':' not in url.split('/', 1)[0]:
+            path = Path(url).expanduser()  # Plain local path, not host:path or a network URL.
+        else:
+            return
+        target = repo / path
+        # Git accepts an omitted .git suffix as well as a worktree directory.
+        for candidate in (target, Path(f'{target}.git')):
+            _check_git_destinations(installation_root, candidate, candidate / '.git')
+            if (candidate / '.git').is_file():  # Linked worktree or separate Git directory.
+                _, git_dir, common_dir = _repo_dirs(candidate)
+                _check_git_destinations(installation_root, git_dir, common_dir)
+    except RuntimeWriteError:
+        raise RuntimeWriteError('Live runtime is protected: cannot push to the local remote destination.') from None
+    except GitError:
+        raise  # Already free of URL details.
+    except (OSError, RuntimeError, ValueError):
+        raise GitError('Could not safely resolve the local push destination') from None
 
 
 def prepare_commit(location: Path, files: list[str], message: str, *,
@@ -339,11 +331,7 @@ def prepare_commit(location: Path, files: list[str], message: str, *,
     selected = _file_list(repo, files)
     _check_git_destinations(installation_root, *(repo / name for name in selected))
     _repo_ready(repo, git_dir, common_dir)
-    branch, base, remote, ref, upstream = _branch(repo)
-    if _git(repo, 'rev-parse', '--verify', upstream).decode().strip() != base:
-        raise GitError('Synchronize the local branch with its upstream first; other commits will not be pushed')
-    url = _push_url(repo, remote)
-    _check_local_push(repo, url, installation_root)
+    branch, base = _branch(repo)
     with TemporaryDirectory(prefix='agent-git-preview-') as tmp:
         temp = Path(tmp)
         objects = temp / 'objects'
@@ -354,32 +342,18 @@ def prepare_commit(location: Path, files: list[str], message: str, *,
         base_entries = _tree_entries(repo, base, selected, env=env)
         reviewed_entries = _tree_entries(repo, tree, selected, env=env)
         summary, excerpt = _review_diff(repo, base, tree, selected, env)
-    plan = GitCommitPlan(
-        selected, message, branch, remote, ref, hashlib.sha256(url.encode()).hexdigest(),
-        base, tree, base_entries=base_entries, reviewed_entries=reviewed_entries,
-    )
-    preview = (f'COMMIT AND PUSH — approval runs Git with the backend account’s credentials.\n'
-               f'Local branch: {branch}\nPush to: {remote} → {ref}\nRemote: {_display_url(url)}\n'
-               f'Base: {base}\nReviewed tree: {tree}\n\n{summary}'
+    plan = GitCommitPlan(selected, message, branch, base, tree,
+                         base_entries=base_entries, reviewed_entries=reviewed_entries)
+    preview = (f'LOCAL GIT COMMIT\nRemote push: NO (local commit only)\n'
+               f'Local branch: {branch}\nBase: {base}\nReviewed tree: {tree}\n\n{summary}'
                f'\nCommit message:\n{message}\nReviewed diff:\n{excerpt}')
     return repo, plan, _visible(preview)
 
 
-def _target(repo: Path, plan: GitCommitPlan, local_tip: str) -> str:
-    branch, tip, remote, ref, _ = _branch(repo)
-    url = _push_url(repo, remote)
-    if ((branch, tip, remote, ref) != (plan.branch, local_tip, plan.remote, plan.remote_ref)
-            or hashlib.sha256(url.encode()).hexdigest() != plan.url_sha256):
-        raise GitError('Branch, HEAD or push destination changed after review')
-    return url
-
-
-def _resolve_apply_base(repo: Path, plan: GitCommitPlan) -> tuple[str, str]:
-    branch, tip, remote, ref, _ = _branch(repo)
-    url = _push_url(repo, remote)
-    if ((branch, remote, ref) != (plan.branch, plan.remote, plan.remote_ref)
-            or hashlib.sha256(url.encode()).hexdigest() != plan.url_sha256):
-        raise GitError('Branch, HEAD or push destination changed after review')
+def _resolve_apply_base(repo: Path, plan: GitCommitPlan) -> str:
+    branch, tip = _branch(repo)
+    if branch != plan.branch:
+        raise GitError('Checked-out branch changed after review')
     if tip != plan.base:
         # Allow applying on top of fast-forwarded disjoint commits on the same branch
         # only when every selected file still has the exact reviewed base state.
@@ -387,10 +361,10 @@ def _resolve_apply_base(repo: Path, plan: GitCommitPlan) -> tuple[str, str]:
                 or set(plan.base_entries) != set(plan.files)
                 or set(plan.reviewed_entries) != set(plan.files)
                 or not _is_ancestor(repo, plan.base, tip)):
-            raise GitError('Branch, HEAD or push destination changed after review')
+            raise GitError('HEAD changed after review; propose again')
         if _tree_entries(repo, tip, plan.files) != plan.base_entries:
             raise GitError('Selected files changed on HEAD after review; propose again')
-    return tip, url
+    return tip
 
 
 def _changed_in_index(repo: Path, tree: str, files: list[str]) -> set[bytes]:
@@ -415,7 +389,6 @@ def apply_commit(repo: Path, plan: GitCommitPlan, *,
     """Execute one approved plan. Never retry or roll back a local commit."""
     commit: str | None = None
     commit_started = False
-    push_started = False
     try:
         require_runtime_write(repo, installation_root)
         resolved_root, git_dir, common_dir = _repo_dirs(repo)
@@ -424,12 +397,7 @@ def apply_commit(repo: Path, plan: GitCommitPlan, *,
             raise GitError('Repository or file paths changed after review')
         _check_git_destinations(installation_root, *(repo / name for name in plan.files))
         _repo_ready(repo, git_dir, common_dir)
-        apply_base, url = _resolve_apply_base(repo, plan)
-        _check_local_push(repo, url, installation_root)
-        remote_tip = _git(repo, 'ls-remote', '--refs', '--exit-code', '--', url, plan.remote_ref,
-                          timeout=_NETWORK_TIMEOUT)
-        if remote_tip.splitlines() != [f'{apply_base}\t{plan.remote_ref}'.encode()]:
-            raise GitError('Remote branch does not match current HEAD; fetch or synchronize and review again')
+        apply_base = _resolve_apply_base(repo, plan)
         index = git_dir / 'index'
         lock = index.with_name('index.lock')
         try:
@@ -459,7 +427,8 @@ def apply_commit(repo: Path, plan: GitCommitPlan, *,
                     _git(repo, 'read-tree', apply_base, env=sync_env)
                 for chunk in _chunk_paths(plan.files):
                     _git(repo, 'reset', '-q', tree, '--', *chunk, env=sync_env)
-                _target(repo, plan, apply_base)
+                if _branch(repo) != (plan.branch, apply_base):
+                    raise GitError('Branch or HEAD changed after review; propose again')
                 commit_started = True
                 _git(repo, 'commit', '--file=-', '--cleanup=verbatim', env=env, data=plan.message.encode())
                 commit = _git(repo, 'rev-parse', '--verify', plan.branch).decode().strip()
@@ -472,18 +441,8 @@ def apply_commit(repo: Path, plan: GitCommitPlan, *,
         finally:
             if lock_owned:
                 lock.unlink(missing_ok=True)
-        _target(repo, plan, commit)
-        push_started = True
-        # The lease demands the exact verified remote base; _verify_commit
-        # proved that base is the new commit's sole parent, so this only allows
-        # a fast-forward and never a history rewrite, even if the remote raced.
-        _git(repo, 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no',
-             f'--force-with-lease={plan.remote_ref}:{apply_base}', '--', plan.remote, f'{commit}:{plan.remote_ref}',
-             timeout=_NETWORK_TIMEOUT, config=('-c', f'remote.{plan.remote}.mirror=false'))
-        return 'applied', f'Committed {commit} and pushed it to {plan.remote}:{plan.remote_ref}.'
+        return 'applied', f'Created local commit {commit}. No remote push was attempted.'
     except (OSError, ValueError) as exc:
-        if push_started:
-            return 'outcome_unknown', f'Commit {commit} is local. Push not confirmed: {exc}. Check the remote; no retry was attempted.'
         if commit_started:
             return 'outcome_unknown', f'Commit may have been made locally ({commit or "check Git history"}); no push was attempted: {exc}.'
-        return 'rejected', f'No commit or push: {exc}.'
+        return 'rejected', f'No local commit: {exc}.'

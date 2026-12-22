@@ -1,4 +1,4 @@
-"""Head-only Git commit and push proposals."""
+"""Head-only local Git commit proposals."""
 from pathlib import Path
 
 from editing.git_commit import MAX_FILES, prepare_commit
@@ -7,10 +7,9 @@ from tools._base import tool
 
 @tool(
     description=(
-        'Propose committing exactly the listed files and pushing the new commit to the '
-        'branch’s configured upstream. Pending (F9) shows the commit message, destination, '
-        'complete file list, diffstat and a diff preview (an excerpt for large commits). '
-        'No commit or push happens until accepted. This is not an elevated '
+        'Propose a local Git commit of exactly the listed files. No remote or upstream is needed, '
+        'and approval never pushes. Pending (F9) shows the commit message, complete file list, '
+        'diffstat and a diff preview (an excerpt for large commits). This is not an elevated '
         'operation. Approve any pending file edits before proposing the commit.'
     ),
     params={
@@ -32,5 +31,5 @@ def propose_git_commit(state, repo_path: str, files: list[str], message: str) ->
         pending, _ = state.edit_store.propose_git_commit(root, plan, preview)
     except (OSError, ValueError) as exc:
         return f'Error: {exc}'
-    return (f'Pending Git commit and push #{pending.id} for {root}. '
-            'Review and accept or reject it in Pending (F9). Nothing has been committed or pushed.')
+    return (f'Pending Git commit #{pending.id} for {root}. '
+            'Review and accept or reject it in Pending (F9). Nothing has been committed; approval is local only.')

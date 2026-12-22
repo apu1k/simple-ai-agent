@@ -259,7 +259,7 @@ The agent can:
 - extract PDFs as Markdown
 - inspect Python modules with the AST
 - propose file edits and filesystem operations for approval
-- propose a Git commit and push for specifically listed files
+- propose a local Git commit for specifically listed files, or separately propose pushing a commit
 - run a small OS-specific unelevated shell-command allowlist
 - request Administrator commands through [per-command pending approval and UAC](docs/elevated_commands.md),
   after separate protected-launcher installation (Windows; maximum command execution: 60 seconds)
@@ -268,9 +268,13 @@ The agent can:
 
 Relative paths resolve against the active working directory. Absolute paths are supported.
 
-## Approving a Git commit and push
+## Approving a local Git commit or a remote push
 
-Ask the agent to commit in a worktree, list the files (relative to the repository root), and give it the commit message. Approve any pending edits first so the Git review shows the files on disk. Open **Pending** (F9) to review the file diff, message, and destination; Enter accepts, and Delete/Backspace rejects. The branch must be checked out and synchronized with a configured upstream. The action commits only the reviewed file changes and pushes only the new commit to that upstream using the backend account’s ordinary Git credentials. Unrelated staged changes are left alone. A changed review is refused, and an unconfirmed push is not retried or rolled back automatically; check the result in chat. Git hooks still run on approval, so use trusted worktrees. Files using custom clean filters, including Git LFS, aren’t supported by this tool.
+To commit, give the agent a worktree, the exact files (relative to the repository root), and the commit message. Approve any pending edits first so the commit review shows the files on disk. Open **Pending** (F9) to review the diff and message; Enter accepts, and Delete/Backspace rejects. Approval creates a local commit only and leaves unrelated staged changes alone. The branch must be checked out and have an existing commit, but it does not need a remote or upstream.
+
+To publish, ask for a separate push. Specify a configured remote and target branch, or use the checked-out branch’s configured upstream. The F9 review shows the pinned commit, destination, and a summary if a local tracking ref is available. Approval uses the backend account’s ordinary Git credentials, refuses changed HEAD or push destinations, and never force-pushes. An unconfirmed push is not retried automatically; check the remote before trying again.
+
+Git hooks still run on approval, so use trusted worktrees. Files using custom clean filters, including Git LFS, aren’t supported by the commit tool.
 
 ## File-operation safety
 

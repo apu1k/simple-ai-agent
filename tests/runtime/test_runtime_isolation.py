@@ -329,10 +329,9 @@ def test_head_auto_apply_cannot_bypass_protection(open_runtime, roots, monkeypat
     assert not (roots.live / "denied.txt").exists()
 
 
-@pytest.mark.parametrize("protect", ["checkout", "remote"])
-def test_git_guard_at_proposal_and_approval(tmp_path, open_runtime, repositories, protect):
+def test_git_commit_guard_at_proposal_and_approval(tmp_path, open_runtime, repositories):
     repo, remote = repositories
-    installation = repo if protect == "checkout" else remote
+    installation = repo
     base = git(repo, "rev-parse", "HEAD")
     (repo / "selected.txt").write_bytes(b"reviewed\n")
     db = tmp_path / "runtime.sqlite3"
@@ -392,7 +391,7 @@ def test_workspace_git_commit_and_sandbox_apply_still_work(open_runtime, roots, 
     for identity in (commit_id, apply_id):
         assert state.edit_store.get(identity).status == "applied", runtime.snapshot().messages
     tip = git(repo, "rev-parse", "HEAD")
-    assert tip != base and git(remote, "rev-parse", "main") == tip
+    assert tip != base and git(remote, "rev-parse", "main") == base
     assert git(repo, "show", "HEAD:selected.txt") == "reviewed"
     assert (ws.repo / "a.txt").read_bytes() == b"sandbox version\n"
     assert (ws.docs / "guide.md").read_bytes() == b"new docs\n"

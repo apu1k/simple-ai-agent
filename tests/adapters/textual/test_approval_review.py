@@ -1,11 +1,13 @@
 """Approval-display regressions only: no decisions, UAC, commands or host writes."""
 import asyncio
-from dataclasses import replace
 import hashlib
 import io
 import json
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from rich.console import Console
@@ -15,9 +17,14 @@ from textual.widgets import Input, Static
 
 from adapters.textual.app import AgentTextualApp
 from adapters.textual.approval_review import render_privileged_review
-from editing.store import EditStore
-from runtime.privileged_turn import ELEVATED_OPERATION, PendingPrivilege, PrivilegedClaim
-from runtime.state import ModelSettings
+from editing.model import GitPushPlan
+from runtime.chat_store import ChatStore
+from runtime.privileged_turn import (
+    ELEVATED_OPERATION,
+    PendingPrivilege,
+    PrivilegedClaim,
+)
+from runtime.state import AgentState, ModelConfig
 
 
 def frozen_request(details):
@@ -112,8 +119,10 @@ class ReadOnlyGate:
 
 
 class ReviewTestApp(AgentTextualApp):
-    CSS_PATH = [Path(__file__).resolve().parents[3] / 'adapters' / 'textual' / path
-                for path in AgentTextualApp.CSS_PATH]
+    CSS_PATH: ClassVar[list[Path]] = [
+        Path(__file__).resolve().parents[3] / 'adapters' / 'textual' / path
+        for path in AgentTextualApp.CSS_PATH
+    ]
 
     def on_mount(self, event: Mount) -> None:
         event.prevent_default()  # No production startup/model/background work.
@@ -122,10 +131,9 @@ class ReviewTestApp(AgentTextualApp):
 
 
 def fixture_app(tmp_path, entries, *, theme_dark=True):
-    state = SimpleNamespace(
-        cwd=tmp_path, edit_store=EditStore(), privileged_turn=ReadOnlyGate(entries),
-        model_settings=ModelSettings(), chat_session_id=None,
-        model_config=SimpleNamespace(provider_label='Fixture', model='Fixture', api_type='responses'),
+    state = AgentState(
+        cwd=tmp_path, privileged_turn=ReadOnlyGate(entries), chat_store=ChatStore(tmp_path / 'history'),
+        model_config=ModelConfig('fixture', 'Fixture', 'Fixture', None, None, 'responses'),
     )
     app = ReviewTestApp(state=state, llm=SimpleNamespace())
     app._theme_dark = theme_dark
@@ -169,6 +177,23 @@ def test_pending_script_wraps_scrolls_and_remains_reachable_after_resize(tmp_pat
                 assert 'LAST_MARKER' in screen_text(app)
                 assert (request.review_json, request.review_sha256) == before
                 assert app.state.privileged_turn.pending() == {request.id: request}
+    asyncio.run(run())
+
+
+def test_f9_labels_git_push_as_remote_action(tmp_path):
+    async def run():
+        app = fixture_app(tmp_path, {})
+        with closing(app.runtime):
+            plan = GitPushPlan('refs/heads/main', 'a' * 40, 'origin', 'refs/heads/release', 'b' * 64)
+            preview = 'Approval will push to the remote\nPush to: origin → refs/heads/release'
+            edit, _ = app.state.edit_store.propose_git_push(tmp_path, plan, preview)
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.press('f9')
+                await pilot.pause()
+                assert f'Git push #{edit.id}' in screen_text(app)
+                assert 'Approval will push to the remote' in screen_text(app)
+                assert 'origin → refs/heads/release' in screen_text(app)
+                assert app.state.edit_store.get(edit.id).status == 'pending'
     asyncio.run(run())
 
 

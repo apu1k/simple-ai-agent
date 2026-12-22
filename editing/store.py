@@ -33,6 +33,7 @@ from editing.model import (
     EditStatus,
     FileEdit,
     GitCommitPlan,
+    GitPushPlan,
     PendingEdit,
     SandboxApplyPlan,
     SandboxJobPlan,
@@ -376,9 +377,18 @@ class EditStore:
         return pending, preview
 
     @_locked
+    def propose_git_push(self, path: Path, plan: GitPushPlan, preview: str) -> tuple[PendingEdit, str]:
+        require_runtime_write(path, self.installation_root)
+        pending = PendingEdit(self._next_id, path, '', '', preview, [], kind='git_push', git_push=plan)
+        self._next_id += 1
+        self._edits[pending.id] = pending
+        return deepcopy(pending), preview
+
+    @_locked
     def begin_git_approval(self, edit_id: int) -> PendingEdit:
         edit = self._edits[edit_id]
-        if edit.kind != 'git_commit' or edit.status != 'pending' or edit.git_commit is None:
+        if (edit.status != 'pending' or edit.kind not in ('git_commit', 'git_push')
+                or getattr(edit, edit.kind) is None):
             raise ValueError(f'Git request #{edit_id} is no longer pending')
         intent = replace(edit, status='applying')
         self._persist(intent)
@@ -388,7 +398,7 @@ class EditStore:
     @_locked
     def finish_git_approval(self, edit_id: int, status: EditStatus) -> None:
         edit = self._edits[edit_id]
-        if edit.kind != 'git_commit' or edit.status != 'applying':
+        if edit.kind not in ('git_commit', 'git_push') or edit.status != 'applying':
             raise ValueError(f'Git request #{edit_id} was not accepted')
         edit.status = status
         self._persist(edit)
@@ -458,7 +468,7 @@ class EditStore:
             raise KeyError(f"Pending edit #{edit_id} does not exist.")
         if edit.status != "pending":
             raise ValueError(f"Pending edit #{edit_id} is already {edit.status}.")
-        if edit.kind == 'git_commit':
+        if edit.kind in ('git_commit', 'git_push'):
             raise ValueError('Git requests must be approved through the runtime')
         if edit.kind == 'sandbox_job':
             raise ValueError('Sandbox jobs must be approved through the runtime')
@@ -639,7 +649,8 @@ class EditStore:
 
         self._persist(replace(edit, status="rejected"))
         edit.status = "rejected"
-        label = {'git_commit': 'Git request', 'sandbox_job': 'Sandbox job', 'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'pending edit')
+        label = {'git_commit': 'Git commit', 'git_push': 'Git push', 'sandbox_job': 'Sandbox job',
+                 'sandbox_apply': 'Sandbox apply'}.get(edit.kind, 'pending edit')
         return f'Rejected {label} #{edit_id}.'
 
     # ------------------------------------------------------------------

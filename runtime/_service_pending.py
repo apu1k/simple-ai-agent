@@ -41,7 +41,7 @@ def decide_pending(
             self._message("Approval", message)
         else:
             edit = self.state.edit_store.get(identity)
-            if accept and edit is not None and edit.kind == 'git_commit':
+            if accept and edit is not None and edit.kind in ('git_commit', 'git_push'):
                 return self._start_git_approval(identity)
             if accept and edit is not None and edit.kind == 'sandbox_job':
                 return self._start_sandbox_job_approval(identity)
@@ -82,10 +82,17 @@ def _start_git_approval(self: AgentRuntime, identity: int) -> str:
     edit = self.state.edit_store.begin_git_approval(identity)
     worker = service.Thread(target=self._execute_git_approval, args=(edit,), name='agent-git-approval', daemon=True)
     self._git_worker = worker
-    message = f'Git request #{identity} accepted. Rechecking the review before committing and pushing.'
+    action = 'pushing to the remote' if edit.kind == 'git_push' else 'creating a local commit (no push)'
+    message = f'Git request #{identity} accepted. Rechecking the review before {action}.'
     self._message('Approval', message)
     self._publish('state_changed')
-    worker.start()
+    try:
+        worker.start()
+    except RuntimeError:
+        self.state.edit_store.finish_git_approval(edit.id, 'rejected')
+        message = f'Git request #{identity} did not run: approval worker could not start.'
+        self._message('Approval', message)
+        self._publish('state_changed')
     return message
 
 
@@ -93,24 +100,31 @@ def _execute_git_approval(self: AgentRuntime, edit: PendingEdit) -> None:
     from runtime import service
 
     try:
-        assert edit.git_commit is not None
-        # Git always requires human approval. In an auto-apply session also
-        # review the accepted preview before Git revalidates the exact tree.
-        # Don't hold either runtime lock while waiting for the provider.
-        safety = self.head_safety
-        review = None
-        if safety.auto_apply_mode != 'off':
-            review = safety.review_commit_diff(str(edit.path), edit.git_commit.files, edit.diff)
-        if review and review['verdict'] == 'halt' and safety.config.watcher.mode == 'enforce':
-            status, result = 'rejected', f"Safety watcher halted commit: {review['summary']}"
-        else:
+        if edit.kind == 'git_push':
+            assert edit.git_push is not None
             with self._file_decision_lock:
-                status, result = service.apply_commit(
-                    edit.path, edit.git_commit, installation_root=self.state.installation_root,
+                status, result = service.apply_push(
+                    edit.path, edit.git_push, installation_root=self.state.installation_root,
                 )
+        else:
+            assert edit.git_commit is not None
+            # Git always requires human approval. In an auto-apply session also
+            # review the accepted diff, without holding either runtime lock.
+            safety = self.head_safety
+            review = None
+            if safety.auto_apply_mode != 'off':
+                review = safety.review_commit_diff(str(edit.path), edit.git_commit.files, edit.diff)
+            if review and review['verdict'] == 'halt' and safety.config.watcher.mode == 'enforce':
+                status, result = 'rejected', f"Safety watcher halted commit: {review['summary']}"
+            else:
+                with self._file_decision_lock:
+                    status, result = service.apply_commit(
+                        edit.path, edit.git_commit, installation_root=self.state.installation_root,
+                    )
     except Exception:  # noqa: BLE001
         status = 'outcome_unknown'
-        result = 'Git outcome unknown. Inspect the local branch and remote before retrying.'
+        target = 'the remote branch' if edit.kind == 'git_push' else 'the local branch'
+        result = f'Git outcome unknown. Inspect {target} before retrying.'
     with self._condition:
         try:
             self.state.edit_store.finish_git_approval(edit.id, status)

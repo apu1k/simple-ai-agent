@@ -1,7 +1,10 @@
 """Approval integration on disposable local repositories; no network or UAC."""
+import json
 import os
 import shutil
 import subprocess
+import tempfile
+from contextlib import closing
 
 import pytest
 
@@ -14,6 +17,7 @@ from editing.git_commit import (
     prepare_commit,
 )
 from runtime.wire import public_frame
+from safety import SafetyConfig
 from tests.runtime_helpers import make_runtime
 from tools.system.git_commit import propose_git_commit
 
@@ -26,11 +30,16 @@ def git(repo, *args):
 
 @pytest.fixture
 def repositories(tmp_path, monkeypatch):
+    # Never inherit an operator's auto-apply preference or write safety state to the checkout.
+    monkeypatch.setenv('AI_AGENT_SAFETY_DB', str(tmp_path / 'incidents.sqlite3'))
+    monkeypatch.setattr('runtime.head_safety.safety.load_safety_config', SafetyConfig)
     for name in os.environ:
         if name.upper().startswith('GIT_'):
             monkeypatch.delenv(name)
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     repo, bare = tmp_path / 'work tree', tmp_path / 'remote.git'
     repo.mkdir()
     bare.mkdir()
@@ -49,7 +58,7 @@ def repositories(tmp_path, monkeypatch):
     return repo, bare
 
 
-def test_pending_revision_acceptance_commits_and_pushes_only_explicit_files(tmp_path, repositories):
+def test_pending_revision_acceptance_commits_only_explicit_files(tmp_path, repositories):
     repo, remote = repositories
     rt, _ = make_runtime(tmp_path, persistence_path=tmp_path / 'state.sqlite3')
     try:
@@ -62,10 +71,10 @@ def test_pending_revision_acceptance_commits_and_pushes_only_explicit_files(tmp_
         before = (repo / '.git' / 'index').read_bytes()
         answer = propose_git_commit(rt.state, repo.name, ['selected.txt', '-new [file].txt', 'deleted.txt'],
                                     'Commit the reviewed files\n\nMore details')
-        assert 'Pending Git commit and push' in answer, answer
+        assert 'Pending Git commit' in answer, answer
         [entry] = public_frame(rt, 'server')['pending']
         assert entry['kind'] == 'git_commit'
-        assert 'origin → refs/heads/main' in entry['diff']
+        assert 'Remote push: NO (local commit only)' in entry['diff']
         assert '+reviewed' in entry['diff'] and 'unrelated staged work' not in entry['diff']
         assert 'More details' in entry['diff']
         assert (repo / '.git' / 'index').read_bytes() == before
@@ -80,7 +89,7 @@ def test_pending_revision_acceptance_commits_and_pushes_only_explicit_files(tmp_
         rt.close()
     result = rt.state.edit_store.all()[entry['id']]
     assert result.status == 'applied', rt.snapshot().messages
-    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
+    assert git(remote, 'rev-parse', 'main') == base
     assert git(repo, 'diff', '--cached', '--name-only') == 'other.txt'
     assert git(repo, 'show', 'HEAD:selected.txt') == 'reviewed'
     assert git(repo, 'show', 'HEAD:other.txt') == 'base'
@@ -103,7 +112,7 @@ def test_reject_does_not_commit_push_or_discard_other_staged_files(tmp_path, rep
         rt.close()
 
 
-def test_changed_file_or_push_destination_is_not_approved(repositories):
+def test_changed_file_is_not_approved_but_remote_config_is_irrelevant(repositories):
     repo, remote = repositories
     base = git(repo, 'rev-parse', 'HEAD')
     changed = repo / 'selected.txt'
@@ -114,9 +123,9 @@ def test_changed_file_or_push_destination_is_not_approved(repositories):
     assert status == 'rejected' and 'changed after review' in detail
     assert not (repo / '.git' / 'index.lock').exists()
     git(repo, 'remote', 'set-url', '--push', 'origin', (repo.parent / 'other.git').as_posix())
-    status, detail = apply_commit(root, plan)
-    assert status == 'rejected' and 'push destination changed' in detail
-    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
+    changed.write_bytes(b'proposed\n')
+    assert apply_commit(root, plan)[0] == 'applied'
+    assert git(repo, 'rev-parse', 'HEAD^') == git(remote, 'rev-parse', 'main') == base
 
 
 def test_partial_staging_and_wildcard_selection_are_refused(repositories):
@@ -143,7 +152,7 @@ def truncated_excerpt(preview):
     return excerpt, notice
 
 
-def test_large_mixed_pending_commit_lists_every_file_and_pushes_only_selection(tmp_path, repositories):
+def test_large_mixed_pending_commit_lists_every_file_and_commits_only_selection(tmp_path, repositories):
     repo, remote = repositories
     suffix = ' long path' * 7 + '.txt'
     deleted = [f'a-delete-{i:03}{suffix}' for i in range(80)]
@@ -194,8 +203,8 @@ def test_large_mixed_pending_commit_lists_every_file_and_pushes_only_selection(t
         rt.close()
 
     assert rt.state.edit_store.all()[entry['id']].status == 'applied', rt.snapshot().messages
-    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
-    assert git(remote, 'rev-parse', 'main^{tree}') == tree
+    assert git(remote, 'rev-parse', 'main') == base
+    assert git(repo, 'rev-parse', 'HEAD^{tree}') == tree
     assert git(repo, 'rev-parse', 'HEAD^') == base
     assert git(repo, 'diff', '--cached', '--name-only') == 'other.txt'
     assert git(repo, 'show', ':other.txt') == 'unrelated staged work'
@@ -240,9 +249,9 @@ def test_large_single_file_pending_commit_is_bounded_and_bound_to_tree(tmp_path,
         assert not (repo / '.git' / 'index.lock').exists()
     else:
         assert status == 'applied', rt.snapshot().messages
-        assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
-        assert git(remote, 'rev-parse', 'main^{tree}') == tree
-        assert git(remote, 'rev-parse', 'main:selected.txt') == blob
+        assert git(remote, 'rev-parse', 'main') == base
+        assert git(repo, 'rev-parse', 'HEAD^{tree}') == tree
+        assert git(repo, 'rev-parse', 'HEAD:selected.txt') == blob
 
 
 @pytest.mark.parametrize('mixed', [False, True])
@@ -347,7 +356,8 @@ def test_multiple_disjoint_commits_proposed_in_one_turn_apply_sequentially(tmp_p
         assert rt._git_worker is not None
         rt._git_worker.join(timeout=15)
         first_commit = git(repo, 'rev-parse', 'HEAD')
-        assert first_commit == git(remote, 'rev-parse', 'main')
+        assert first_commit != base
+        assert git(remote, 'rev-parse', 'main') == base
         assert git(repo, 'rev-parse', 'HEAD^') == base
         rt.decide_file_pending(pending[0]['id'], accept=True, revision=pending[0]['revision'])
         assert rt._git_worker is not None
@@ -356,8 +366,7 @@ def test_multiple_disjoint_commits_proposed_in_one_turn_apply_sequentially(tmp_p
     finally:
         rt.close()
 
-    second_commit = git(repo, 'rev-parse', 'HEAD')
-    assert second_commit == git(remote, 'rev-parse', 'main')
+    assert git(remote, 'rev-parse', 'main') == base
     assert git(repo, 'rev-parse', 'HEAD^') == first_commit
     assert git(repo, 'show', 'HEAD:selected.txt') == 'commit one'
     assert git(repo, 'show', 'HEAD:added_one.txt') == 'new one'
@@ -389,7 +398,76 @@ def test_batched_commits_reject_overlapping_files_tampering_or_non_ff_head(repos
     git(repo, 'reset', '--soft', plan_tampered.base)
     git(repo, 'commit', '--amend', '--no-edit', '-m', 'Rewritten base')
     (repo / 'other.txt').write_bytes(b'other change\n')
-    git(repo, 'push', '--force', 'origin', 'main')
+    rewritten = git(repo, 'rev-parse', 'HEAD')
     status, detail = apply_commit(root, plan_tampered)
-    assert status == 'rejected' and 'HEAD or push destination changed' in detail
-    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main')
+    assert status == 'rejected' and 'HEAD changed after review' in detail
+    assert git(repo, 'rev-parse', 'HEAD') == rewritten
+    assert git(remote, 'rev-parse', 'main') == plan_tampered.base
+
+
+@pytest.mark.parametrize('mode', ['no_remote', 'no_upstream', 'linked'])
+def test_f9_local_commit_without_upstream(tmp_path, repositories, mode):
+    repo, bare = repositories
+    base = git(repo, 'rev-parse', 'HEAD')
+    if mode == 'linked':
+        worktree = tmp_path / 'linked checkout'
+        git(repo, 'worktree', 'add', '-b', 'feature/offline', str(worktree))
+    else:
+        worktree = repo
+        git(repo, 'switch', '--no-track', '-c', 'feature/offline')
+        if mode == 'no_remote':
+            git(repo, 'remote', 'remove', 'origin')
+    assert git(worktree, 'for-each-ref', '--format=%(upstream)', 'refs/heads/feature/offline') == ''
+    (worktree / 'selected.txt').write_bytes(b'offline change\n')
+    subdir = worktree / 'subdir'
+    subdir.mkdir()
+    rt, _ = make_runtime(tmp_path)
+    with closing(rt):
+        answer = propose_git_commit(rt.state, str(subdir), ['selected.txt'], 'Offline commit')
+        assert 'Pending Git commit' in answer, answer
+        [entry] = public_frame(rt, 'server')['pending']
+        assert entry['path'] == str(worktree)
+        assert 'Remote push: NO (local commit only)' in entry['diff']
+        rt.decide_file_pending(entry['id'], accept=True, revision=entry['revision'])
+    assert rt.state.edit_store.get(entry['id']).status == 'applied', rt.snapshot().messages
+    assert git(worktree, 'show', 'HEAD:selected.txt') == 'offline change'
+    assert git(worktree, 'rev-parse', 'HEAD^') == git(bare, 'rev-parse', 'main') == base
+    assert git(repo, 'rev-parse', 'main') == base
+
+
+@pytest.mark.parametrize(('status', 'recovered_status'), [('pending', 'rejected'), ('applying', 'outcome_unknown')])
+def test_legacy_commit_and_push_review_cannot_be_reapproved(tmp_path, repositories, status, recovered_status):
+    repo, remote = repositories
+    base = git(repo, 'rev-parse', 'HEAD')
+    db = tmp_path / 'runtime.sqlite3'
+    (repo / 'selected.txt').write_text('reviewed change\n', encoding='utf-8')
+    rt, _ = make_runtime(tmp_path, persistence_path=db)
+    with closing(rt):
+        assert 'Pending Git commit' in propose_git_commit(rt.state, repo.name, ['selected.txt'], 'Reviewed change')
+        [identity] = rt.pending()
+        with rt._store.transaction() as connection:
+            [raw] = connection.execute('SELECT payload FROM proposals WHERE id=?', (identity,)).fetchone()
+            legacy = json.loads(raw)
+            legacy['status'] = status
+            legacy['diff'] = 'COMMIT AND PUSH'
+            legacy['git_commit'].update(remote='origin', remote_ref='refs/heads/main', url_sha256='0' * 64)
+            connection.execute('UPDATE proposals SET payload=? WHERE id=?', (json.dumps(legacy), identity))
+    restored, _ = make_runtime(tmp_path, persistence_path=db)
+    with closing(restored):
+        assert not restored.pending()
+        assert restored.state.edit_store.get(identity).status == recovered_status
+        with pytest.raises(ValueError, match='no longer pending'):
+            restored.decide_pending(identity, accept=True)
+    assert git(repo, 'rev-parse', 'HEAD') == git(remote, 'rev-parse', 'main') == base
+
+
+def test_detached_head_rejected_at_proposal_and_approval(repositories):
+    repo, _ = repositories
+    (repo / 'selected.txt').write_bytes(b'reviewed\n')
+    root, plan, _ = prepare_commit(repo, ['selected.txt'], 'Proposed commit')
+    git(repo, 'switch', '--detach')
+    with pytest.raises(GitError, match='not detached HEAD'):
+        prepare_commit(repo, ['selected.txt'], 'Detached commit')
+    status, detail = apply_commit(root, plan)
+    assert status == 'rejected' and 'not detached HEAD' in detail
+    assert git(repo, 'rev-parse', 'HEAD') == plan.base

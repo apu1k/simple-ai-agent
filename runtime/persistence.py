@@ -14,6 +14,7 @@ from typing import Any, Protocol, get_args
 from editing.model import (
     FileEdit,
     GitCommitPlan,
+    GitPushPlan,
     PendingEdit,
     SandboxApplyPlan,
     SandboxJobPlan,
@@ -145,17 +146,7 @@ class RuntimeStore:
                 if item["status"] == "applying":
                     item["status"] = "outcome_unknown"
                     db.execute("UPDATE proposals SET payload=? WHERE id=?", (_encode(item), item["id"]))
-                item["path"] = Path(item["path"])
-                if item["destination_path"] is not None:
-                    item["destination_path"] = Path(item["destination_path"])
-                item["edits"] = [FileEdit(**edit) for edit in item["edits"]]
-                if item.get("git_commit") is not None:
-                    item["git_commit"] = GitCommitPlan(**item["git_commit"])
-                if item.get("sandbox_job") is not None:
-                    item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
-                if item.get("sandbox_apply") is not None:
-                    item["sandbox_apply"] = SandboxApplyPlan(**item["sandbox_apply"])
-                proposals.append(PendingEdit(**item))
+                proposals.append(_decode_proposal(item))
             return proposals
 
     def execution(self, identity: str, run_id: str, payload: dict[str, Any]) -> None:
@@ -192,6 +183,28 @@ class RuntimeStore:
                         msvcrt.locking(self._lease.fileno(), msvcrt.LK_UNLCK, 1)
                 finally:
                     self._lease.close()
+
+
+def _decode_proposal(item: dict[str, Any]) -> PendingEdit:
+    item["path"] = Path(item["path"])
+    if item["destination_path"] is not None:
+        item["destination_path"] = Path(item["destination_path"])
+    item["edits"] = [FileEdit(**edit) for edit in item["edits"]]
+    if (commit := item.get("git_commit")) is not None:
+        # Do not reinterpret an old commit-and-push review as a local commit.
+        if "remote" in commit:
+            if item["status"] == "pending":
+                item["status"] = "rejected"
+            for key in ("remote", "remote_ref", "url_sha256"):
+                commit.pop(key, None)
+        item["git_commit"] = GitCommitPlan(**commit)
+    if item.get("git_push") is not None:
+        item["git_push"] = GitPushPlan(**item["git_push"])
+    if item.get("sandbox_job") is not None:
+        item["sandbox_job"] = SandboxJobPlan(**item["sandbox_job"])
+    if item.get("sandbox_apply") is not None:
+        item["sandbox_apply"] = SandboxApplyPlan(**item["sandbox_apply"])
+    return PendingEdit(**item)
 
 
 def validate_checkpoint(saved: dict[str, Any]) -> None:

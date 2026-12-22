@@ -33,6 +33,7 @@ from core.working_state import consolidate_session_memory
 
 # Approval helpers look up these executors here at decision time.
 from editing.git_commit import apply_commit  # noqa: F401
+from editing.git_push import apply_push  # noqa: F401
 from editing.model import PendingEdit
 from editing.sandbox_apply import apply_sandbox_apply  # noqa: F401
 from editing.sandbox_job import apply_sandbox_job  # noqa: F401

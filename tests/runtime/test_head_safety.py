@@ -154,7 +154,7 @@ def test_create_if_missing_and_utf8_diff_limit_without_runtime(tmp_path):
 
 
 def test_mode_does_not_override_config_or_authorize_other_operations(tmp_path):
-    forbidden = ("git_commit", "sandbox_job", "sandbox_apply", "elevated_commands", "delete", "move", "copy")
+    forbidden = ("git_commit", "git_push", "sandbox_job", "sandbox_apply", "elevated_commands", "delete", "move", "copy")
     config = SafetyConfig(auto_apply=AutoApplyConfig(True, ("edit", *forbidden), ("custom/**",)))
     with closing(HeadSafetyController(tmp_path, config=config)) as safety:
         assert safety.auto_apply_mode == "trusted_only"
@@ -479,7 +479,7 @@ def test_commit_requires_approval_and_enforced_diff_halt_prevents_git(tmp_path, 
     runtime, _ = make_runtime(tmp_path, head_safety=controller)
     with closing(runtime):
         runtime.set_auto_apply_mode("all_safe")
-        plan = GitCommitPlan(["file"], "msg", "main", "origin", "ref", "hash", "base", "tree")
+        plan = GitCommitPlan(["file"], "msg", "refs/heads/main", "base", "tree")
         edit, _ = runtime.state.edit_store.propose_git_commit(tmp_path, plan, "reviewed patch")
         assert edit.id in runtime.pending() and not watcher.review_diff.called
         runtime.decide_pending(edit.id, accept=True)

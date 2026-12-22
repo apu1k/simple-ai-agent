@@ -73,6 +73,7 @@ def test_git_proposal_and_general_elevation_are_head_only():
     for profile in AgentProfile:
         names = build_profile_registry(profile, source_registry=source).names()
         assert ('propose_git_commit' in names) is (profile == AgentProfile.HEAD)
+        assert ('propose_git_push' in names) is (profile == AgentProfile.HEAD)
         assert ('run_elevated_shell_command' in names) is (profile == AgentProfile.HEAD)
         assert 'collect_privileged_host_evidence' not in names
         assert 'inspect_privileged_image_copy' not in names
