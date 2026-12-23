@@ -29,6 +29,8 @@ from night_shifts.sandbox_queue import (
 )
 from night_shifts.sandbox_runner import SandboxRunner
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 _SBX = "2" * 32
 _VM = "11111111-2222-3333-4444-555555555555"
 

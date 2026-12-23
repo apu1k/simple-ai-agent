@@ -41,6 +41,8 @@ def test_installer_and_helper_use_the_same_explicit_protected_file_descriptor():
     assert definitions[0] == definitions[1]
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.skipif(os.name != 'nt', reason='native unelevated Windows ACL fixture')
 @pytest.mark.parametrize('script_name,names', [
     (INSTALLER, ('helper.ps1', 'policy.json')),

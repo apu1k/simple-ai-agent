@@ -15,6 +15,8 @@ from night_shifts.gate_b_preview import canonical
 from night_shifts.gate_b_profile import load_profile
 from night_shifts.gate_b_runner import write_review_bundle
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 _VM_GUID = "11111111-2222-3333-4444-555555555555"
 
 

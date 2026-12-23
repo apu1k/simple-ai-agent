@@ -18,6 +18,8 @@ from tests.editing.sandbox_fixtures import (
     sandbox_workspace,  # noqa: F401 - register the shared fixture.
 )
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def test_parallel_jobs_merge_at_preview_and_approval(workspace):
     ws = workspace

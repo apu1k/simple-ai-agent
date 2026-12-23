@@ -216,6 +216,8 @@ def test_fixed_scope_and_original_source_preservation():
     assert hashlib.sha256(original.encode()).hexdigest() == '41aaea7abbd0f08720e224b67e1fbdb42f25e4f115db07f0a426a1f0761df02d'
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_full_script_parse_and_ordinary_refusals():
     path = str(SCRIPT).replace("'", "''")
     command = (
@@ -230,6 +232,8 @@ def test_full_script_parse_and_ordinary_refusals():
         assert result.returncode != 0 and expected in result.stdout + result.stderr
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_csharp_compilation_models_layouts_and_native_admin_guard_only():
     match = re.search(r"\$native=@'\n(.*?)\n'@", source(), re.DOTALL)
     assert match is not None

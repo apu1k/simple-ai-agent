@@ -28,6 +28,8 @@ from tests.runtime.test_command_watchdog_ownership_windows import ROOT, WORKER, 
 from tests.runtime.test_elevated_commands import quote
 from tests.runtime.test_elevated_receipts import receipt
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 @pytest.mark.parametrize('policy', [
     {}, {'lifetime_protocol': 1}, {'lifetime_protocol': 1, 'preparation_protocol': True},

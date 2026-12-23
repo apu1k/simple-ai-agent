@@ -77,6 +77,8 @@ def test_script_is_bounded_standalone_fixed_scope():
     assert "Add-Type -TypeDefinition $native -ReferencedAssemblies" in text
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_powershell_full_script_parses_without_execution():
     path = str(SCRIPT).replace("'", "''")
     command = (
@@ -89,6 +91,8 @@ def test_powershell_full_script_parses_without_execution():
     assert json.loads(result.stdout) == {'parsed': True, 'errors': 0}
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.parametrize('authorize', [False, True])
 def test_direct_execution_refuses_before_native_creation(authorize):
     if FIXTURE.exists():
@@ -104,6 +108,8 @@ def test_direct_execution_refuses_before_native_creation(authorize):
     assert FIXTURE.exists() is before
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_exact_embedded_execution_block_refuses_ordinary_token():
     if FIXTURE.exists():
         pytest.skip('V1 fixture retained; original execution block is not reinvoked')
@@ -118,6 +124,8 @@ def test_exact_embedded_execution_block_refuses_ordinary_token():
     assert not FIXTURE.exists()
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_csharp_compiles_descriptors_and_native_layouts_without_privileged_run():
     before = hashlib.sha256(SCRIPT.read_bytes()).hexdigest()
     native = native_source()

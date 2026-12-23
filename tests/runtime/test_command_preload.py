@@ -135,6 +135,8 @@ def test_helper_native_hold_precedes_every_durable_write_and_survives_until_chec
     assert 'setup_preload_protocol=1' in install
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.skipif(os.name != 'nt', reason='ordinary native held-preload fixture')
 @pytest.mark.parametrize('mode', ['normal', 'publish', 'production_private_refusal', 'volume', 'root_identity',
     'claims_identity', 'receipts_identity', 'scratch_identity', 'pin', 'extent', 'name', 'hardlink',

@@ -20,6 +20,8 @@ from runtime.tool_profiles import AgentProfile, profile_tool_names
 from tools.system.elevated import run_elevated_shell_command
 from tools.system.shell import MAX_TIMEOUT as ORDINARY_MAX_TIMEOUT
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def gate():
     permit = PrivilegedTurn()

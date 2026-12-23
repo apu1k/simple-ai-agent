@@ -19,6 +19,8 @@ from night_shifts.gate_b_stage import stage_workspace
 from night_shifts.guest.prepare_workspace import WorkspacePrepError, prepare_workspace
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)

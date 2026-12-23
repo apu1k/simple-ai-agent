@@ -23,6 +23,8 @@ from night_shifts.guest.prepare_workspace import prepare_workspace
 from night_shifts.guest.worker_daemon import GuestWorkerHandler, serve_connection
 from night_shifts.models import SandboxRecord, SandboxSpec
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True)

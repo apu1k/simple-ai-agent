@@ -16,7 +16,11 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 POWERSHELL = shutil.which("powershell.exe")
-pytestmark = pytest.mark.skipif(os.name != "nt" or not POWERSHELL, reason="Windows PowerShell required")
+pytestmark = [
+    pytest.mark.skipif(os.name != "nt" or not POWERSHELL, reason="Windows PowerShell required"),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 TOKEN = "offline-startup-token-" + "x" * 32
 
 

@@ -338,11 +338,17 @@ Successful Claude requests from the agent write an `ANTHROPIC CACHE` line to bac
 
 ## Development
 
-Run the tests:
+### Testing
 
-```bash
-python -m pytest -q
-```
+After installing `requirements-dev.txt`, run tests from the repository root:
+
+| Test suite | Command |
+| --- | --- |
+| Fast unit loop | `pytest -m "not slow"` |
+| Full suite in parallel | `pytest -n auto` |
+| Heavy integration suite only, in parallel | `pytest -m slow -n auto` |
+
+Parallel commands require `pytest-xdist`. Without it, run `pytest` for the full suite or `pytest -m slow` for the heavy suite, both serially.
 
 Optional checks:
 

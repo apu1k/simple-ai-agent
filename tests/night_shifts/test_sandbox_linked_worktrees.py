@@ -27,6 +27,8 @@ from night_shifts.sandbox_merge import (
 )
 from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 _BASE = b"".join(f"line {i:02}\n".encode() for i in range(20))
 
 

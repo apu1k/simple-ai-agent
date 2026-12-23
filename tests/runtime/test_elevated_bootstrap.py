@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 @pytest.mark.skipif(os.name != 'nt', reason='native unelevated Windows fixture')
 def test_utf8_script_bootstrap_exit_code_and_descendant_job_close(tmp_path):

@@ -30,6 +30,8 @@ from tests.runtime.test_command_watchdog_ownership_windows import ROOT, WORKER, 
 from tests.runtime.test_elevated_commands import approve, quote
 from tests.runtime.test_elevated_receipts import receipt
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 @pytest.mark.parametrize('end', ['revoke', 'expiry', 'turn_exit'])
 def test_lifetime_monitor_observes_invalidation_without_execution_authority(end):

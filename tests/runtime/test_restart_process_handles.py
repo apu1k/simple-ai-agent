@@ -12,7 +12,11 @@ import pytest
 from tests.runtime.test_windows_startup import powershell
 
 ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell.exe"), reason="Windows PowerShell required")
+pytestmark = [
+    pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell.exe"), reason="Windows PowerShell required"),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 
 @pytest.mark.parametrize("mode", ["stop-owned", "wrong-creation-time", "wrong-owner"])

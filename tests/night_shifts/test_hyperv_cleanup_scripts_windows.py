@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell fixture")
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell fixture"),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 _SCRIPTS = Path(__file__).resolve().parents[2] / "night_shifts/backends/hyperv_scripts"
 _FIXTURE = r"""

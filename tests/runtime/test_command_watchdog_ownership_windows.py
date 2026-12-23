@@ -21,6 +21,8 @@ import pytest
 from runtime.privileged_host import _windows_paths
 from tests.runtime.test_elevated_commands import quote
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 
 OBSERVER = r'''

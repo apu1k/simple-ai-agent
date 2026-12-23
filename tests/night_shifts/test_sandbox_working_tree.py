@@ -15,7 +15,11 @@ from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import PreviewError, parse_profile
 from night_shifts.gate_b_stage import load_sealed_workspace, stage_preview
 
-pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
+pytestmark = [
+    pytest.mark.skipif(shutil.which('git') is None, reason='Git required'),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 
 def git(repo: Path, *args: str) -> bytes:

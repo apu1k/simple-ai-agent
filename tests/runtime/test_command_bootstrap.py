@@ -36,6 +36,8 @@ from tests.runtime.test_command_watchdog_ownership_windows import OBSERVER, once
 from tests.runtime.test_elevated_commands import approve, gate
 from tests.runtime.test_elevated_receipts import receipt
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def candidate(windows=r'C:\Windows', stage=r'C:\CommandBuild', sources=None, tools=None, aliases=None):
     sources = {n: (ROOT / 'scripts' / n).read_bytes() for n in recipe.SOURCES} if sources is None else sources

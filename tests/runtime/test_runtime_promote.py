@@ -14,6 +14,8 @@ from tests.runtime.test_restart import client_for
 from tests.runtime_helpers import make_runtime
 from tools.system.runtime_promote import propose_runtime_promote
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def git(repo, *args, check=True):
     result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)

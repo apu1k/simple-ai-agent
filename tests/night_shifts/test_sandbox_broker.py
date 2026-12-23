@@ -160,6 +160,8 @@ def test_malformed_or_linked_input_does_not_block_next_request(tmp_path: Path) -
     assert controller.events == [] and iso.is_file()
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_builds_importable_minimal_bundle(tmp_path: Path) -> None:
     python_zip = tmp_path / "python.zip"
     with zipfile.ZipFile(python_zip, "w") as archive:
@@ -184,6 +186,8 @@ def test_builds_importable_minimal_bundle(tmp_path: Path) -> None:
     assert call.returncode == 0, call.stderr
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell parser")
 def test_installer_parses_without_running_or_installing(tmp_path: Path) -> None:
     script = Path(__file__).resolve().parents[2] / "scripts/install_sandbox_broker_task.ps1"

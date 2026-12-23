@@ -128,6 +128,8 @@ def test_fixed_bootstrap_argv_and_checked_client_release(monkeypatch, fault):
         assert not calls
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.skipif(os.name != 'nt', reason='real UNELEVATED fixed production build; refusal launch only')
 def test_real_production_bootstrap_build_and_ordinary_refusal():
     with _native_case() as case:

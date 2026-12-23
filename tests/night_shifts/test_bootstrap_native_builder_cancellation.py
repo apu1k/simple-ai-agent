@@ -13,6 +13,8 @@ from night_shifts import bootstrap_native_build_owner as owner
 from night_shifts import bootstrap_native_builder as builder
 from tests.night_shifts.test_bootstrap_native_builder import _native_case
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def test_native_cancellation_after_actual_resume_stops_exact_job_and_observes_root_and_job_absence(monkeypatch):
     original, recorded = builder._WindowsBuildKernel, []

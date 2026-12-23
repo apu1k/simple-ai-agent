@@ -35,6 +35,8 @@ from tests.night_shifts.test_sandbox_runner import _SBX, FakeBroker, _enqueue
 from tests.runtime_helpers import make_runtime
 from tools.system import sandbox
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 _requires_git = pytest.mark.skipif(not shutil.which('git'), reason='Git required')
 
 

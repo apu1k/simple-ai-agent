@@ -369,6 +369,8 @@ def test_stall_tracker_progress_resets_and_identical_error_streak_can_trip() -> 
     assert not tracker.update("") and tracker.stalled_epochs == 0
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_ground_truth_with_real_guest_and_git(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()

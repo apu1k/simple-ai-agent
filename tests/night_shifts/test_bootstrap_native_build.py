@@ -22,6 +22,8 @@ import pytest
 from night_shifts import bootstrap_native_build as build
 from night_shifts import bootstrap_native_install_request as request
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

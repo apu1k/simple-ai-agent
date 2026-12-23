@@ -14,6 +14,8 @@ from night_shifts.gate_b_files import open_directory
 from night_shifts.gate_b_preview import build_preview, sha256
 from night_shifts.gate_b_profile import PreviewError, load_profile, portable
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _profile(tmp_path, *sources, **extra):
     path = tmp_path / "workspace.json"

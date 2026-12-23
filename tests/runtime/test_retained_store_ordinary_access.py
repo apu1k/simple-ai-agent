@@ -202,6 +202,8 @@ def test_new_source_scope_and_output_guard():
         assert digest in text
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_script_parses_and_refuses_without_authorization():
     path = str(SCRIPT).replace("'", "''")
     command = (
@@ -214,6 +216,8 @@ def test_script_parses_and_refuses_without_authorization():
     assert result.returncode != 0 and 'Explicit ordinary-access validation authorization required' in result.stdout + result.stderr
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_csharp_context_model_and_current_process_facts_without_target_opens():
     match = re.search(r"\$native=@'\n(.*?)\n'@", source(), re.DOTALL)
     assert match is not None
@@ -242,6 +246,8 @@ def test_csharp_context_model_and_current_process_facts_without_target_opens():
     assert result['ctx']['th'] is False and result['ctx']['te'] == 1008
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_actual_retained_marker_from_real_ordinary_primary_process():
     if os.name != 'nt':
         pytest.skip('requires exact retained Windows fixture receipts')

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 CAPABILITY_SID = (
     'S-1-15-3-1024-2268835264-3721307629-241982045-173645152-'

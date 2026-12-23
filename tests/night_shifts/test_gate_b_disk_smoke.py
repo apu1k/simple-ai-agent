@@ -9,7 +9,11 @@ from pathlib import Path
 import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "gate_b_disk_smoke.ps1"
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell parser required")
+pytestmark = [
+    pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell parser required"),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 _PARSE = r"""
 $ErrorActionPreference = 'Stop'

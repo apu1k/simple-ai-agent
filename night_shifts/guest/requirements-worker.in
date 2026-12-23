@@ -17,6 +17,7 @@ pymupdf4llm
 PyYAML
 qdrant-client
 pytest
+pytest-xdist
 ruff
 mypy
 pycdlib==1.21.0

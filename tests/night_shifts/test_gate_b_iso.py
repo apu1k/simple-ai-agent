@@ -13,6 +13,8 @@ from night_shifts.gate_b_iso import VOLUME_LABEL, build_input_iso, main
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import PreviewError, load_profile
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _git(repo: Path, *args: str) -> str:
     result = subprocess.run(

@@ -18,6 +18,8 @@ from tests.editing.sandbox_fixtures import (
     sandbox_workspace,  # noqa: F401 - register the shared fixture.
 )
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def test_three_jobs_merge_sequentially_in_memory(workspace):
     ws = workspace

@@ -17,6 +17,8 @@ from night_shifts import sandbox_runner
 from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
 from night_shifts.sandbox_retention import PruneReport, prune_finished_runs
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _id(number: int) -> str:
     return f"sbx-{number:032x}"

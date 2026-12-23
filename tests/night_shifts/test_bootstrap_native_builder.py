@@ -30,6 +30,8 @@ from night_shifts import maintenance_store_native_prototype as native
 from night_shifts.ubuntu_preparation_control import AclRule, AclSnapshot
 from tests.night_shifts.test_bootstrap_native_build import _candidate, _pins
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 SID = 'S-1-5-21-1-2-3-1001'
 

@@ -33,7 +33,11 @@ from tools.system.sandbox import (
     sandbox_status,
 )
 
-pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
+pytestmark = [
+    pytest.mark.skipif(shutil.which('git') is None, reason='Git required'),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 _CONFIGURED_FIXTURE_KEY = 'sandbox-configured-credential-fixture'
 
 

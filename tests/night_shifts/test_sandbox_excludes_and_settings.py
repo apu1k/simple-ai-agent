@@ -24,6 +24,8 @@ from night_shifts.sandbox_runner import SandboxRunner, _provider_client
 from runtime.state import ModelSettings
 from tests.night_shifts.test_sandbox_runner import ChatClient, FakeBroker
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def _profile(root: Path, **rules):
     return parse_profile(canonical({'version': 1, 'sources': [

@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 
 def quote(value):
     return "'" + str(value).replace("'", "''") + "'"

@@ -21,7 +21,11 @@ from safety import SafetyConfig
 from tests.runtime_helpers import make_runtime
 from tools.system.git_commit import propose_git_commit
 
-pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
+pytestmark = [
+    pytest.mark.skipif(shutil.which('git') is None, reason='Git required'),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 
 def git(repo, *args):

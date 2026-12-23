@@ -39,7 +39,11 @@ from tests.runtime.test_sandbox_job_approval import _accept, _propose
 from tests.runtime_helpers import make_runtime
 from tools.system.sandbox import propose_sandbox_apply, sandbox_preview
 
-pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git required')
+pytestmark = [
+    pytest.mark.skipif(shutil.which('git') is None, reason='Git required'),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 _FILE = 'tracked/ignored.txt'
 _HEAD = b''.join(f'line {i:02}\n'.encode() for i in range(20))

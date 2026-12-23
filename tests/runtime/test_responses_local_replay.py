@@ -23,6 +23,8 @@ from runtime.events import RunInfo
 from runtime.service import AgentRuntime
 from runtime.state import AgentState, ModelConfig
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 OPENAI = ProviderConfig(key="replay-openai", label="OpenAI", api_key="offline", base_url=None,
                         api_type="responses", default_model="gpt-6.2-sol", supports_model_listing=False)
 CLAUDE = ProviderConfig(key="replay-claude", label="Claude", api_key="offline", base_url=None,

@@ -22,6 +22,8 @@ from runtime.wire import public_frame
 from tests.runtime.server_fixture import TOKEN
 from tests.runtime_helpers import make_runtime
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

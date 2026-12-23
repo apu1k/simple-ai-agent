@@ -138,6 +138,8 @@ def test_desktop_reviewer_refuses_busy_locked_expired_and_malformed(tmp_path, mo
     assert result == [True]
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.parametrize(('mode', 'accepted'), [('exact', True), ('extra', False), ('cancelled', False)])
 def test_native_pipe_result_binds_digest_and_cancels_owned_process(monkeypatch, mode, accepted):
     digest = 'a' * 64

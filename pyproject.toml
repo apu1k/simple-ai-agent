@@ -1,0 +1,7 @@
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers"]
+markers = [
+    "slow: heavy OS or subprocess integration tests (Git, PowerShell, child servers, native builds, ISO builders, multi-client apps)",
+    "integration: cross-component or OS-level integration tests",
+]

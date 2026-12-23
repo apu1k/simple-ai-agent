@@ -14,6 +14,8 @@ from runtime import elevated_commands as commands
 from runtime import privileged_host as evidence
 from runtime.privileged_turn import ELEVATED_OPERATION, PrivilegedTurn
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 SID = 'S-1-5-21-1-2-3-1001'
 

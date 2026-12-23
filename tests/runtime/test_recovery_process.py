@@ -14,6 +14,8 @@ import pytest
 
 from tests.runtime.recovery_fixture import TOKEN
 
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
+
 ROOT = Path(__file__).resolve().parents[2]
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 

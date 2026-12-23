@@ -8,7 +8,11 @@ import pytest
 from tests.runtime.test_windows_startup import TOKEN, fake_backend, powershell
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
-pytestmark = pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell.exe"), reason="Windows PowerShell required")
+pytestmark = [
+    pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell.exe"), reason="Windows PowerShell required"),
+    pytest.mark.slow,
+    pytest.mark.integration,
+]
 
 
 @pytest.mark.parametrize("durable", [False, True])

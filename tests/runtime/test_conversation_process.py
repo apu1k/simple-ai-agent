@@ -2,11 +2,15 @@
 import asyncio
 from uuid import uuid4
 
+import pytest
+
 from runtime.chat_store import ChatStore
 from runtime.remote import RemoteRuntimeClient
 from tests.runtime.recovery_fixture import TOKEN
 from tests.runtime.test_recovery_process import process_host, until
 from tests.runtime.test_remote import close_adapter, eventually
+
+pytestmark = [pytest.mark.slow, pytest.mark.integration]
 
 MODULE = "tests.runtime.multi_fixture"
 

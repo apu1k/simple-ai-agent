@@ -329,6 +329,8 @@ def test_head_auto_apply_cannot_bypass_protection(open_runtime, roots, monkeypat
     assert not (roots.live / "denied.txt").exists()
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_git_commit_guard_at_proposal_and_approval(tmp_path, open_runtime, repositories):
     repo, remote = repositories
     installation = repo
@@ -353,6 +355,8 @@ def test_git_commit_guard_at_proposal_and_approval(tmp_path, open_runtime, repos
     assert git(repo, "diff", "--cached") == ""
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 @pytest.mark.parametrize("kinds", [("code",), ("code", "docs"), ("docs", "code")])
 def test_sandbox_guard_checks_each_selected_source_before_any_write(tmp_path, open_runtime, sandbox_workspace, kinds):
     ws = sandbox_workspace
@@ -374,6 +378,8 @@ def test_sandbox_guard_checks_each_selected_source_before_any_write(tmp_path, op
     assert (ws.docs / "guide.md").read_bytes() == b"old guide\n" and (ws.docs / "obsolete.md").exists()
 
 
+@pytest.mark.slow
+@pytest.mark.integration
 def test_workspace_git_commit_and_sandbox_apply_still_work(open_runtime, roots, repositories, sandbox_workspace):
     repo, remote = repositories
     ws = sandbox_workspace
