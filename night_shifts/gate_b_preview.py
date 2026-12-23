@@ -57,6 +57,40 @@ def _hash_stream(stream: IO[bytes], count: int, output: IO[bytes] | None = None)
     return digest.hexdigest()
 
 
+# Git's auto-text heuristic treats these bytes as neither binary controls nor
+# part of a line ending (including high bytes, but not DEL).
+_EOL_PRINTABLE = b"\b\t\f\x1b" + bytes(range(32, 127)) + bytes(range(128, 256))
+
+
+def _normalized_hash(stream: IO[bytes], count: int, *, auto: bool) -> str | None:
+    """Hash Git-style CRLF-to-LF conversion, or return None if not applicable."""
+    digest = hashlib.sha256()
+    printable = nonprintable = 0
+    changed = binary = False
+    pending = b""
+    while count:
+        chunk = stream.read(min(count, _CHUNK))
+        if not chunk:
+            raise PreviewError("file ended before its declared size")
+        count -= len(chunk)
+        chunk, pending = pending + chunk, b""
+        if count and chunk.endswith(b"\r"):
+            chunk, pending = chunk[:-1], b"\r"
+        if binary:
+            continue  # Still consume the declared size for cat-file's batch stream.
+        normalized = chunk.replace(b"\r\n", b"\n")
+        changed |= len(normalized) != len(chunk)
+        if auto:
+            binary = b"\r" in normalized or b"\0" in normalized
+            controls = len(normalized.translate(None, _EOL_PRINTABLE + b"\n"))
+            printable += len(normalized) - normalized.count(b"\n") - controls
+            nonprintable += controls - int(not count and normalized.endswith(b"\x1a"))
+        digest.update(normalized)
+    if not changed or binary or (printable >> 7) < nonprintable:
+        return None
+    return digest.hexdigest()
+
+
 def _looks_sensitive(path: str) -> bool:
     name = path.rsplit("/", 1)[-1].casefold()
     return (name in {".ssh", ".aws", ".netrc", "credentials", "credentials.json",
@@ -194,29 +228,38 @@ class _Scan:
 
     def working_tree(self, git: GitTree) -> None:
         # The base and index together define tracked paths (including staged
-        # additions and staged removals). Git supplies only names, never bytes
+        # additions and staged removals). Git supplies metadata, never bytes
         # or stat-cache decisions for the live payload.
         base: dict[tuple[str, ...], tuple[str, str]] = {}
         index: dict[tuple[str, ...], str] = {}
+        index_blobs: dict[tuple[str, ...], str] = {}
+        eol_attrs: dict[tuple[str, ...], bytes] = {}
         others: set[tuple[str, ...]] = set()
         with git.reader("ls-tree", "--full-tree", "-rz", git.revision) as (_, listing):
             for mode, _, oid, parts in git.listing(listing):
                 self.budget.entry(parts)
                 base[parts] = (mode, oid)
-        with git.reader("ls-files", "--stage", "-z", "--") as (_, listing):
+        # Include staged removals for their EOL attributes, too. ls-files
+        # overlays HEAD-only paths at stage 1, not as stage 0 index entries.
+        fmt = "%(objectmode) %(objectname) %(stage) %(eolattr)%x09%(path)"
+        with git.reader("ls-files", f"--with-tree={git.revision}", f"--format={fmt}", "-z", "--") as (_, listing):
             for record in git_records(listing):
                 header, _, raw = record.partition(b"\t")
-                fields = header.split()
-                if len(fields) != 3 or not raw:
+                fields = header.split(b" ", 3)
+                if len(fields) != 4 or not raw:
                     raise PreviewError("invalid Git index entry")
+                mode, index_oid, stage = (field.decode("ascii") for field in fields[:3])
                 parts = git_path(raw)
                 if parts not in base and parts not in index:
                     self.budget.entry(parts)
-                mode = fields[0].decode("ascii")
                 # Unmerged stages may disagree on mode. Prefer stage 0/ours
                 # for the Windows executable bit; reject current gitlinks.
-                if parts not in index or fields[2] == b"2" or mode == "160000":
+                if parts not in index or stage == "2" or mode == "160000":
                     index[parts] = mode
+                if stage == "0" and mode in ("100644", "100755"):
+                    index_blobs[parts] = index_oid
+                eol_attrs[parts] = fields[3]
+        auto_eol = git.auto_eol()
         with git.reader("ls-files", "--others", "--exclude-standard", "-z", "--") as (_, listing):
             for record in git_records(listing):
                 parts = git_path(record.removesuffix(b"/"))
@@ -258,18 +301,33 @@ class _Scan:
                     executable = (index_mode == "100755" if os.name == "nt" else before.st_mode & stat.S_IXUSR)
                     mode = "100755" if executable else "100644"
                     digest = self.file(parts, stream, before.st_size, mode)
+                    if oid is None:
+                        self.dirty_counts["added"] += 1
+                    elif mode != base_mode:
+                        self.dirty_counts["modified"] += 1
+                    else:
+                        size = blob_size(stdin, blobs, oid)
+                        base_digest = _hash_stream(blobs, size)
+                        if blobs.read(1) != b"\n":
+                            raise PreviewError("Git blob delimiter is missing")
+                        modified = base_digest != digest
+                        attr = eol_attrs.get(parts, b"")
+                        if modified and before.st_size > size and (auto_eol if not attr else attr != b"-text"):
+                            # Only the summary uses the normalized comparison.
+                            # The snapshot and manifest above use raw disk bytes.
+                            auto = not attr or attr.startswith(b"text=auto")
+                            stream.seek(0)
+                            modified = _normalized_hash(stream, before.st_size, auto=auto) != base_digest
+                            index_oid = index_blobs.get(parts)
+                            if not modified and auto and index_oid is not None and index_oid != oid:
+                                # Auto conversion preserves legacy CRLF text in the index.
+                                index_size = blob_size(stdin, blobs, index_oid)
+                                modified = _normalized_hash(blobs, index_size, auto=True) is not None
+                                if blobs.read(1) != b"\n":
+                                    raise PreviewError("Git blob delimiter is missing")
+                        self.dirty_counts["modified"] += int(modified)
                     if stream.read(1) or signature(before) != signature(os.fstat(stream.fileno())):
                         raise PreviewError(f"file changed while it was being read: {path!r}")
-                if oid is None:
-                    self.dirty_counts["added"] += 1
-                elif mode != base_mode:
-                    self.dirty_counts["modified"] += 1
-                else:
-                    size = blob_size(stdin, blobs, oid)
-                    # Compare raw bytes, not Git's normalized/filtered view.
-                    self.dirty_counts["modified"] += int(_hash_stream(blobs, size) != digest)
-                    if blobs.read(1) != b"\n":
-                        raise PreviewError("Git blob delimiter is missing")
 
     def git(self) -> None:
         with open_git(self.source) as git:

@@ -21,8 +21,9 @@ pytestmark = pytest.mark.skipif(shutil.which('git') is None, reason='Git require
 def git(repo: Path, *args: str) -> bytes:
     return subprocess.run(
         ['git', '-C', str(repo), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-         '-c', 'core.autocrlf=false', '-c', 'commit.gpgSign=false', *args],
+         '-c', 'commit.gpgSign=false', *args],
         check=True, capture_output=True, timeout=20,
+        env={**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull},
     ).stdout
 
 
@@ -112,6 +113,86 @@ def test_modes_select_the_right_bytes_and_pin_provenance(checkout, tmp_path):
         profile(repo, input_mode='committed', upstream=upstream)
     git(repo, 'checkout', '--detach', committed)
     assert build_preview(profile(repo, input_mode='committed'))['sources'][0]['branch'] is None
+
+
+@pytest.fixture(params=['autocrlf', 'attributes', 'linked-autocrlf'])
+def eol_checkout(tmp_path, request, monkeypatch):
+    monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
+    monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
+    repo = tmp_path / 'eol-repo'
+    repo.mkdir()
+    git(repo, 'init', '--template=', '-b', 'main')
+    git(repo, 'config', 'core.autocrlf', 'false')
+    rules = b'*.raw -text\n'
+    if request.param == 'attributes':
+        rules += b'*.txt text=auto eol=crlf\n*.bin text=auto eol=crlf\n'
+    put(repo, '.gitattributes', rules)
+    put(repo, 'sample.txt', b'first\nsecond\n')
+    put(repo, 'sample.bin', b'\0first\nsecond\n')
+    put(repo, 'sample.raw', b'first\nsecond\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-m', 'EOL fixtures')
+    if request.param != 'attributes':
+        git(repo, 'config', 'core.autocrlf', 'true')
+    if request.param == 'linked-autocrlf':
+        git(repo, 'worktree', 'add', '-b', 'linked', str(tmp_path / 'eol-linked'))
+        repo = tmp_path / 'eol-linked'
+    else:
+        (repo / 'sample.txt').unlink()
+        git(repo, 'checkout', '--', 'sample.txt')
+    assert git(repo, 'status', '--porcelain') == b''
+    assert (repo / 'sample.txt').read_bytes() == b'first\r\nsecond\r\n'
+    return repo
+
+
+def test_clean_eol_checkout_preserves_exact_sealed_bytes(eol_checkout, tmp_path):
+    spec = profile(eol_checkout, input_mode='working_tree')
+    raw = b'first\r\nsecond\r\n'
+    preview = build_preview(spec)
+    assert preview['sources'][0]['dirty_counts'] == {'modified': 0, 'added': 0, 'deleted': 0}
+    assert files(preview)['sample.txt'] == hashlib.sha256(raw).hexdigest()
+    dst = tmp_path / 'eol-snapshot'
+    seal = stage_preview(spec, preview, preview['preview_sha256'], dst)
+    load_sealed_workspace(dst, spec, preview['preview_sha256'], seal['manifest_sha256']).verify_payload()
+    assert (dst / 'workspace/code/sample.txt').read_bytes() == raw
+
+
+def test_content_edit_in_crlf_file_counts_as_modified(eol_checkout):
+    put(eol_checkout, 'sample.txt', b'first\r\nchanged\r\n')
+    assert git(eol_checkout, 'status', '--porcelain') == b' M sample.txt\n'
+    preview = build_preview(profile(eol_checkout, input_mode='working_tree'))
+    assert preview['sources'][0]['dirty_counts']['modified'] == 1
+
+
+@pytest.mark.parametrize(('path', 'data'), [
+    ('sample.bin', b'\0first\r\nsecond\r\n'),
+    ('sample.raw', b'first\r\nsecond\r\n'),
+    ('sample.txt', b'first\rsecond\r\n'),
+])
+def test_eol_changes_that_git_considers_modified(eol_checkout, path, data):
+    put(eol_checkout, path, data)
+    assert git(eol_checkout, 'status', '--porcelain') == f' M {path}\n'.encode('ascii')
+    preview = build_preview(profile(eol_checkout, input_mode='working_tree'))
+    assert preview['sources'][0]['dirty_counts']['modified'] == 1
+
+
+def test_autocrlf_preserves_legacy_crlf_in_index(checkout):
+    repo, _, _, _ = checkout
+    put(repo, 'current.txt', b'committed\r\n')
+    git(repo, 'add', 'current.txt')  # Stage CRLF with autocrlf still disabled.
+    git(repo, 'config', 'core.autocrlf', 'true')
+    assert git(repo, 'status', '--porcelain') == b'M  current.txt\n'
+    preview = build_preview(profile(repo, input_mode='working_tree'))
+    assert preview['sources'][0]['dirty_counts']['modified'] == 1
+
+
+def test_eol_comparison_never_uses_external_filters(eol_checkout):
+    put(eol_checkout, '.gitattributes', b'*.txt text eol=crlf filter=forbidden\n')
+    git(eol_checkout, 'config', 'filter.forbidden.required', 'true')
+    for driver in ('clean', 'smudge', 'process'):
+        git(eol_checkout, 'config', f'filter.forbidden.{driver}', 'nonexistent-gate-b-filter')
+    spec = profile(eol_checkout, input_mode='working_tree', include=['sample.txt'])
+    assert build_preview(spec)['sources'][0]['dirty_counts']['modified'] == 0
 
 
 def test_working_tree_rules_are_ordered_and_never_override_git_ignore(checkout, tmp_path, monkeypatch):

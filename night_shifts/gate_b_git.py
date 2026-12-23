@@ -36,8 +36,34 @@ class GitTree:
     branch: str | None = None
 
     def command(self, *args: str) -> list[str]:
-        return [str(self.exe), "--no-replace-objects", *self.checkout.git_args(),
-                "-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", *args]
+        return [str(self.exe), "--no-pager", "--no-replace-objects", *self.checkout.git_args(),
+                "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+                "-c", "core.commitGraph=false", *args]
+
+    def _user_config_env(self, *, system: bool = False) -> dict[str, str]:
+        keys = {"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"}
+        env = dict(self.env)
+        del env["GIT_CONFIG_GLOBAL"]
+        if system:
+            del env["GIT_CONFIG_NOSYSTEM"]
+            keys.update({"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_SYSTEM", "GIT_ATTR_NOSYSTEM"})
+        env.update({key: value for key, value in os.environ.items() if key.upper() in keys})
+        return env
+
+    def auto_eol(self) -> bool:
+        # Git for Windows can set autocrlf in system config. Read the effective
+        # setting, but never use this config to ask Git to convert file bytes.
+        result = subprocess.run(
+            self.command("config", "--includes", "--null", "--type=bool-or-str", "--get", "core.autocrlf"),
+            cwd=self.checkout.work_tree, env=self._user_config_env(system=True),
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        )
+        if result.returncode == 1:
+            return False  # Not configured.
+        if result.returncode != 0 or result.stdout.lower() not in (b"false\0", b"true\0", b"input\0"):
+            raise PreviewError("could not read Git core.autocrlf")
+        return result.stdout != b"false\0"
 
     @contextmanager
     def reader(self, *args: str, batch: bool = False) -> Iterator[tuple[IO[bytes] | None, IO[bytes]]]:
@@ -49,11 +75,11 @@ class GitTree:
             if "--exclude-standard" in args:
                 # ls-files applies ignore rules without running clean/smudge
                 # filters. Honor the user's standard global ignore file too.
-                env = {**env, **{key: value for key, value in os.environ.items() if key.upper() in {
-                    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
-                }}}
-                if "GIT_CONFIG_GLOBAL" not in os.environ:
-                    del env["GIT_CONFIG_GLOBAL"]
+                env = self._user_config_env()
+            elif any("%(eolattr)" in arg for arg in args):
+                # eolattr resolves attribute rules, not eolinfo:worktree (which
+                # would read paths itself). Neither clean nor smudge is run.
+                env = self._user_config_env(system=True)
         with subprocess.Popen(self.command(*args), cwd=cwd, env=env,
                               stdin=subprocess.PIPE if batch else subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags) as process:
