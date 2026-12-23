@@ -14,6 +14,7 @@ from night_shifts.gate_b_iso import build_frozen_input_iso
 from night_shifts.gate_b_preview import build_preview, canonical
 from night_shifts.gate_b_profile import PreviewError, parse_profile
 from night_shifts.gate_b_stage import load_sealed_workspace, stage_preview
+from tests._git_fixtures import git_commit_fast, init_repo, template_git
 
 pytestmark = [
     pytest.mark.skipif(shutil.which('git') is None, reason='Git required'),
@@ -47,26 +48,36 @@ def files(preview):
     return {item['path']: item['sha256'] for item in preview['manifest']['sources'][0]['entries'] if item['kind'] == 'file'}
 
 
-@pytest.fixture(params=[False, True], ids=['repository', 'linked-worktree'])
-def checkout(tmp_path, request):
-    repo = tmp_path / 'repo'
-    repo.mkdir()
-    git(repo, 'init', '--template=', '-b', 'main')
-    git(repo, 'config', 'core.autocrlf', 'false')
-    for name, data in {'current.txt': b'published\n', 'staged.txt': b'old stage\n', 'delete.txt': b'bye\n',
-                       '.gitignore': b'ignored.txt\n', 'ignored.txt': b'tracked despite ignore\n'}.items():
-        put(repo, name, data)
-    git(repo, 'add', '-f', '.')
-    git(repo, 'commit', '-m', 'published')
-    published = git(repo, 'rev-parse', 'HEAD').decode().strip()
-    git(repo, 'update-ref', 'refs/remotes/origin/main', published)
-    if request.param:
-        git(repo, 'worktree', 'add', '-b', 'feature', str(tmp_path / 'linked'))
-        repo = tmp_path / 'linked'
+def _build_checkout(root, linked):
+    repo = root / 'repo'
+    published = init_repo(repo, {
+        'current.txt': b'published\n',
+        'staged.txt': b'old stage\n',
+        'delete.txt': b'bye\n',
+        '.gitignore': b'ignored.txt\n',
+        'ignored.txt': b'tracked despite ignore\n',
+    }, force_add=True, message='published')
+    template_git(repo, 'update-ref', 'refs/remotes/origin/main', published)
+    if linked:
+        template_git(repo, 'switch', '-c', 'feature')
     put(repo, 'current.txt', b'committed\n')
-    git(repo, 'commit', '-am', 'local only')
-    committed = git(repo, 'rev-parse', 'HEAD').decode().strip()
-    return repo, published, committed, 'feature' if request.param else 'main'
+    template_git(repo, 'add', 'current.txt')
+    git_commit_fast(repo, 'local only')
+    committed = template_git(repo, 'rev-parse', 'HEAD').decode().strip()
+    if linked:
+        template_git(repo, 'switch', 'main')
+    return published, committed
+
+
+@pytest.fixture(params=[False, True], ids=['repository', 'linked-worktree'])
+def checkout(tmp_path, request, git_templates):
+    repo = tmp_path / 'repo'
+    published, committed = git_templates.copy(_build_checkout, request.param, repo=repo)
+    if request.param:
+        linked = tmp_path / 'linked'
+        git(repo, 'worktree', 'add', str(linked), 'feature')
+        return linked, published, committed, 'feature'
+    return repo, published, committed, 'main'
 
 
 def test_modes_select_the_right_bytes_and_pin_provenance(checkout, tmp_path):
@@ -119,31 +130,33 @@ def test_modes_select_the_right_bytes_and_pin_provenance(checkout, tmp_path):
     assert build_preview(profile(repo, input_mode='committed'))['sources'][0]['branch'] is None
 
 
+def _build_eol_checkout(root, mode):
+    repo = root / 'repo'
+    rules = b'*.raw -text\n'
+    if mode == 'attributes':
+        rules += b'*.txt text=auto eol=crlf\n*.bin text=auto eol=crlf\n'
+    init_repo(repo, {
+        '.gitattributes': rules,
+        'sample.txt': b'first\nsecond\n',
+        'sample.bin': b'\0first\nsecond\n',
+        'sample.raw': b'first\nsecond\n',
+    }, message='EOL fixtures')
+    if mode != 'attributes':
+        template_git(repo, 'config', 'core.autocrlf', 'true')
+    if mode != 'linked-autocrlf':
+        (repo / 'sample.txt').unlink()
+        template_git(repo, 'checkout', '--', 'sample.txt')
+
+
 @pytest.fixture(params=['autocrlf', 'attributes', 'linked-autocrlf'])
-def eol_checkout(tmp_path, request, monkeypatch):
+def eol_checkout(tmp_path, request, monkeypatch, git_templates):
     monkeypatch.setenv('GIT_CONFIG_NOSYSTEM', '1')
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', os.devnull)
     repo = tmp_path / 'eol-repo'
-    repo.mkdir()
-    git(repo, 'init', '--template=', '-b', 'main')
-    git(repo, 'config', 'core.autocrlf', 'false')
-    rules = b'*.raw -text\n'
-    if request.param == 'attributes':
-        rules += b'*.txt text=auto eol=crlf\n*.bin text=auto eol=crlf\n'
-    put(repo, '.gitattributes', rules)
-    put(repo, 'sample.txt', b'first\nsecond\n')
-    put(repo, 'sample.bin', b'\0first\nsecond\n')
-    put(repo, 'sample.raw', b'first\nsecond\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-m', 'EOL fixtures')
-    if request.param != 'attributes':
-        git(repo, 'config', 'core.autocrlf', 'true')
+    git_templates.copy(_build_eol_checkout, request.param, repo=repo)
     if request.param == 'linked-autocrlf':
         git(repo, 'worktree', 'add', '-b', 'linked', str(tmp_path / 'eol-linked'))
         repo = tmp_path / 'eol-linked'
-    else:
-        (repo / 'sample.txt').unlink()
-        git(repo, 'checkout', '--', 'sample.txt')
     assert git(repo, 'status', '--porcelain') == b''
     assert (repo / 'sample.txt').read_bytes() == b'first\r\nsecond\r\n'
     return repo

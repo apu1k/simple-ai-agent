@@ -10,6 +10,7 @@ from editing.git_commit import GitError
 from editing.runtime_promote import prepare_runtime_promote
 from runtime.reload import RuntimeReloadError
 from runtime.tool_profiles import AgentProfile, profile_tool_names
+from tests._git_fixtures import git_commit_fast, init_repo, repoint_origin, template_git
 from tests.runtime.test_restart import client_for
 from tests.runtime_helpers import make_runtime
 from tools.system.runtime_promote import propose_runtime_promote
@@ -25,34 +26,47 @@ def git(repo, *args, check=True):
     return result.stdout.strip()
 
 
-def commit(repo, message):
-    git(repo, "add", "--all")
-    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", message)
-    return git(repo, "rev-parse", "HEAD")
+_IDENTITY = ("Test", "test@example.invalid")
+
+
+def commit(repo, message, *, run_git=git):
+    run_git(repo, "add", "--all")
+    git_commit_fast(repo, message, identity=_IDENTITY, run_git=run_git)
+
+
+def _build_checkouts(root, mode):
+    live = root / "live"
+    files = dict.fromkeys(("runtime/__init__.py", "runtime/server.py", "adapters/__init__.py",
+                           "adapters/textual/__init__.py", "adapters/textual/app.py"), b"")
+    base = init_repo(live, files, message="Live base", autocrlf=None, identity=_IDENTITY)
+    source = live
+    if mode == "clone":
+        # Only the linked variant should have the candidate objects in the live repo.
+        source = root / "source"
+        template_git(root, "clone", "--no-local", str(live), str(source))
+    template_git(source, "switch", "-c", "candidate")
+    (source / "runtime/server.py").write_text("VERSION = 2\n", encoding="utf-8")
+    commit(source, "Update backend", run_git=template_git)
+    intermediate = template_git(source, "rev-parse", "HEAD").decode().strip()
+    (source / "adapters/textual/app.py").write_text("VERSION = 2\n", encoding="utf-8")
+    commit(source, "Update Textual", run_git=template_git)
+    candidate = template_git(source, "rev-parse", "HEAD").decode().strip()
+    if mode == "worktree":
+        template_git(live, "switch", "main")
+    return base, intermediate, candidate
 
 
 @pytest.fixture(params=["worktree", "clone"])
-def checkouts(tmp_path, request):
+def checkouts(tmp_path, request, git_templates):
     live = tmp_path / "live installation"
-    live.mkdir()
-    git(live, "init", "-b", "main")
-    for name in ("runtime/__init__.py", "runtime/server.py", "adapters/__init__.py",
-                 "adapters/textual/__init__.py", "adapters/textual/app.py"):
-        path = live / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-    base = commit(live, "Live base")
     source = tmp_path / "dev workspace"
     if request.param == "worktree":
-        git(live, "worktree", "add", "-b", "candidate", str(source))
+        oids = git_templates.copy(_build_checkouts, "worktree", live=live)
+        git(live, "worktree", "add", str(source), "candidate")
     else:
-        git(live, "clone", "--no-local", str(live), str(source))
-        git(source, "switch", "-c", "candidate")
-    (source / "runtime/server.py").write_text("VERSION = 2\n", encoding="utf-8")
-    intermediate = commit(source, "Update backend")
-    (source / "adapters/textual/app.py").write_text("VERSION = 2\n", encoding="utf-8")
-    candidate = commit(source, "Update Textual")
-    return live, source, base, intermediate, candidate
+        oids = git_templates.copy(_build_checkouts, "clone", live=live, source=source)
+        repoint_origin(source, live)
+    return live, source, *oids
 
 
 @pytest.fixture

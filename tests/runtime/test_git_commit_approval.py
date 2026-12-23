@@ -18,6 +18,12 @@ from editing.git_commit import (
 )
 from runtime.wire import public_frame
 from safety import SafetyConfig
+from tests._git_fixtures import (
+    FIXTURE_IDENTITY,
+    init_repo,
+    repoint_origin,
+    template_git,
+)
 from tests.runtime_helpers import make_runtime
 from tools.system.git_commit import propose_git_commit
 
@@ -32,8 +38,22 @@ def git(repo, *args):
     return subprocess.check_output(['git', '-C', str(repo), *args], text=True, timeout=10).strip()
 
 
+def _build_repositories(root):
+    repo, bare = root / 'repo', root / 'bare'
+    files = dict.fromkeys(('selected.txt', 'other.txt', 'deleted.txt'), b'base\n')
+    init_repo(repo, files)
+    name, email = FIXTURE_IDENTITY
+    template_git(repo, 'config', 'user.name', name)
+    template_git(repo, 'config', 'user.email', email)
+    template_git(repo, 'config', 'commit.gpgSign', 'false')
+    bare.mkdir()
+    template_git(bare, 'init', '--template=', '--bare', '-b', 'main')
+    template_git(repo, 'remote', 'add', 'origin', bare.as_posix())
+    template_git(repo, 'push', '-u', 'origin', 'main')
+
+
 @pytest.fixture
-def repositories(tmp_path, monkeypatch):
+def repositories(tmp_path, monkeypatch, git_templates):
     # Never inherit an operator's auto-apply preference or write safety state to the checkout.
     monkeypatch.setenv('AI_AGENT_SAFETY_DB', str(tmp_path / 'incidents.sqlite3'))
     monkeypatch.setattr('runtime.head_safety.safety.load_safety_config', SafetyConfig)
@@ -45,20 +65,8 @@ def repositories(tmp_path, monkeypatch):
     monkeypatch.setenv('USERPROFILE', str(tmp_path))
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     repo, bare = tmp_path / 'work tree', tmp_path / 'remote.git'
-    repo.mkdir()
-    bare.mkdir()
-    git(bare, 'init', '--bare', '-b', 'main')
-    git(repo, 'init', '-b', 'main')
-    git(repo, 'config', 'user.name', 'Fixture')
-    git(repo, 'config', 'user.email', 'fixture@example.invalid')
-    git(repo, 'config', 'commit.gpgSign', 'false')
-    git(repo, 'config', 'core.autocrlf', 'false')
-    for name in ('selected.txt', 'other.txt', 'deleted.txt'):
-        (repo / name).write_bytes(b'base\n')
-    git(repo, 'add', '.')
-    git(repo, 'commit', '-m', 'Base')
-    git(repo, 'remote', 'add', 'origin', bare.as_posix())
-    git(repo, 'push', '-u', 'origin', 'main')
+    git_templates.copy(_build_repositories, repo=repo, bare=bare)
+    repoint_origin(repo, bare)
     return repo, bare
 
 

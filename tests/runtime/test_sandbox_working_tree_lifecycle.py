@@ -32,6 +32,7 @@ from night_shifts.guest.prepare_workspace import prepare_workspace
 from night_shifts.sandbox_checkpoints import load_latest_checkpoint
 from night_shifts.sandbox_queue import SandboxQueue
 from night_shifts.sandbox_retention import prune_finished_runs
+from tests._git_fixtures import init_repo
 from tests.night_shifts.test_sandbox_retention import _job
 from tests.night_shifts.test_sandbox_runner import FakeBroker
 from tests.night_shifts.test_sandbox_working_tree import git, put
@@ -49,19 +50,20 @@ _FILE = 'tracked/ignored.txt'
 _HEAD = b''.join(f'line {i:02}\n'.encode() for i in range(20))
 
 
+def _build_working_job(root):
+    init_repo(root / 'repo', {
+        _FILE: _HEAD,
+        '.gitattributes': b'*.txt text eol=lf\n',
+        'tracked/.gitattributes': b'*.txt text eol=crlf\n',
+        '.gitignore': b'ignored.txt\n',
+        'obsolete.txt': b'delete me\n',
+    }, autocrlf=True, force_add=True, message='base')
+
+
 @pytest.fixture
-def working_job(tmp_path, monkeypatch, offline_sandbox_broker):
+def working_job(tmp_path, monkeypatch, offline_sandbox_broker, git_templates):
     repo = tmp_path / 'repo'
-    repo.mkdir()
-    git(repo, 'init', '--template=', '-b', 'main')
-    git(repo, 'config', 'core.autocrlf', 'true')
-    put(repo, _FILE, _HEAD)
-    put(repo, '.gitattributes', b'*.txt text eol=lf\n')
-    put(repo, 'tracked/.gitattributes', b'*.txt text eol=crlf\n')
-    put(repo, '.gitignore', b'ignored.txt\n')
-    put(repo, 'obsolete.txt', b'delete me\n')
-    git(repo, 'add', '-f', '.')
-    git(repo, 'commit', '-m', 'base')
+    git_templates.copy(_build_working_job, repo=repo)
     linked = tmp_path / 'linked'
     git(repo, 'worktree', 'add', '-b', 'feature', str(linked))
     put(linked, 'logs/local.log', b'private runtime\n')

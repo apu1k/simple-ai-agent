@@ -27,6 +27,8 @@ os.environ["AI_AGENT_PROVIDERS_FILE"] = str(PROJECT_ROOT / "tests" / "providers.
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+pytest_plugins = ("tests._git_fixtures",)
+
 
 @pytest.fixture(autouse=True)
 def isolate_host_state(tmp_path, monkeypatch):

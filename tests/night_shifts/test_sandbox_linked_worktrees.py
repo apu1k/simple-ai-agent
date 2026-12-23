@@ -26,6 +26,7 @@ from night_shifts.sandbox_merge import (
     try_three_way_merge_patch,
 )
 from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
+from tests._git_fixtures import init_repo, repoint_origin, template_git
 
 pytestmark = [pytest.mark.slow, pytest.mark.integration]
 
@@ -66,31 +67,35 @@ class Worktree:
     local: str
 
 
+def _build_linked_repos(root):
+    main = root / "main"
+    identity = ("Sandbox Fixture", "sandbox@example.invalid")
+    published = init_repo(main, {"shared.txt": _BASE, "remove.txt": b"obsolete\n"},
+                          message="Published base", identity=identity)
+    template_git(main, "config", "user.name", identity[0])
+    template_git(main, "config", "user.email", identity[1])
+    template_git(main, "update-ref", "refs/remotes/origin/main", published)
+    template_git(main, "switch", "-c", "sandbox-dev")
+    (main / "local.txt").write_bytes(b"unpublished commit\n")
+    template_git(main, "add", "local.txt")
+    template_git(main, "commit", "-m", "Local worktree commit")
+    local = template_git(main, "rev-parse", "HEAD").decode().strip()
+    template_git(main, "switch", "main")
+    template_git(root, "clone", "-c", "core.autocrlf=false", "-b", "sandbox-dev", str(main), str(root / "guest"))
+    return published, local
+
+
 @pytest.fixture(params=["absolute", "relative"])
-def linked(tmp_path, request):
+def linked(tmp_path, request, git_templates):
     main = tmp_path / "main repository"
-    main.mkdir()
-    _git(main, "init", "--initial-branch=main")
-    _git(main, "config", "user.name", "Sandbox Fixture")
-    _git(main, "config", "user.email", "sandbox@example.invalid")
-    _git(main, "config", "core.autocrlf", "false")
-    (main / "shared.txt").write_bytes(_BASE)
-    (main / "remove.txt").write_bytes(b"obsolete\n")
-    _git(main, "add", "--all")
-    _git(main, "commit", "-m", "Published base")
-    published = _git(main, "rev-parse", "HEAD").decode().strip()
-    _git(main, "update-ref", "refs/remotes/origin/main", published)
+    published, local = git_templates.copy(_build_linked_repos, main=main)
     root = tmp_path / "linked checkout"
-    _git(main, "worktree", "add", "-b", "sandbox-dev", str(root))
+    _git(main, "worktree", "add", str(root), "sandbox-dev")
     admin = Path(_git(root, "rev-parse", "--absolute-git-dir").decode().strip())
     pointer = root / ".git"
     assert pointer.is_file()
     value = os.path.relpath(admin, root) if request.param == "relative" else admin.as_posix()
     _write_pointer(pointer, f"gitdir: {value}\n".encode())
-    (root / "local.txt").write_bytes(b"unpublished commit\n")
-    _git(root, "add", "local.txt")
-    _git(root, "commit", "-m", "Local worktree commit")
-    local = _git(root, "rev-parse", "HEAD").decode().strip()
     return Worktree(main, root, admin, published, local)
 
 
@@ -182,10 +187,11 @@ def export(linked, tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def guest(linked, tmp_path):
+def guest(linked, tmp_path, git_templates):
     # The actual sandbox exports a patch against a separate copy of the approved bytes.
     path = tmp_path / "guest"
-    _git(tmp_path, "clone", "-c", "core.autocrlf=false", "-b", "sandbox-dev", str(linked.main), str(path))
+    git_templates.copy(_build_linked_repos, guest=path)
+    repoint_origin(path, linked.main)
     return path
 
 

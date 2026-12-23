@@ -11,6 +11,7 @@ import pytest
 from night_shifts.gate_b_preview import canonical
 from night_shifts.gate_b_runner import write_review_bundle
 from night_shifts.sandbox_queue import ApprovedSandboxJob, SandboxQueue
+from tests._git_fixtures import init_repo, repoint_origin, template_git
 
 _SHARED = 'shared notes.txt'
 _BASE = b''.join(f'line {i:02}\n'.encode() for i in range(40))
@@ -26,26 +27,28 @@ def _edit(data, line, content):
     return data.replace(f'line {line:02}\n'.encode(), content + b'\n')
 
 
+def _build_workspace(root):
+    host = root / 'host'
+    base = init_repo(host, {_SHARED: _BASE}, branch=None, message='baseline')
+    template_git(root, 'clone', '-c', 'core.autocrlf=false', str(host), str(root / 'guest'))
+    return base
+
+
 @pytest.fixture(name='workspace')
-def sandbox_workspace(tmp_path, monkeypatch):
+def sandbox_workspace(tmp_path, monkeypatch, git_templates):
     if shutil.which('git') is None:
         pytest.skip('Git required')
     repo = tmp_path / 'host'
-    repo.mkdir()
-    _git(repo, 'init')
-    _git(repo, 'config', 'core.autocrlf', 'false')
+    base = git_templates.copy(_build_workspace, host=repo)
     shared = repo / _SHARED
-    shared.write_bytes(_BASE)
-    _git(repo, 'add', '.')
-    _git(repo, 'commit', '-m', 'baseline')
-    base = _git(repo, 'rev-parse', 'HEAD').decode().strip()
     db = tmp_path / 'queue.sqlite3'
     monkeypatch.setenv('AI_AGENT_SANDBOX_QUEUE_DB', str(db))
     queue = SandboxQueue(db)
 
     def job(label, line, replacement, *, add_file=False):
         guest = tmp_path / label
-        _git(tmp_path, 'clone', '-c', 'core.autocrlf=false', str(repo), str(guest))
+        git_templates.copy(_build_workspace, guest=guest)
+        repoint_origin(guest, repo)
         (guest / _SHARED).write_bytes(_edit(_BASE, line, replacement))
         if add_file:
             (guest / 'other.txt').write_bytes(b'clean addition\n')
