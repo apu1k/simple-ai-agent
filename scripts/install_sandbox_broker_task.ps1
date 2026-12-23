@@ -17,7 +17,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 $programFiles = [Environment]::GetFolderPath('ProgramFiles')
 $root = Join-Path $programFiles 'AiAgentSandbox'
 $taskName = 'AiAgentSandboxBroker'
-$imageSha256 = 'b4c599b19d72aff24e79ecabd2dd9517ed50be0b06467022c62bbd4ee394a00e'
+$imageSha256 = '1e88024d61bad6efb3314836fd30b316744ca4f8a52d5e4473456a3464aedf93'
 $trusted = @('S-1-5-18','S-1-5-32-544',
     'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
 for ($cursor = [IO.DirectoryInfo]$programFiles; $null -ne $cursor; $cursor = $cursor.Parent) {
@@ -159,7 +159,7 @@ New-ProtectedDirectory (Join-Path $root 'receipts') ($privateAcl + $readAce)
 # for the atomic rename and operator-side retirement, never delete-child on the inbox.
 $requestAcl = $privateAcl + '(A;;0x1200ab;;;' + $OperatorSid + ')(A;OIIO;0x13019f;;;' + $OperatorSid + ')'
 New-ProtectedDirectory (Join-Path $root 'requests') $requestAcl
-$protectedImage = Join-Path $root 'worker-v2.vhdx'
+$protectedImage = Join-Path $root 'worker-v3.vhdx'
 $imageStream = [IO.File]::Open($WorkerImage, 'Open', 'Read', 'Read')
 try {
     if ($imageStream.Length -lt 1 -or $imageStream.Length -gt 8GB) { throw 'Worker image size outside fixed bound' }

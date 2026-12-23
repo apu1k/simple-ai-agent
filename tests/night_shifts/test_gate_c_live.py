@@ -255,7 +255,7 @@ def test_profile_requires_explicit_approval_and_default_limits() -> None:
     args = gate_c_live._parse_args([*argv, "--preview-only"])
     assert (args.max_steps, args.max_tool_calls, args.deadline_seconds) == (96, 200, 900)
     assert (args.compact_trigger_kb, args.keep_recent_steps) == (512, 4)
-    assert args.worker_vhdx == Path(r"D:\NightShift\worker-v2\worker-v2.vhdx")
+    assert args.worker_vhdx == Path(r"D:\NightShift\worker-v3\worker-v3.vhdx")
 
 
 @pytest.mark.parametrize("overlap", ["work", "review", "review_parent"])

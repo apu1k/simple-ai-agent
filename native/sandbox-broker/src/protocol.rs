@@ -9,9 +9,9 @@ use std::fmt;
 use std::io::{Read, Seek, SeekFrom};
 
 pub const INSTALL_NAME: &str = "AiAgentSandbox";
-pub const WORKER_IMAGE_FILENAME: &str = "worker-v2.vhdx";
+pub const WORKER_IMAGE_FILENAME: &str = "worker-v3.vhdx";
 pub const WORKER_IMAGE_SHA256: &str =
-    "b4c599b19d72aff24e79ecabd2dd9517ed50be0b06467022c62bbd4ee394a00e";
+    "1e88024d61bad6efb3314836fd30b316744ca4f8a52d5e4473456a3464aedf93";
 
 pub const MAX_REQUEST_BYTES: usize = 16_384;
 pub const MAX_RECEIPT_BYTES: usize = 65_536;

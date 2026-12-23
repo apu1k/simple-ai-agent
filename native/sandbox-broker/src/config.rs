@@ -126,7 +126,7 @@ impl BrokerConfig {
         Ok(())
     }
 
-    /// Resolve and validate the VM storage root (holding `worker-v2.vhdx`, `sandboxes/`,
+    /// Resolve and validate the VM storage root (holding `worker-v3.vhdx`, `sandboxes/`,
     /// and `media/`). Defaults to `<root>` when `storage_root` is omitted.
     pub fn resolved_storage_root(&self, root: &Path) -> Result<PathBuf, String> {
         let Some(ref configured) = self.storage_root else {

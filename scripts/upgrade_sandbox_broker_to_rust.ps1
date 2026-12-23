@@ -9,7 +9,7 @@ param(
 )
 # Audited in-place upgrade of \AiAgentSandboxBroker from embeddable Python to
 # the compiled Rust static binary (ai-agent-sandbox-broker.exe).
-# Preserves worker-v2.vhdx, Hyper-V scripts, SQLite history, and all Gate D1 ACLs.
+# Preserves worker-v3.vhdx, Hyper-V scripts, SQLite history, and all Gate D1 ACLs.
 $ErrorActionPreference = 'Stop'
 if ([IntPtr]::Size -ne 8 -or $PSVersionTable.PSEdition -ne 'Desktop') { throw 'Use x64 Windows PowerShell' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -28,10 +28,10 @@ $scriptsDir = Join-Path $root 'app\night_shifts\backends\hyperv_scripts'
 if (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'create.ps1'))) {
     throw 'Expected Hyper-V scripts missing under AiAgentSandbox\app'
 }
-$expectedWorkerSha256 = 'b4c599b19d72aff24e79ecabd2dd9517ed50be0b06467022c62bbd4ee394a00e'
-$cWorkerImage = Join-Path $root 'worker-v2.vhdx'
+$expectedWorkerSha256 = '1e88024d61bad6efb3314836fd30b316744ca4f8a52d5e4473456a3464aedf93'
+$cWorkerImage = Join-Path $root 'worker-v3.vhdx'
 if (-not $StorageRoot -and -not (Test-Path -LiteralPath $cWorkerImage)) {
-    throw 'Expected worker-v2.vhdx missing under AiAgentSandbox'
+    throw 'Expected worker-v3.vhdx missing under AiAgentSandbox'
 }
 
 # Validate canonical local non-reparse source binary path and verify exact SHA-256.
@@ -82,7 +82,7 @@ $fileSd = New-Object Security.AccessControl.FileSecurity
 $fileSd.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)')
 Set-Acl -LiteralPath $destExe -AclObject $fileSd
 
-# Optionally migrate heavy VM storage (worker-v2.vhdx, sandboxes\, media\) to a dedicated SSD.
+# Optionally migrate heavy VM storage (worker-v3.vhdx, sandboxes\, media\) to a dedicated SSD.
 $effectiveStorage = $root
 if ($StorageRoot) {
     if ($StorageRoot -notmatch '^[A-Za-z]:\\[^\\]' -or [IO.Path]::GetFullPath($StorageRoot) -cne $StorageRoot -or
@@ -107,17 +107,17 @@ if ($StorageRoot) {
         }
         Set-PrivateAcl $sub
     }
-    $destWorkerImage = Join-Path $StorageRoot 'worker-v2.vhdx'
+    $destWorkerImage = Join-Path $StorageRoot 'worker-v3.vhdx'
     if (-not (Test-Path -LiteralPath $destWorkerImage)) {
         if (-not (Test-Path -LiteralPath $cWorkerImage)) {
-            throw 'worker-v2.vhdx not found in C:\Program Files\AiAgentSandbox or StorageRoot'
+            throw 'worker-v3.vhdx not found in C:\Program Files\AiAgentSandbox or StorageRoot'
         }
         Copy-Item -LiteralPath $cWorkerImage -Destination $destWorkerImage -Force
     }
     Set-Acl -LiteralPath $destWorkerImage -AclObject $fileSd
     $workerHash = (Get-FileHash -LiteralPath $destWorkerImage -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($workerHash -cne $expectedWorkerSha256) {
-        throw "Migrated worker-v2.vhdx SHA-256 mismatch: expected $expectedWorkerSha256 got $workerHash"
+        throw "Migrated worker-v3.vhdx SHA-256 mismatch: expected $expectedWorkerSha256 got $workerHash"
     }
     $effectiveStorage = $StorageRoot
 }

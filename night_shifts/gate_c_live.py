@@ -33,7 +33,7 @@ from night_shifts.sandbox_broker_client import BrokerWorkspaceController, Sandbo
 from night_shifts.sandbox_broker_protocol import WORKER_IMAGE_SHA256
 from night_shifts.storage import SandboxStore
 
-_DEFAULT_WORKER = Path(r"D:\NightShift\worker-v2\worker-v2.vhdx")
+_DEFAULT_WORKER = Path(r"D:\NightShift\worker-v3\worker-v3.vhdx")
 _FIXTURE_TASK = (
     "Fix the bug in calc.py so add returns the sum of the arguments. "
     "Only modify calc.py. Run python -m pytest -q and report its actual result."
