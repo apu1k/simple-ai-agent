@@ -32,6 +32,8 @@ _IDENTITY = ("Test", "test@example.invalid")
 def commit(repo, message, *, run_git=git):
     run_git(repo, "add", "--all")
     git_commit_fast(repo, message, identity=_IDENTITY, run_git=run_git)
+    out = run_git(repo, "rev-parse", "HEAD")
+    return out.decode().strip() if isinstance(out, bytes) else out
 
 
 def _build_checkouts(root, mode):

@@ -274,7 +274,7 @@ def test_remote_sandbox_commands_route_through_selected_chat(tmp_path, monkeypat
         assert set(responses[0].json()["result"]) == {"job_id", "note_id", "created_at"}
         assert responses[1].json()["result"] == {
             "job_id": job_id, "status": "queued", "resume_count": 1, "max_steps": 40,
-            "deadline_seconds": 1800.0, "max_cost_usd": 6.0,
+            "max_tool_calls": 200, "deadline_seconds": 1800.0, "max_cost_usd": 6.0,
         }
         for body, response in zip(bodies, responses, strict=True):
             assert client.post(path, json=body).json() == response.json()  # Same ID never repeats a mutation.

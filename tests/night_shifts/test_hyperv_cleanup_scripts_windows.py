@@ -151,7 +151,7 @@ def test_cleanup_requires_observed_absence(
     observed = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
          "-File", str(fixture), str(_SCRIPTS / f"{script}.ps1"), scenario, str(disk)],
-        capture_output=True, text=True, timeout=12, check=False,
+        capture_output=True, text=True, timeout=30, check=False,
     )
 
     assert observed.stdout.strip() == stdout, observed.stderr

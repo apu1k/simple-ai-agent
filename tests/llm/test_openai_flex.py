@@ -366,12 +366,18 @@ def test_real_sdk_does_not_multiply_additional_capacity_retries(
         client.configure_model_settings(ModelSettings(openai_flex=True))
         with pytest.raises(RateLimitError):
             client.chat([{"role": "user", "content": "hello"}])
-        # Initial SDK dispatch: 1 + its existing two retries; then bounded,
-        # single-dispatch attempts. No (SDK retries x capacity retries) loop.
-        assert len(requests) == 3 + len(expected_waits)
+        # Initial SDK dispatch: 1 + up to its configured retries (newer SDKs
+        # skip retrying large Retry-After headers), then bounded single-dispatch
+        # Flex attempts. Never an (SDK retries x capacity retries) loop.
+        initial_sdk_retries = len(flex_waits) - len(expected_waits)
+        if not headers:
+            assert initial_sdk_retries == sdk.max_retries
+        else:
+            assert 0 <= initial_sdk_retries <= sdk.max_retries
+        assert len(requests) == 1 + initial_sdk_retries + len(expected_waits)
         assert all(request == requests[0] for request in requests)
         assert requests[0]["service_tier"] == "flex"
-        assert flex_waits[-len(expected_waits):] == expected_waits
+        assert flex_waits[initial_sdk_retries:] == expected_waits
         assert sum(expected_waits) <= FLEX_MAX_EXTRA_BACKOFF_SECONDS
         assert sdk.max_retries == 2  # Original client's policy was not mutated.
 
