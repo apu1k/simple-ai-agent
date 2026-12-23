@@ -1,13 +1,9 @@
 """Disposable multi-chat host; all side effects are confined to its scratch root."""
 from __future__ import annotations
 
-import argparse
-from dataclasses import replace
 import os
-from pathlib import Path
 import time
-
-import uvicorn
+from dataclasses import replace
 
 from core.agent import Agent
 from core.tool_registry import ToolRegistry, ToolSpec
@@ -17,14 +13,12 @@ from runtime.conversations import ConversationManager
 from runtime.server import create_server
 from runtime.service import AgentRuntime
 from runtime.state import AgentState, ModelConfig, ModelSettings
+from tests.runtime.loopback_fixture import serve, server_args
 from tests.runtime.recovery_fixture import TOKEN
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--port", type=int, required=True)
-    args = parser.parse_args()
+    args = server_args()
     args.root.mkdir(parents=True, exist_ok=True)
     history = ChatStore(args.root / "history")
 
@@ -68,8 +62,7 @@ def main():
 
     manager = ConversationManager(history=history, runtime_factory=factory,
                                   persistence_path=args.root / "state.sqlite3")
-    uvicorn.run(create_server(manager, token=TOKEN), host="127.0.0.1", port=args.port,
-                access_log=False, log_level="critical")
+    serve(create_server(manager, token=TOKEN), args)
 
 
 if __name__ == "__main__":

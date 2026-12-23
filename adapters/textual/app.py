@@ -13,6 +13,7 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Container, Horizontal, VerticalScroll
+from textual.css.query import NoMatches
 from textual.suggester import SuggestFromList
 from textual.widgets import Footer, Input, Static, Tree
 
@@ -221,6 +222,12 @@ class AgentTextualApp(App):
         if not self.is_running or self._runtime_client_id is None:
             return
         try:
+            status = self.query_one(widgets.ContextStatus)
+        except NoMatches:
+            return
+        if not status.is_attached:
+            return
+        try:
             events = self.runtime.events_since(self._runtime_cursor)
         except EventHistoryExpired:
             self._apply_runtime_snapshot()
@@ -293,7 +300,12 @@ class AgentTextualApp(App):
     def _focus_input(self) -> None:
         if not self.is_running or self._mode == "safety_select":
             return
-        input_widget = self.query_one("#input", Input)
+        try:
+            input_widget = self.query_one("#input", Input)
+        except NoMatches:
+            return
+        if not input_widget.is_attached:
+            return
         input_widget.disabled = False
         input_widget.focus()
 
@@ -661,20 +673,28 @@ class AgentTextualApp(App):
     @work(group="sandbox-rail")
     async def _update_sandbox_rail(self) -> None:
         try:
-            while self._sandbox_refresh_requested:
+            while self.is_running and self._sandbox_refresh_requested:
                 self._sandbox_refresh_requested = False
+                try:
+                    rail = self.query_one("#sandbox_rail", VerticalScroll)
+                except NoMatches:
+                    return
+                if not rail.is_attached:
+                    return
                 remote_workers = getattr(self.runtime, "sandbox_workers", None)
                 if remote_workers is not None:
                     workers = remote_workers()
                 else:
                     store = self.state.edit_store
                     workers = await asyncio.to_thread(list_sandbox_workers, store)
+                    # The DOM can be torn down while the queue read is in flight.
+                    if not self.is_running or not rail.is_attached:
+                        return
                     if store is not self.state.edit_store:
                         self._sandbox_refresh_requested = True
                         continue
                 if workers == self._sandbox_workers:
                     continue
-                rail = self.query_one("#sandbox_rail", VerticalScroll)
                 rail.set_class(not workers, "hidden")
                 existing = [child for child in rail.children if isinstance(child, SandboxWorkerDot)]
                 by_key = {dot.worker["key"]: dot for dot in existing}
@@ -683,11 +703,15 @@ class AgentTextualApp(App):
                 for dot in existing:
                     if dot.worker["key"] not in desired_set:
                         await dot.remove()
+                        if not self.is_running or not rail.is_attached:
+                            return
                 surviving_order = [dot.worker["key"] for dot in existing if dot.worker["key"] in desired_set]
                 desired_surviving_order = [key for key in desired_keys if key in by_key]
                 if surviving_order != desired_surviving_order:
                     # Only remount when sort order actually changed.
                     await rail.remove_children()
+                    if not self.is_running or not rail.is_attached:
+                        return
                     if workers:
                         await rail.mount(*(SandboxWorkerDot(worker) for worker in workers))
                 else:
@@ -700,7 +724,11 @@ class AgentTextualApp(App):
                         else:
                             dot = SandboxWorkerDot(worker)
                             await rail.mount(dot, before=next_dot)
+                            if not self.is_running or not rail.is_attached:
+                                return
                         next_dot = dot
+                if not self.is_running or not rail.is_attached:
+                    return
                 self._sandbox_workers = workers
                 known = self._known_sandbox_states
                 self._known_sandbox_states = {worker["key"]: worker["state"] for worker in workers}
@@ -717,6 +745,7 @@ class AgentTextualApp(App):
                             f"({worker['steps']}/{worker['max_steps']} steps, {worker['model']}).{detail}",
                         )
         finally:
+            self._sandbox_refresh_requested = False
             self._sandbox_refresh_running = False
 
     @on(SandboxWorkerDot.Selected)

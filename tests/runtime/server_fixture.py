@@ -1,25 +1,19 @@
 """Offline subprocess host used by network tests; never executes real tools."""
 from __future__ import annotations
 
-import argparse
-from pathlib import Path
 import time
 from types import SimpleNamespace
 
-import uvicorn
-
 from runtime.server import create_server
 from runtime.service import AgentRuntime
+from tests.runtime.loopback_fixture import serve, server_args
 from tests.runtime_helpers import make_runtime
 
 TOKEN = "offline-process-token-" + "x" * 32
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--root", type=Path, required=True)
-    args = parser.parse_args()
+    args = server_args()
     args.root.mkdir(parents=True, exist_ok=True)
     runtime, agent = make_runtime(args.root)
     provider = SimpleNamespace(key="fixture", label="Fixture", default_model="fixture-model",
@@ -42,8 +36,7 @@ def main():
         return f"answer: {text}"
 
     agent.behavior = step
-    uvicorn.run(create_server(runtime, token=TOKEN), host="127.0.0.1", port=args.port,
-                access_log=False, log_level="critical")
+    serve(create_server(runtime, token=TOKEN), args)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,21 @@
+# Do not resolve credentials or endpoints from the host environment.
+[[providers]]
+key = "openai"
+label = "Offline OpenAI fixture"
+api_type = "responses"
+default_model = "offline"
+supports_model_listing = false
+
+# Declare both optional providers so the loader cannot auto-register them
+# from credentials inherited by the pytest process.
+[[providers]]
+key = "anthropic"
+label = "Offline Anthropic fixture"
+api_type = "anthropic_messages"
+supports_model_listing = false
+
+[[providers]]
+key = "google_ai_studio"
+label = "Offline Google AI Studio fixture"
+api_type = "chat_completions"
+supports_model_listing = false

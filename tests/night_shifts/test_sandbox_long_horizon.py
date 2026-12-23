@@ -41,6 +41,7 @@ _requires_git = pytest.mark.skipif(not shutil.which('git'), reason='Git required
 
 
 @_requires_git
+@pytest.mark.usefixtures('offline_sandbox_broker')
 @pytest.mark.parametrize('budget', [{}, {'max_cost_usd': 0}, {'max_cost_usd': 20}])
 def test_24h_limits_and_proposal_budget(tmp_path, monkeypatch, budget):
     repo = _fixture(tmp_path / 'repo')

@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
-from pathlib import Path
-import socket
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -19,6 +18,7 @@ from runtime.chat_store import ChatStore
 from runtime.remote import RemoteRuntimeClient, validate_server_url
 from runtime.server import CommandLedger, CommandRequest
 from runtime.wire import public_frame
+from tests.runtime.loopback_fixture import bound_listener, server_process
 from tests.runtime.server_fixture import TOKEN
 from tests.runtime_helpers import make_runtime
 
@@ -28,17 +28,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextmanager
-def running_server(tmp_path, port=None):
-    if port is None:
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
-    process = subprocess.Popen(
-        [sys.executable, "-m", "tests.runtime.server_fixture", "--port", str(port), "--root", str(tmp_path)],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    url = f"http://127.0.0.1:{port}"
-    try:
+def running_server(tmp_path, listener=None):
+    reservation = bound_listener() if listener is None else nullcontext(listener)
+    with reservation as sock, server_process("tests.runtime.server_fixture", tmp_path, sock) as process:
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if process.poll() is not None:
@@ -53,17 +46,7 @@ def running_server(tmp_path, port=None):
             time.sleep(0.05)
         else:
             pytest.fail("Offline server did not become ready")
-        yield url, port
-    finally:
-        # Only this newly owned, fake-tool subprocess is terminated here.
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-        process.stderr.close()
+        yield url
 
 
 async def eventually(predicate, timeout=8):
@@ -83,7 +66,7 @@ def close_adapter(adapter, identity):
 
 
 def test_two_remote_textual_clients_approve_after_initiator_closes_and_reconnect(tmp_path):
-    with running_server(tmp_path) as (url, port):
+    with running_server(tmp_path) as url:
         async def scenario():
             second = AgentTextualApp(runtime=RemoteRuntimeClient(url, TOKEN))
             async with second.run_test(size=(120, 40)):
@@ -92,7 +75,7 @@ def test_two_remote_textual_clients_approve_after_initiator_closes_and_reconnect
                 async with first.run_test(size=(120, 40)):
                     await eventually(lambda: first.runtime.connection_status == "connected")
                     first._start_agent_step("propose")
-                    await eventually(lambda: bool(second.runtime.pending()))
+                    await eventually(lambda: bool(first.runtime.pending()) and bool(second.runtime.pending()))
                     first._drain_runtime_events()
                     second._drain_runtime_events()
                     assert first._processing and second._processing
@@ -124,7 +107,7 @@ def test_remote_clean_context_reload_is_shared_and_keeps_the_local_chat(tmp_path
     session = store.new_session()
     for index in range(1, 41):
         store.append_turn(session_id=session, user_text=f"u{index}", assistant_text=f"a{index}")
-    with running_server(tmp_path) as (url, port):
+    with running_server(tmp_path) as url:
         first = RemoteRuntimeClient(url, TOKEN)
         second = RemoteRuntimeClient(url, TOKEN)
         first_id = first.attach_client()
@@ -194,9 +177,9 @@ def test_backend_restart_reconnects_but_old_review_token_cannot_approve_reused_i
     adapter = None
     identity = None
 
-    async def scenario():
+    async def scenario(listener):
         nonlocal adapter, identity
-        with running_server(tmp_path) as (url, port):
+        with running_server(tmp_path, listener) as url:
             adapter = RemoteRuntimeClient(url, TOKEN)
             identity = adapter.attach_client()
             await eventually(lambda: adapter.connection_status == "connected")
@@ -205,7 +188,7 @@ def test_backend_restart_reconnects_but_old_review_token_cannot_approve_reused_i
             reviewed = next(iter(adapter.pending().values()))
             old_epoch = adapter._server_id
         await eventually(lambda: adapter.connection_status != "connected")
-        with running_server(tmp_path, port) as (url, port):
+        with running_server(tmp_path, listener):
             await eventually(lambda: adapter.connection_status == "connected" and adapter._server_id != old_epoch)
             adapter.submit("propose")
             await eventually(lambda: bool(adapter.pending()))
@@ -219,15 +202,17 @@ def test_backend_restart_reconnects_but_old_review_token_cannot_approve_reused_i
             await eventually(lambda: (tmp_path / "approved.txt").exists())
             assert any("Server restarted" in text for _, text in adapter.snapshot().messages)
 
-    try:
-        asyncio.run(scenario())
-    finally:
-        if adapter is not None and identity is not None:
-            close_adapter(adapter, identity)
+    # Keep ownership of the endpoint even while neither host is running.
+    with bound_listener() as listener:
+        try:
+            asyncio.run(scenario(listener))
+        finally:
+            if adapter is not None and identity is not None:
+                close_adapter(adapter, identity)
 
 
 def test_lost_http_reply_reuses_exact_request_id_and_executes_only_once(tmp_path):
-    runtime, agent = make_runtime(tmp_path)
+    runtime, _ = make_runtime(tmp_path)
     epoch = uuid4().hex
     ledger = CommandLedger(runtime, epoch)
     adapter = RemoteRuntimeClient("http://127.0.0.1:8765", TOKEN)
@@ -256,7 +241,7 @@ def test_lost_http_reply_reuses_exact_request_id_and_executes_only_once(tmp_path
 
 
 def test_same_server_replay_does_not_duplicate_messages_and_snapshot_reset_repairs_cursor(tmp_path):
-    runtime, agent = make_runtime(tmp_path)
+    runtime, _ = make_runtime(tmp_path)
     epoch = uuid4().hex
     adapter = RemoteRuntimeClient("http://127.0.0.1:8765", TOKEN)
     try:
@@ -276,7 +261,7 @@ def test_same_server_replay_does_not_duplicate_messages_and_snapshot_reset_repai
 
 
 def test_rendered_review_is_not_replaced_by_unrendered_network_cache(tmp_path):
-    runtime, agent = make_runtime(tmp_path)
+    runtime, _ = make_runtime(tmp_path)
     adapter = RemoteRuntimeClient("http://127.0.0.1:8765", TOKEN)
     old_epoch, new_epoch = uuid4().hex, uuid4().hex
     runtime.state.edit_store.propose_create(tmp_path / "review.txt", "reviewed")
@@ -305,8 +290,7 @@ def test_rendered_review_is_not_replaced_by_unrendered_network_cache(tmp_path):
 
 
 def test_unavailable_server_never_blocks_textual_input_or_queues_offline_commands():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
+    with bound_listener() as listener:
         # Keep the port reserved but not listening throughout this test.
         port = listener.getsockname()[1]
         adapter = RemoteRuntimeClient(f"http://127.0.0.1:{port}", TOKEN)
@@ -346,7 +330,7 @@ def test_remote_composition_does_not_import_or_construct_provider_clients():
         "assert 'runtime.bootstrap' not in sys.modules"
     )
     result = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True,
-                            text=True, timeout=10)
+                            text=True, timeout=10, check=False)
     assert result.returncode == 0, result.stderr
 
 
@@ -442,7 +426,7 @@ def test_network_drop_reconnects_to_same_run_without_duplicate_messages(tmp_path
             yield connection
 
     monkeypatch.setattr(remote_module, "connect", recording_connect)
-    with running_server(tmp_path) as (url, port):
+    with running_server(tmp_path) as url:
         adapter = RemoteRuntimeClient(url, TOKEN)
         identity = adapter.attach_client()
 

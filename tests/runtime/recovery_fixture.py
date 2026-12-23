@@ -1,28 +1,22 @@
 """Disposable HTTP host with fake provider and scratch-only tools for crash tests."""
 from __future__ import annotations
 
-import argparse
 import os
-from pathlib import Path
 import time
-
-import uvicorn
 
 from core.agent import Agent
 from core.tool_registry import ToolRegistry, ToolSpec
 from llm.base import LLMResponse, NativeToolCall
 from runtime.server import create_server
 from runtime.service import AgentRuntime
+from tests.runtime.loopback_fixture import serve, server_args
 from tests.runtime_helpers import make_runtime
 
 TOKEN = "offline-crash-fixture-" + "x" * 32
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--port", type=int, required=True)
-    args = parser.parse_args()
+    args = server_args()
     args.root.mkdir(parents=True, exist_ok=True)
     fixture, _ = make_runtime(args.root)
     state = fixture.state
@@ -58,8 +52,7 @@ def main():
         state=state, llm=OfflineLLM(), persistence_path=args.root / "state.sqlite3",
         agent_factory=lambda **kwargs: Agent("offline fixture", tool_registry=registry, **kwargs),
     )
-    uvicorn.run(create_server(runtime, token=TOKEN), host="127.0.0.1", port=args.port,
-                access_log=False, log_level="critical")
+    serve(create_server(runtime, token=TOKEN), args)
 
 
 if __name__ == "__main__":

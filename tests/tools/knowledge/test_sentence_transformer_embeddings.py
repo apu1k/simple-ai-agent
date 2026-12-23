@@ -1,3 +1,5 @@
+import builtins
+
 import pytest
 
 from tools.knowledge.embeddings.sentence_transformers import (
@@ -46,15 +48,28 @@ def test_sentence_transformer_backend_embeds_with_preloaded_local_model():
     ]
 
 
-def test_sentence_transformer_backend_rejects_missing_local_model_path():
+def test_sentence_transformer_backend_rejects_missing_local_model_path(tmp_path, monkeypatch):
+    real_import = builtins.__import__
+
+    def reject_heavy_imports(name, *args, **kwargs):
+        assert name.partition(".")[0] not in {"sentence_transformers", "torch"}, name
+        return real_import(name, *args, **kwargs)
+
+    missing_path = str(tmp_path / "missing-model")
     model = SentenceTransformerEmbeddingModel(
-        model_name_or_path="Z:/definitely/missing/model",
+        model_name_or_path=missing_path,
         expected_vector_size=384,
         local_files_only=True,
     )
 
-    with pytest.raises(RuntimeError, match="Local embedding model path does not exist"):
+    with monkeypatch.context() as patch, pytest.raises(RuntimeError) as error:
+        patch.setattr(builtins, "__import__", reject_heavy_imports)
         model.embed_text("hello")
+
+    assert str(error.value) == (
+        f"Local embedding model path does not exist: {missing_path!r}. "
+        "Download/install the model locally or set embedding_local_files_only=false explicitly."
+    )
 
 
 def test_sentence_transformer_backend_validates_vector_size():

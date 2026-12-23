@@ -1,22 +1,16 @@
 """Real process death/restart tests. Only newly owned offline fixtures are killed."""
-from contextlib import contextmanager
-import os
-from pathlib import Path
-import socket
-import subprocess
-import sys
-import sysconfig
 import time
+from contextlib import contextmanager
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from tests.runtime.loopback_fixture import bound_listener, server_process
 from tests.runtime.recovery_fixture import TOKEN
 
 pytestmark = [pytest.mark.slow, pytest.mark.integration]
 
-ROOT = Path(__file__).resolve().parents[2]
 HEADERS = {"Authorization": f"Bearer {TOKEN}"}
 
 
@@ -32,39 +26,20 @@ def until(predicate, timeout=10):
 
 @contextmanager
 def process_host(root, module="tests.runtime.recovery_fixture"):
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    # Windows venv python.exe is a redirector: killing that shim could leave its
-    # child alive. Invoke the base interpreter directly with only this venv's
-    # package paths, so the retained Popen handle owns the actual fixture host.
-    executable = getattr(sys, "_base_executable", sys.executable)
-    env = os.environ.copy()
-    env.pop("__PYVENV_LAUNCHER__", None)
-    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), sysconfig.get_path("purelib"), sysconfig.get_path("platlib")])
-    process = subprocess.Popen(
-        [executable, "-m", module, "--root", str(root), "--port", str(port)],
-        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-    )
-    client = httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=HEADERS, timeout=2, trust_env=False)
+    with bound_listener() as listener, server_process(module, root, listener, kill=True) as process:
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        with httpx.Client(base_url=url, headers=HEADERS, timeout=0.3, trust_env=False) as client:
+            def ready():
+                if process.poll() is not None:
+                    pytest.fail(process.stderr.read().decode(errors="replace"))
+                try:
+                    return client.get("/v1/health").status_code == 200
+                except httpx.HTTPError:
+                    return False
 
-    def ready():
-        if process.poll() is not None:
-            pytest.fail(process.stderr.read().decode(errors="replace"))
-        try:
-            return client.get("/v1/health").status_code == 200
-        except httpx.HTTPError:
-            return False
-
-    try:
-        until(ready)
-        yield client
-    finally:
-        client.close()
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=5)
-        process.stderr.close()
+            until(ready)
+            client.timeout = httpx.Timeout(2)
+            yield client
 
 
 def frame(client):

@@ -50,7 +50,7 @@ _HEAD = b''.join(f'line {i:02}\n'.encode() for i in range(20))
 
 
 @pytest.fixture
-def working_job(tmp_path, monkeypatch):
+def working_job(tmp_path, monkeypatch, offline_sandbox_broker):
     repo = tmp_path / 'repo'
     repo.mkdir()
     git(repo, 'init', '--template=', '-b', 'main')

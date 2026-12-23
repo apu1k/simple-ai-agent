@@ -99,7 +99,7 @@ def test_schedule_chat_turn_index_passes_exact_turn(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "index_persisted_chat_turn", fake_index)
     path = tmp_path / "turns_original.jsonl"
 
-    thread = runtime.schedule_chat_turn_index(path, "session-1", 7)
+    thread = runtime.schedule_chat_turn_index(path, "session-1", 7, data_root=tmp_path)
     thread.join(timeout=2)
 
     assert thread.daemon is True

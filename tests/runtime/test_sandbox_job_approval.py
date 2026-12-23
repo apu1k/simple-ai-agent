@@ -42,7 +42,7 @@ _CONFIGURED_FIXTURE_KEY = 'sandbox-configured-credential-fixture'
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(tmp_path, monkeypatch, offline_sandbox_broker):
     db = tmp_path / 'operator' / 'queue.sqlite3'
     runs = tmp_path / 'operator' / 'runs'
     monkeypatch.setenv('AI_AGENT_SANDBOX_QUEUE_DB', str(db))
@@ -96,7 +96,7 @@ def test_preview_reject_and_accept_only_exact_review(tmp_path, workspace):
         preview = json.loads(sandbox_preview(rt.state, repo_path=repo.name))
         assert preview['preview_sha256'] == exact['preview_sha256']
         assert preview['sources'][0]['files'] == 3 and not preview['sources'][0]['sensitive_name_warnings']
-        assert json.loads(sandbox_status())['jobs'] == []
+        assert json.loads(sandbox_status()) == {'broker_installed': False, 'jobs': []}
         first = _propose(rt, repo)
         with pytest.raises(ValueError, match='approved through the runtime'):
             rt.state.edit_store.approve(first['id'])

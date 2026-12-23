@@ -3,14 +3,16 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 from contextlib import closing
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
 
 from core.tool_registry import ToolRegistry, ToolSpec
+from night_shifts.sandbox_runner import default_queue_db_path
 from runtime import bootstrap
 from runtime.chat_store import ChatStore
 from runtime.prompt import RUNTIME_CONTEXT_HEADER, build_system_prompt
@@ -74,6 +76,25 @@ def open_runtime(tmp_path, monkeypatch, model, roots):
         return AgentRuntime(state=state, llm=llm, agent_factory=agent.bind, **options)
 
     return start
+
+
+def test_sandbox_queue_production_default_is_unchanged(monkeypatch):
+    monkeypatch.delenv("AI_AGENT_SANDBOX_QUEUE_DB")
+    assert default_queue_db_path() == Path(r"D:\NightShift\sandbox_queue.sqlite3").resolve()
+
+
+def test_provider_configuration_stays_offline_in_subprocess(monkeypatch):
+    for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_AI_STUDIO_API_KEY"):
+        monkeypatch.setenv(name, "simulated-host-key")
+    result = subprocess.run(
+        [sys.executable, "-c", (
+            "from llm.providers import PROVIDERS; "
+            "assert PROVIDERS['openai'].label == 'Offline OpenAI fixture'; "
+            "assert all(not p.api_key and not p.base_url for p in PROVIDERS.values())"
+        )],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10, check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_bootstrap_pins_live_paths_for_standalone_and_managed_runtime(tmp_path, roots, model, monkeypatch):

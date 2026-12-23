@@ -2,14 +2,17 @@
 
 import asyncio
 from itertools import count
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 from textual.color import Color
 from textual.widgets import Input
 
+from adapters.textual import app as app_module
 from adapters.textual.app import AgentTextualApp, SandboxWorkerDot
 from night_shifts.sandbox_queue import SandboxQueue
+from night_shifts.sandbox_runner import default_queue_db_path
 from tests.runtime.test_sandbox_rail import (
     enqueue,
     finish,
@@ -37,6 +40,63 @@ async def wait_until(pilot, condition):
         if condition():
             return
     assert condition(), "rail did not reach the expected state"
+
+
+def test_default_rail_reads_only_the_test_queue(tmp_path):
+    db_path = default_queue_db_path()
+    assert db_path == tmp_path.resolve() / "sandbox_queue.sqlite3"
+    assert not db_path.exists()
+    runtime, _ = make_runtime(tmp_path)
+    app = AgentTextualApp(runtime=runtime)
+
+    async def scenario():
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            assert not app.query(SandboxWorkerDot)
+            assert not db_path.exists()  # Polling an absent queue is read-only.
+            job_id = enqueue(SandboxQueue(db_path), "isolated")
+            app._refresh_sandbox_rail()
+            await wait_until(pilot, lambda: bool(app.query(SandboxWorkerDot)))
+            assert [dot.worker["job_id"] for dot in app.query(SandboxWorkerDot)] == [job_id]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        runtime.close()
+
+
+@pytest.mark.parametrize("remove_during_read", [False, True])
+def test_refresh_worker_exits_cleanly_when_rail_unmounts(sandbox_ui, monkeypatch, remove_during_read):
+    app, queue = sandbox_ui
+    started, release = Event(), Event()
+    real_list = app_module.list_sandbox_workers
+
+    def read_queue(store):
+        started.set()
+        assert release.wait(timeout=5), "test did not release the queue read"
+        return real_list(store)
+
+    async def scenario():
+        async with app.run_test():
+            await app.workers.wait_for_complete()
+            rail = app.query_one("#sandbox_rail")
+            enqueue(queue, "in-flight")
+            monkeypatch.setattr(app_module, "list_sandbox_workers", read_queue)
+            try:
+                if remove_during_read:
+                    app._refresh_sandbox_rail()
+                    assert await asyncio.to_thread(started.wait, 5)
+                await rail.remove()
+                if not remove_during_read:
+                    app._refresh_sandbox_rail()
+            finally:
+                release.set()
+            await app.workers.wait_for_complete()
+            assert started.is_set() == remove_during_read
+            assert not app._sandbox_refresh_running
+            assert not app._sandbox_workers
+
+    asyncio.run(scenario())
 
 
 def test_empty_rail_collapses_and_queued_dot_shows_status(sandbox_ui):

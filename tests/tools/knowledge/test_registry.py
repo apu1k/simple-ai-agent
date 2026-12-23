@@ -1,31 +1,42 @@
+from unittest.mock import Mock
+
+import pytest
+
+from tools.knowledge import registry as registry_module
+from tools.knowledge.config import QdrantConfig
 from tools.knowledge.models import KnowledgeSearchRequest
 from tools.knowledge.registry import CapabilityRegistry, load_capability_definitions
+
+
+@pytest.fixture(autouse=True)
+def offline_backends(monkeypatch):
+    # Search falls back on backend errors, so assert the factories were never
+    # called rather than relying on their exceptions reaching the test.
+    factories = {}
+    for name in ("create_qdrant_client", "create_embedding_model"):
+        factories[name] = Mock(side_effect=AssertionError(name))
+        monkeypatch.setattr(registry_module, name, factories[name])
+    yield
+    for factory in factories.values():
+        factory.assert_not_called()
 
 
 def test_load_capability_definitions_from_yaml(tmp_path):
     capabilities_dir = tmp_path / "capabilities"
     capabilities_dir.mkdir()
     (capabilities_dir / "search_example.yaml").write_text(
-        "\n".join(
-            [
-                "id: search.example",
-                "name: Search Example",
-                "capability_type: search",
-                "description: Searches example data.",
-                "handler: tests.example.SearchExampleCapability",
-                "tags:",
-                "  - example",
-                "  - data",
-                "examples:",
-                "  - Find example data",
-                "required_permissions:",
-                "  - example.read",
-                "sensitivity: local",
-                "allow_network: false",
-                "expected_latency_ms: 123",
-                "expected_confidence: 0.8",
-            ]
-        ),
+        "id: search.example\n"
+        "name: Search Example\n"
+        "capability_type: search\n"
+        "description: Searches example data.\n"
+        "handler: tests.example.SearchExampleCapability\n"
+        "tags: [example, data]\n"
+        "examples: [Find example data]\n"
+        "required_permissions: [example.read]\n"
+        "sensitivity: local\n"
+        "allow_network: false\n"
+        "expected_latency_ms: 123\n"
+        "expected_confidence: 0.8\n",
         encoding="utf-8",
     )
 
@@ -54,8 +65,9 @@ def test_load_capability_definitions_falls_back_when_directory_missing(tmp_path)
     }
 
 
-def test_capability_registry_routes_by_source_filter():
-    registry = CapabilityRegistry()
+def test_capability_registry_routes_by_source_filter(tmp_path):
+    capabilities = load_capability_definitions(tmp_path / "missing")
+    registry = CapabilityRegistry(capabilities=capabilities, qdrant_config=QdrantConfig())
     request = KnowledgeSearchRequest(
         query="Qdrant",
         sources=["chats"],
@@ -75,25 +87,18 @@ def test_capability_registry_respects_allow_network_flag(tmp_path):
     capabilities_dir = tmp_path / "capabilities"
     capabilities_dir.mkdir()
     (capabilities_dir / "internet.yaml").write_text(
-        "\n".join(
-            [
-                "id: search.internet",
-                "name: Search Internet",
-                "capability_type: search",
-                "description: Searches the internet for fresh information.",
-                "handler: tests.example.SearchInternetCapability",
-                "tags:",
-                "  - internet",
-                "  - web",
-                "examples:",
-                "  - Search the web",
-                "allow_network: true",
-            ]
-        ),
+        "id: search.internet\n"
+        "name: Search Internet\n"
+        "capability_type: search\n"
+        "description: Searches the internet for fresh information.\n"
+        "handler: tests.example.SearchInternetCapability\n"
+        "tags: [internet, web]\n"
+        "examples: [Search the web]\n"
+        "allow_network: true\n",
         encoding="utf-8",
     )
     capabilities = load_capability_definitions(capabilities_dir)
-    registry = CapabilityRegistry(capabilities=capabilities)
+    registry = CapabilityRegistry(capabilities=capabilities, qdrant_config=QdrantConfig())
 
     blocked = registry.search(
         KnowledgeSearchRequest(query="search internet", allow_network=False),
