@@ -24,9 +24,11 @@ from safety import (
     SafetyWatcher,
     WatcherConfig,
     WatcherVerdict,
+    policy,
 )
 from tests.runtime_helpers import make_runtime
 from tools.fs.edit import create_file, propose_file_edit, propose_file_replace
+from tools.fs.read import cd
 
 HALT = WatcherVerdict("halt", "high", 0.99, ("other",), "Stop here", (), "halt_and_quarantine")
 
@@ -121,7 +123,7 @@ def test_protected_paths_never_written(runtime, path):
     assert not runtime.pending()[1].path.exists()
 
 
-def test_links_and_changed_cwd_do_not_expand_scope(runtime, tmp_path):
+def test_links_do_not_expand_scope(runtime, tmp_path):
     runtime.set_auto_apply_mode("all_safe")
     safe = tmp_path / "ordinary.txt"
     safe.write_text("old")
@@ -133,9 +135,139 @@ def test_links_and_changed_cwd_do_not_expand_scope(runtime, tmp_path):
     assert "protected path" in propose_file_replace(runtime.state, ".env", "new")
     assert "protected path" in create_file(runtime.state, "alias/new", "new")
     assert safe.read_text() == "old"
-    runtime.change_directory(str(tmp_path.parent))
-    assert "outside repository" in create_file(runtime.state, "outside.txt", "new")
-    assert len(runtime.pending()) == 3
+    assert len(runtime.pending()) == 2
+
+
+@pytest.mark.parametrize("mode", ["all_safe", "trusted_only"])
+def test_model_cd_does_not_expand_auto_apply_scope(runtime, tmp_path, mode):
+    workspace = tmp_path / "dev"
+    other = tmp_path / "other"
+    (workspace / ".git").mkdir(parents=True)
+    other.mkdir()
+    runtime.change_directory(str(workspace))
+    runtime.set_auto_apply_mode(mode)
+
+    state = runtime.state
+    assert cd(state, str(other)) == f"Changed directory to: {other}"
+    assert state.cwd == state.workspace_root == other
+    assert runtime.head_safety.repo_root == workspace
+    assert runtime.change_directory("missing").startswith("Error:")
+    assert runtime.head_safety.repo_root == workspace
+    assert "outside repository root" in create_file(state, "docs/outside.txt", "denied")
+
+    # Successful approval also validates cwd; that must not promote the model's workspace.
+    assert "Auto-applied" in create_file(state, str(workspace / "docs/inside.txt"), "allowed")
+    assert runtime.head_safety.repo_root == workspace
+    assert "outside repository root" in create_file(state, "docs/still-outside.txt", "denied")
+    assert not (other / "docs").exists()
+
+    runtime.new_chat()
+    assert state.workspace_root == other and runtime.head_safety.repo_root == workspace
+
+
+@pytest.mark.parametrize("mode", ["all_safe", "trusted_only"])
+def test_recover_rebinds_auto_apply_scope_but_preserves_protections(tmp_path, mode):
+    live = tmp_path / "ai_agent"
+    workspace = tmp_path / "ai_agent_work"
+    cwd = workspace / "docs"
+    live.mkdir()
+    cwd.mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    target = cwd / "guide.md"
+    target.write_text("before")
+    protected = workspace / "runtime" / "head_safety.py"
+    live_target = live / "README.md"
+    db = tmp_path / "runtime.sqlite3"
+
+    def open_runtime():
+        return closing(make_runtime(live, installation_root=live, persistence_path=db)[0])
+
+    with open_runtime() as runtime:
+        runtime.change_directory(str(cwd))
+        runtime.set_auto_apply_mode(mode)
+    with open_runtime() as recovered:
+        state = recovered.state
+        controller = recovered.head_safety
+        assert state.cwd == cwd
+        assert controller.repo_root == state.workspace_root == workspace
+        assert controller.installation_root == state.installation_root == live
+        assert f"Auto-applied ({mode})" in propose_file_edit(
+            state, "guide.md", [{"find": "before", "replace": "after"}],
+        )
+        assert target.read_text() == "after"
+        assert "protected path" in create_file(state, str(protected), "denied")
+        assert "Live runtime is protected" in create_file(state, str(live_target), "denied")
+        assert "Live runtime is protected" in controller.evaluate_auto_apply("create", [str(live_target)]).reason
+    assert not protected.exists() and not live_target.exists()
+
+
+def test_load_chat_rebinds_auto_apply_scope(runtime, tmp_path):
+    workspace = tmp_path / "dev"
+    (workspace / ".git").mkdir(parents=True)
+    runtime.change_directory(str(workspace))
+    saved = runtime.new_chat()
+    runtime.new_chat()
+    runtime.change_directory(str(tmp_path))
+    assert runtime.head_safety.repo_root == tmp_path
+
+    runtime.load_chat(saved)
+    assert runtime.head_safety.repo_root == runtime.state.workspace_root == workspace
+    runtime.set_auto_apply_mode("all_safe")
+    assert "Auto-applied" in create_file(runtime.state, "in-dev.txt", "allowed")
+    assert "outside repository root" in create_file(runtime.state, "../outside.txt", "denied")
+
+
+def test_user_cd_rebinds_to_workspace_on_success(runtime, tmp_path):
+    workspace = tmp_path / "dev"
+    cwd = workspace / "docs"
+    cwd.mkdir(parents=True)
+    (workspace / ".git").mkdir()
+    assert runtime.change_directory(str(cwd)) == f"Changed directory to: {cwd}"
+    assert runtime.state.cwd == cwd
+    assert runtime.head_safety.repo_root == runtime.state.workspace_root == workspace
+    runtime.set_auto_apply_mode("trusted_only")
+    assert "Auto-applied" in create_file(runtime.state, "guide.md", "allowed")
+
+
+def test_new_chat_keeps_workspace_and_safety_pin(runtime, tmp_path):
+    workspace = tmp_path / "dev"
+    (workspace / ".git").mkdir(parents=True)
+    runtime.change_directory(str(workspace))
+    runtime.new_chat()
+    assert runtime.head_safety.repo_root == runtime.state.workspace_root == workspace
+
+
+def test_approval_rebinds_after_trusted_workspace_is_removed(runtime, tmp_path):
+    workspace = tmp_path / "dev"
+    (workspace / ".git").mkdir(parents=True)
+    runtime.change_directory(str(workspace))
+    assert "Pending" in create_file(runtime.state, "../outside.txt", "approved manually")
+    (workspace / ".git").rmdir()
+    workspace.rmdir()
+
+    runtime.decide_pending(1, accept=True)
+    assert runtime.state.cwd == runtime.state.workspace_root == runtime.head_safety.repo_root == tmp_path
+
+
+def test_auto_apply_uses_one_root_snapshot(tmp_path, monkeypatch):
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    old_root.mkdir()
+    new_root.mkdir()
+    evaluate_path = policy.can_auto_apply
+
+    with closing(HeadSafetyController(old_root)) as controller:
+        controller.set_auto_apply_mode("trusted_only")
+
+        def rebind_after_path_check(**kwargs):
+            result = evaluate_path(**kwargs)
+            assert controller.set_repo_root(str(new_root / ".." / new_root.name)) == new_root
+            return result
+
+        monkeypatch.setattr(policy, "can_auto_apply", rebind_after_path_check)
+        decision = controller.evaluate_auto_apply("create", ["docs/first.txt", str(new_root / "docs/second.txt")])
+        assert not decision.allowed and decision.reason == "target outside repository root"
+        assert controller.repo_root == new_root
 
 
 def test_create_if_missing_and_utf8_diff_limit_without_runtime(tmp_path):

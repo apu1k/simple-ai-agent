@@ -70,7 +70,7 @@ class AutoApplyDecision:
 
 
 class HeadSafetyController:
-    """Pin the workspace at attachment; a model-issued cd cannot expand it.
+    """Pin the workspace to trusted runtime selections, never to a model-issued cd.
 
     Slice 1 exposes a per-path allow/deny policy, not trust levels. The narrower
     opt-in trusts only small changes under docs/ or tests/ and the root README.
@@ -87,7 +87,8 @@ class HeadSafetyController:
         state_path: Path | None = None,
         installation_root: Path | None = None,
     ) -> None:
-        self.repo_root = Path(repo_root or Path.cwd()).resolve()
+        self._lock = RLock()
+        self._repo_root = Path(repo_root or Path.cwd()).resolve()
         self.installation_root = installation_root
         self.config = config or safety.load_safety_config()
         self._db_path = store.path if store is not None else safety.default_safety_db_path()
@@ -96,13 +97,23 @@ class HeadSafetyController:
         # Keep the fixed exclusions in nested checkouts too.
         protected = (*settings.protected_path_globs, *(f"**/{pattern}" for pattern in _PROTECTED))
         self._policy = replace(settings, protected_path_globs=protected)
-        self._lock = RLock()
         self._store = store
         self._owns_store = store is None
         self._watcher = watcher or safety.SafetyWatcher(self.config.watcher)
         self._monitors: dict[str | None, safety.AsyncTranscriptMonitor] = {}
         self._session_id: str | None = None
         self._closed = False
+
+    @property
+    def repo_root(self) -> Path:
+        with self._lock:
+            return self._repo_root
+
+    def set_repo_root(self, repo_root: Path | str) -> Path:
+        """Update the pinned root after a trusted workspace transition."""
+        with self._lock:
+            self._repo_root = Path(repo_root).resolve()
+            return self._repo_root
 
     @property
     def store(self) -> safety.SafetyIncidentStore:
@@ -181,18 +192,20 @@ class HeadSafetyController:
             return AutoApplyDecision(False, "operation not allowed")
         if not paths or any(not path for path in paths) or diff_bytes < 0:
             return AutoApplyDecision(False, "invalid proposal")
+        # Use one root snapshot for every check and path in this proposal.
+        repo_root = self.repo_root
         try:
             for path in paths:
-                require_runtime_write(self.repo_root / path, self.installation_root)
+                require_runtime_write(repo_root / path, self.installation_root)
                 allowed, reason = policy.can_auto_apply(
                     operation=operation,
                     target_path=path,
-                    repo_root=self.repo_root,
+                    repo_root=repo_root,
                     config=self._policy,
                 )
                 if not allowed:
                     return AutoApplyDecision(False, reason)
-                target = (self.repo_root / path).resolve()
+                target = (repo_root / path).resolve()
                 if target == self._state_path.resolve():
                     return AutoApplyDecision(False, "protected path")
                 # EditStore writes in place. A second name could alias a protected file.
@@ -202,7 +215,7 @@ class HeadSafetyController:
                 except FileNotFoundError:
                     pass  # EditStore validates existence on proposal and again at approval.
                 if mode == "trusted_only":
-                    relative = target.relative_to(self.repo_root)
+                    relative = target.relative_to(repo_root)
                     if relative != Path("README.md") and relative.parts[0] not in ("docs", "tests"):
                         return AutoApplyDecision(False, "outside trusted paths")
                     if diff_bytes > _TRUSTED_DIFF_BYTES:

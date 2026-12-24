@@ -410,6 +410,7 @@ class AgentRuntime:
         with self._condition:
             self._require_idle()
             self.initialize()
+            # A new chat keeps the current location and the existing safety pin.
             identity = start_new_chat(self.state, title=title)
             if isinstance(self._agent, Agent):
                 self._agent.session_memory = SessionMemorySnapshot()
@@ -525,6 +526,8 @@ class AgentRuntime:
             self._publish("state_changed")
 
     def _on_directory_changed(self) -> None:
+        # The model-facing cd tool also calls this hook. Persist navigation,
+        # but leave the auto-apply boundary to trusted runtime transitions.
         with self._condition:
             self._checkpoint()
             try:
@@ -539,6 +542,9 @@ class AgentRuntime:
             self._require_idle()
             result = cd(self.state, path)
             role = "Error" if result.startswith("Error:") else "System"
+            if role == "System":
+                assert self.state.workspace_root is not None
+                self.head_safety.set_repo_root(self.state.workspace_root)
             self._message(role, result)
             self._publish("state_changed")
             return result
@@ -825,7 +831,7 @@ class AgentRuntime:
         self._refresh_context_telemetry()
         self._capture_context()
 
-    def _restore_location(self, saved: dict) -> str | None:
+    def _restore_location(self, saved: dict, *, rebind_safety: bool = True) -> str | None:
         requested_cwd = saved_path(saved.get("cwd")) or self._startup_cwd
         requested_root = saved_path(saved.get("workspace_root"))
         startup_root = existing_directory(self._startup_workspace)
@@ -851,10 +857,18 @@ class AgentRuntime:
         if requested_root is not None and existing_workspace != workspace:
             notices.append(f"Saved workspace is unavailable or no longer contains the directory. Using: {workspace}")
         self.state.cwd, self.state.workspace_root = cwd, workspace
+        if rebind_safety:
+            self.head_safety.set_repo_root(workspace)
         return " ".join(notices) or None
 
     def _ensure_existing_cwd(self) -> str | None:
-        notice = self._restore_location({"cwd": str(self.state.cwd), "workspace_root": str(self.state.workspace_root)})
+        # This also runs after auto-approval. Repair a trusted location when
+        # idle, but never adopt a workspace chosen by the model's cd tool.
+        workspace = self.state.workspace_root
+        notice = self._restore_location(
+            {"cwd": str(self.state.cwd), "workspace_root": str(workspace)},
+            rebind_safety=not self._is_processing() and workspace == self.head_safety.repo_root,
+        )
         if notice:
             self._on_directory_changed()
         return notice

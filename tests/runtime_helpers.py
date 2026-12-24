@@ -44,9 +44,10 @@ class StubAgent:
             self.messages[0] = {"role": "system", "content": system_prompt}
 
 
-def make_runtime(tmp_path: Path, **options):
+def make_runtime(tmp_path: Path, *, installation_root: Path | None = None, **options):
     state = AgentState(
         cwd=tmp_path,
+        installation_root=installation_root,
         model_config=ModelConfig(
             provider_key="fixture", provider_label="Fixture", model="fixture-model",
             api_key=None, base_url=None, api_type="chat_completions",
