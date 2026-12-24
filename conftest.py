@@ -12,6 +12,18 @@ from pathlib import Path
 
 import pytest
 
+# Project root = the directory containing this file
+PROJECT_ROOT = Path(__file__).parent.resolve()
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from core.secret_env import scrub_environment
+
+# Remove inherited credentials before test modules or fixtures can use them.
+# Tests can still opt in to dummy credentials after collection starts.
+for name in os.environ.keys() - scrub_environment(os.environ).keys():
+    os.environ.pop(name, None)
+
 # Tests must not inherit Textual Serve's development environment. Otherwise
 # importing Textual connects pytest to devtools and recreates textual.log.
 os.environ.pop("TEXTUAL", None)
@@ -19,13 +31,8 @@ os.environ.pop("TEXTUAL_LOG", None)
 # config.settings is imported during collection. Do not load the checkout's .env.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
-# Project root = the directory containing this file
-PROJECT_ROOT = Path(__file__).parent.resolve()
 # Providers are loaded during collection and in subprocess fixtures.
 os.environ["AI_AGENT_PROVIDERS_FILE"] = str(PROJECT_ROOT / "tests" / "providers.offline.toml")
-
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
 
 pytest_plugins = ("tests._git_fixtures",)
 

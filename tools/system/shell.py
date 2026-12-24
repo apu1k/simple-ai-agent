@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from core.secret_env import scrub_environment
 from tools._base import tool
 
 MAX_TIMEOUT = 120
@@ -211,7 +212,7 @@ def run_shell_command(state, command: str, args: list[str] | None = None, timeou
     # 3. Execute
     display_command = [cmd_base] + args
 
-    env = os.environ.copy()
+    env = scrub_environment(os.environ)
     local_executable, venv = _workspace_executable(state, cmd_base)
     executable = str(local_executable) if local_executable else _path_executable(state, cmd_base, venv, env)
     if executable is None:

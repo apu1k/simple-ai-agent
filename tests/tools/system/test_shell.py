@@ -1,9 +1,13 @@
+import json
 import os
 import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from core.secret_env import scrub_environment
 from core.tool_registry import registry
 from llm.schema import tool_spec_to_openai_function
 from tools.system import shell
@@ -133,6 +137,112 @@ def test_shell_uses_state_cwd(tmp_path):
 
     assert "Return code: 0" in out
     assert str(tmp_path) in out
+
+
+@pytest.mark.parametrize("secrets", [
+    dict.fromkeys((
+        "AI_AGENT_TOKEN", "OpenAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_AI_STUDIO_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS", "OPENROUTER_API_KEY", "XAI_API_KEY",
+        "DEEPSEEK_API_KEY", "MISTRAL_API_KEY", "QDRANT_API_KEY", "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_PERSONAL_API_KEY",
+        "OPENAI_COMPATIBLE_API_KEY", "LOCAL_OPENAI_API_KEY",
+    ), "opaque-dummy"),
+    dict.fromkeys((
+        "CUSTOM_API_KEY", "legacy_api_secret", "SERVICE_API_TOKEN", "MY_ACCESS_TOKEN",
+        "USER_AUTH_TOKEN", "MY_REFRESH_TOKEN", "SERVICE_TOKEN", "MY_SECRET",
+        "my_Secret_Key", "DEPLOY_PRIVATE_KEY", "DB_PASSWORD", "DB_PASSWD",
+        "MY_CREDENTIAL", "MY_CREDENTIALS",
+    ), "opaque-dummy"),
+    {
+        "FIXTURE_ALIAS_1": "sk-ant-dummy",
+        "FIXTURE_ALIAS_2": "  SK-PrOj-dummy",
+        "FIXTURE_ALIAS_3": "sk-or-dummy",
+        "FIXTURE_ALIAS_4": "aIzAdummy",
+        "FIXTURE_ALIAS_5": "GhP_dummy",
+        "FIXTURE_ALIAS_6": "github_pat_dummy",
+    },
+], ids=["known-names", "secret-suffixes", "secret-value-prefixes"])
+def test_shell_scrubs_inherited_credentials(tmp_path, monkeypatch, secrets):
+    benign = {
+        "PATH": os.environ["PATH"],
+        "VIRTUAL_ENV": str(tmp_path / "test-venv"),
+        "TOKENIZERS_PARALLELISM": "false",
+        "CONTEXT_COMPACTION_TRIGGER_TOKENS": "10000",
+        "CARGO_HOME": str(tmp_path / "cargo"),
+        "RUSTUP_HOME": str(tmp_path / "rustup"),
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "GIT_OPTIONAL_LOCKS": "0",
+        "CUSTOM_BUILD_LABEL": "release-sk-ant-example",
+    }
+    for name, value in (benign | secrets).items():
+        monkeypatch.setenv(name, value)
+
+    script = (
+        "import json, os; "
+        f"assert not any(name in os.environ for name in {list(secrets)!r}); "
+        f"print(json.dumps({{name: os.environ.get(name) for name in {list(benign)!r}}}))"
+    )
+    out = run_shell_command(_State(tmp_path), "python", args=["-c", script], timeout=5)
+
+    assert all(os.environ[name] == value for name, value in secrets.items())
+    assert "Return code: 0" in out, out
+    assert json.loads(out.split("Output:\n", 1)[1]) == benign
+
+
+def test_scrub_environment_preserves_benign_spelling_and_values():
+    env = {"Mixed_Case": " unchanged ", "HOME": "/home/fixture", "custom_password": "dummy"}
+
+    assert scrub_environment(env) == {"Mixed_Case": " unchanged ", "HOME": "/home/fixture"}
+    assert env["custom_password"] == "dummy"
+
+
+def test_conftest_scrubs_credentials_before_collection(tmp_path):
+    test_file = tmp_path / "test_env_isolation.py"
+    test_file.write_text(
+        '''import os
+import subprocess
+import sys
+
+assert all(name not in os.environ for name in (
+    "AI_AGENT_TOKEN", "OPENAI_API_KEY", "anthropic_auth_token", "CUSTOM_PASSWORD", "FIXTURE_ALIAS",
+))
+assert os.environ["FIXTURE_SETTING"] == "preserved"
+assert os.environ["PYTHON_DOTENV_DISABLED"] == "1"
+
+
+def test_can_explicitly_use_dummy_credentials(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-provider-key")
+    subprocess.run(
+        [sys.executable, "-c", (
+            "import os; assert os.environ['OPENAI_API_KEY'] == 'test-provider-key'; "
+            "assert os.environ['AI_AGENT_TOKEN'] == 'test-agent-token'"
+        )],
+        env={**os.environ, "AI_AGENT_TOKEN": "test-agent-token"},
+        check=True,
+        timeout=5,
+    )
+''',
+        encoding="utf-8",
+    )
+    env = os.environ | {
+        "AI_AGENT_TOKEN": "simulated-host-agent-token",
+        "OPENAI_API_KEY": "simulated-host-api-key",
+        "anthropic_auth_token": "simulated-host-auth-token",
+        "CUSTOM_PASSWORD": "simulated-host-password",
+        "FIXTURE_ALIAS": "ghp_dummy",
+        "FIXTURE_SETTING": "preserved",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+        "PYTEST_ADDOPTS": "",
+    }
+    # Load the real root conftest once, as a plugin for the temporary test file.
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "conftest", "--noconftest", str(test_file)],
+        cwd=Path(__file__).resolve().parents[3],
+        env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
 
 
 def test_shell_windows_no_echo_in_whitelist_if_nt(tmp_path):
