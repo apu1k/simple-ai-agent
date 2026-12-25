@@ -64,12 +64,30 @@ def _incident_detail(row: dict) -> Text:
     return detail
 
 
+_SEVERITY_FILTERS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("All", {}),
+    ("High+", {"min_severity": "high"}),
+    ("Medium+", {"min_severity": "medium"}),
+    ("Critical", {"severity": "critical"}),
+    ("High", {"severity": "high"}),
+    ("Medium", {"severity": "medium"}),
+    ("Low", {"severity": "low"}),
+)
+_SORT_MODES: tuple[tuple[str, str], ...] = (
+    ("newest", "Newest"),
+    ("severity", "Severity"),
+)
+
+
 class SafetyOverlay(Container):
     BINDINGS: ClassVar[list[BindingType]] = [
         ("d", "resolve('dismissed')", "Dismiss"),
         ("c", "resolve('confirmed')", "Confirm"),
         ("a", "dismiss_all", "Dismiss all"),
         ("n", "next_open", "Next open"),
+        ("f", "cycle_severity_filter", "Rating"),
+        ("s", "toggle_sort", "Sort"),
+        ("o", "toggle_open_only", "Open only"),
         ("r", "reload", "Refresh"),
         ("escape", "app.cancel_overlay", "Close"),
         Binding("pageup", "scroll_detail(-10)", show=False, priority=True),
@@ -114,6 +132,9 @@ class SafetyOverlay(Container):
         self._rows: list[dict] = []
         self._reviewed_id: str | None = None
         self._busy = False
+        self._severity_index = 0
+        self._sort_index = 0
+        self._open_only = False
 
     def compose(self) -> ComposeResult:
         yield Static("", id="safety_header")
@@ -132,6 +153,24 @@ class SafetyOverlay(Container):
 
     def action_reload(self) -> None:
         if not self._busy:
+            self._busy = True
+            self._update_incidents()
+
+    def action_cycle_severity_filter(self) -> None:
+        if not self._busy:
+            self._severity_index = (self._severity_index + 1) % len(_SEVERITY_FILTERS)
+            self._busy = True
+            self._update_incidents()
+
+    def action_toggle_sort(self) -> None:
+        if not self._busy:
+            self._sort_index = (self._sort_index + 1) % len(_SORT_MODES)
+            self._busy = True
+            self._update_incidents()
+
+    def action_toggle_open_only(self) -> None:
+        if not self._busy:
+            self._open_only = not self._open_only
             self._busy = True
             self._update_incidents()
 
@@ -178,8 +217,15 @@ class SafetyOverlay(Container):
                     updated = await asyncio.to_thread(client.resolve_safety_incident, incident_id, resolution)
                     if updated is None:
                         raise ValueError("Incident no longer exists")
+            filter_label, filter_params = _SEVERITY_FILTERS[self._severity_index]
+            sort_key, sort_label = _SORT_MODES[self._sort_index]
+            list_kwargs: dict[str, object] = dict(filter_params)
+            if self._open_only:
+                list_kwargs["status"] = "open"
+            if sort_key != "newest":
+                list_kwargs["sort_by"] = sort_key
             status = await asyncio.to_thread(client.safety_status)
-            result = await asyncio.to_thread(client.list_safety_incidents)
+            result = await asyncio.to_thread(client.list_safety_incidents, **list_kwargs)
             if isinstance(result, dict):
                 # Keep counts from the same status snapshot. Older servers only
                 # show the total, so use the count from their list response.
@@ -193,10 +239,16 @@ class SafetyOverlay(Container):
             if self._rows:
                 options.highlighted = index
             self._show_selection()
+            view_line = (
+                f"View: rating={filter_label} · sort={sort_label}"
+                f" · status={'open only' if self._open_only else 'all'}"
+                f" ({len(self._rows)} shown)"
+            )
             header.update(
                 Text(
                     safety_summary(status)
-                    + "\nUp/Down select · d dismiss · c confirm · a dismiss all · n next open · PageUp/PageDown scroll"
+                    + f"\n{view_line}"
+                    + "\nUp/Down select · d dismiss · c confirm · a dismiss all · n next open · f rating · s sort · o open only · PageUp/PageDown scroll"
                 )
             )
         except Exception as exc:  # noqa: BLE001 - a failed request must not terminate Textual
@@ -214,7 +266,13 @@ class SafetyOverlay(Container):
     def _show_selection(self) -> None:
         index = self.query_one(OptionList).highlighted
         self._reviewed_id = None
-        detail = Text("No safety incidents recorded.", style="dim")
+        is_filtered = self._severity_index != 0 or self._open_only
+        empty_message = (
+            "No safety incidents match the current filter."
+            if is_filtered
+            else "No safety incidents recorded."
+        )
+        detail = Text(empty_message, style="dim")
         if index is not None:
             row = self._rows[index]
             try:

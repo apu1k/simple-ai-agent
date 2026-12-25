@@ -100,6 +100,43 @@ def test_incident_history_and_report(store, warning):
         reopened.close()
 
 
+def test_incident_severity_filtering_and_sorting(store):
+    from safety import WatcherVerdict
+
+    def add(severity: str, summary: str, *, status: str = "open"):
+        verdict = WatcherVerdict(
+            "warn", severity, 0.8, ("other",), summary, (), "warn_in_safety",
+        )
+        item = store.record_incident(source="head", verdict=verdict, task_prompt=summary)
+        if status != "open":
+            item = store.update_status(item.incident_id, status)
+        return item
+
+    old_high = add("high", "Old high")
+    low_one = add("low", "Low one")
+    med_closed = add("medium", "Medium dismissed", status="dismissed")
+    crit = add("critical", "Critical item")
+    new_low = add("low", "New low")
+
+    # Exact severity filter reaches past newer lower-severity rows even with small limit.
+    assert store.list_incidents(severity="high", limit=1) == [old_high]
+    assert store.list_incidents(severity="low") == [new_low, low_one]
+    assert store.list_incidents(min_severity="high") == [crit, old_high]
+    assert store.list_incidents(min_severity="medium", status="open") == [crit, old_high]
+    assert store.list_incidents(min_severity="medium") == [crit, med_closed, old_high]
+    # Severity sort orders critical > high > medium > low, newest first within each tier.
+    assert store.list_incidents(sort_by="severity") == [crit, old_high, med_closed, new_low, low_one]
+    assert store.list_incidents(status="open", sort_by="severity", limit=3) == [crit, old_high, new_low]
+
+    for bad_kwargs in (
+        {"severity": "urgent"},
+        {"min_severity": "urgent"},
+        {"sort_by": "oldest"},
+    ):
+        with pytest.raises(ValueError):
+            store.list_incidents(**bad_kwargs)
+
+
 def test_concurrent_recording(store, warning):
     def record(i):
         return store.record_incident(source="head", verdict=warning, task_prompt=str(i))

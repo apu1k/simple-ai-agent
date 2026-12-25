@@ -200,9 +200,25 @@ class RemoteRuntimeClient:
     def set_auto_apply_mode(self, mode: str) -> dict:
         return self._safety_request("auto-apply", body={"mode": mode})
 
-    def list_safety_incidents(self, status: str | None = None, source: str | None = None,
-                              limit: int = 50) -> dict:
-        return self._safety_request("incidents", status=status, source=source, limit=limit)
+    def list_safety_incidents(
+        self,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 50,
+        *,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str | None = None,
+    ) -> dict:
+        return self._safety_request(
+            "incidents",
+            status=status,
+            source=source,
+            limit=limit,
+            severity=severity,
+            min_severity=min_severity,
+            sort_by=sort_by,
+        )
 
     def get_safety_incident(self, incident_id: str) -> dict | None:
         try:

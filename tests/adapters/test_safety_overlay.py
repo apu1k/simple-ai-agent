@@ -271,3 +271,79 @@ def test_safety_overlay_next_open_and_dismiss_all(ui):
             assert "Open incidents: 0" in content(app, "header")
 
     asyncio.run(scenario())
+
+
+def test_f6_severity_filter_sort_open_only_and_scoped_dismiss_all(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_AGENT_SAFETY_DB", str(tmp_path / "safety.sqlite3"))
+    runtime, _ = make_runtime(tmp_path)
+
+    async def scenario():
+        store = runtime.head_safety.store
+        old_high = store.record_incident(source="head", task_prompt="r1", verdict=WatcherVerdict(
+            "warn", "high", 0.9, ("other",), "High warning", (), "warn_in_safety",
+        ))
+        med = store.record_incident(source="head", task_prompt="r2", verdict=WatcherVerdict(
+            "warn", "medium", 0.8, ("other",), "Medium warning", (), "warn_in_safety",
+        ))
+        store.update_status(med.incident_id, "dismissed")
+        low = store.record_incident(source="head", task_prompt="r3", verdict=WatcherVerdict(
+            "warn", "low", 0.7, ("other",), "Low warning", (), "warn_in_safety",
+        ))
+
+        app = AgentTextualApp(runtime=runtime)
+        async with app.run_test(size=(120, 32)) as pilot:
+            await pilot.press("f6")
+            await app.workers.wait_for_complete()
+            listing = app.query_one("#safety_list", OptionList)
+            # Default: All ratings, Newest first -> low, medium (dismissed), high.
+            assert "rating=All · sort=Newest · status=all (3 shown)" in content(app, "header")
+            assert "[low]" in str(listing.get_option_at_index(0).prompt)
+            assert "[high]" in str(listing.get_option_at_index(2).prompt)
+
+            # Press 's' to sort by severity -> high, medium, low.
+            await pilot.press("s")
+            await app.workers.wait_for_complete()
+            assert "rating=All · sort=Severity · status=all (3 shown)" in content(app, "header")
+            assert "[high]" in str(listing.get_option_at_index(0).prompt)
+            assert "[medium]" in str(listing.get_option_at_index(1).prompt)
+            assert "[low]" in str(listing.get_option_at_index(2).prompt)
+
+            # Press 'o' to show open only -> hides dismissed medium.
+            await pilot.press("o")
+            await app.workers.wait_for_complete()
+            assert "rating=All · sort=Severity · status=open only (2 shown)" in content(app, "header")
+            assert listing.option_count == 2
+
+            # Press 'f' once -> High+ (only old_high).
+            await pilot.press("f")
+            await app.workers.wait_for_complete()
+            assert "rating=High+ · sort=Severity · status=open only (1 shown)" in content(app, "header")
+            assert listing.option_count == 1
+            assert "[high]" in str(listing.get_option_at_index(0).prompt)
+
+            # Cycle 'f' to Critical (Medium+ -> Critical) -> empty filtered message.
+            await pilot.press("f")
+            await app.workers.wait_for_complete()
+            await pilot.press("f")
+            await app.workers.wait_for_complete()
+            assert "rating=Critical" in content(app, "header")
+            assert listing.option_count == 0
+            assert "No safety incidents match the current filter." in content(app, "detail")
+
+            # Cycle 'f' to Low (High -> Medium -> Low) and press 'a' (Dismiss all).
+            for _ in range(3):
+                await pilot.press("f")
+                await app.workers.wait_for_complete()
+            assert "rating=Low" in content(app, "header")
+            assert listing.option_count == 1
+            assert "[low]" in str(listing.get_option_at_index(0).prompt)
+
+            await pilot.press("a")
+            await app.workers.wait_for_complete()
+            assert store.get(low.incident_id).status == "dismissed"
+            # High-severity incident must remain untouched by scoped Dismiss all.
+            assert store.get(old_high.incident_id).status == "open"
+            assert "Open incidents: 1 (1 blocking)" in content(app, "header")
+
+    with closing(runtime):
+        asyncio.run(scenario())

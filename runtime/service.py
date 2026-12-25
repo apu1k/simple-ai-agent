@@ -204,9 +204,23 @@ class AgentRuntime:
             return status
 
     def list_safety_incidents(
-        self, status: str | None = None, source: str | None = None, limit: int = 50,
+        self,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 50,
+        *,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str = "newest",
     ) -> list[dict]:
-        return self.head_safety.list_incidents(status=status, source=source, limit=limit)
+        return self.head_safety.list_incidents(
+            status=status,
+            source=source,
+            limit=limit,
+            severity=severity,
+            min_severity=min_severity,
+            sort_by=sort_by,
+        )
 
     def get_safety_incident(self, incident_id: str) -> dict | None:
         return self.head_safety.get_incident(incident_id)

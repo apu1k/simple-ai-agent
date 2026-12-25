@@ -241,11 +241,25 @@ class StandaloneSafety:
             data["status"] = "confirmed"
         return data
 
-    def list_safety_incidents(self, status: str | None = None, source: str | None = None,
-                              limit: int = 50) -> list[dict]:
+    def list_safety_incidents(
+        self,
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = 50,
+        *,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str = "newest",
+    ) -> list[dict]:
         with closing(safety.SafetyIncidentStore()) as store:
-            rows = store.list_incidents(status="resolved" if status == "confirmed" else status,
-                                        source=source, limit=limit)
+            rows = store.list_incidents(
+                status="resolved" if status == "confirmed" else status,
+                source=source,
+                limit=limit,
+                severity=severity,
+                min_severity=min_severity,
+                sort_by=sort_by,
+            )
             return [self._incident(row) for row in rows]
 
     def get_safety_incident(self, incident_id: str) -> dict | None:
@@ -380,9 +394,30 @@ def create_server(
         return service.set_auto_apply_mode(request.mode)
 
     @app.get("/safety/incidents", dependencies=[Depends(authenticate)])
-    def incidents(status: str | None = None, source: str | None = None,
-                  limit: int = Query(default=50, ge=1, le=200), service=safety_dependency):
-        rows = service.list_safety_incidents(status=status, source=source, limit=limit)
+    def incidents(
+        status: str | None = None,
+        source: str | None = None,
+        limit: int = Query(default=50, ge=1, le=200),
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str | None = None,
+        service=safety_dependency,
+    ):
+        valid_severities = ("none", "low", "medium", "high", "critical")
+        if severity is not None and severity not in valid_severities:
+            raise HTTPException(400, "Invalid severity filter")
+        if min_severity is not None and min_severity not in valid_severities:
+            raise HTTPException(400, "Invalid minimum severity filter")
+        if sort_by is not None and sort_by not in ("newest", "severity"):
+            raise HTTPException(400, "Invalid sort order")
+        extra: dict[str, str] = {}
+        if severity is not None:
+            extra["severity"] = severity
+        if min_severity is not None:
+            extra["min_severity"] = min_severity
+        if sort_by is not None and sort_by != "newest":
+            extra["sort_by"] = sort_by
+        rows = service.list_safety_incidents(status=status, source=source, limit=limit, **extra)
         current = service.safety_status()
         count = current.get("open_count", current.get("open_incidents", current.get("open_incident_count")))
         if not isinstance(count, int):

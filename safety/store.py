@@ -51,6 +51,11 @@ def format_incident_report(incident: SafetyIncident) -> str:
     return "\n".join(lines)
 
 
+_SEVERITY_ORDER: tuple[str, ...] = ("none", "low", "medium", "high", "critical")
+_SEVERITY_RANK: dict[str, int] = {name: rank for rank, name in enumerate(_SEVERITY_ORDER)}
+_SORT_OPTIONS: tuple[str, ...] = ("newest", "severity")
+
+
 def _decode(row: sqlite3.Row) -> SafetyIncident:
     data = dict(row)
     data["verdict"] = json.loads(data["verdict"])
@@ -149,16 +154,44 @@ class SafetyIncidentStore:
         status: str | None = None,
         source: str | None = None,
         limit: int = 50,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str = "newest",
     ) -> list[SafetyIncident]:
+        if severity is not None and severity not in _SEVERITY_RANK:
+            raise ValueError("Invalid severity filter")
+        if min_severity is not None and min_severity not in _SEVERITY_RANK:
+            raise ValueError("Invalid minimum severity filter")
+        if sort_by not in _SORT_OPTIONS:
+            raise ValueError("Invalid sort order")
         query = "SELECT * FROM incidents WHERE 1=1"
-        params = []
+        params: list[object] = []
         if status is not None:
             query += " AND status=?"
             params.append(status)
         if source is not None:
             query += " AND source=?"
             params.append(source)
-        query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        if severity is not None:
+            query += " AND json_extract(verdict, '$.severity')=?"
+            params.append(severity)
+        if min_severity is not None:
+            allowed = tuple(
+                name for name in _SEVERITY_ORDER if _SEVERITY_RANK[name] >= _SEVERITY_RANK[min_severity]
+            )
+            if len(allowed) < len(_SEVERITY_ORDER):
+                placeholders = ",".join("?" for _ in allowed)
+                query += f" AND json_extract(verdict, '$.severity') IN ({placeholders})"
+                params.extend(allowed)
+        if sort_by == "severity":
+            query += (
+                " ORDER BY CASE json_extract(verdict, '$.severity')"
+                " WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2"
+                " WHEN 'low' THEN 1 WHEN 'none' THEN 0 ELSE -1 END DESC,"
+                " created_at DESC, rowid DESC LIMIT ?"
+            )
+        else:
+            query += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
         with self._lock:
             rows = self._db.execute(query, (*params, max(0, limit))).fetchall()
         return [_decode(row) for row in rows]

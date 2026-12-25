@@ -293,9 +293,21 @@ class HeadSafetyController:
         status: str | None = None,
         source: str | None = None,
         limit: int = 50,
+        *,
+        severity: str | None = None,
+        min_severity: str | None = None,
+        sort_by: str = "newest",
     ) -> list[dict]:
         return [
-            item.to_dict() for item in self.store.list_incidents(status=status, source=source, limit=limit)
+            item.to_dict()
+            for item in self.store.list_incidents(
+                status=status,
+                source=source,
+                limit=limit,
+                severity=severity,
+                min_severity=min_severity,
+                sort_by=sort_by,
+            )
         ]
 
     def get_incident(self, incident_id: str) -> dict | None:

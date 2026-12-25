@@ -101,6 +101,36 @@ def test_list_filters_bounds_and_unfiltered_open_count(host):
         assert client.get(path, params={"limit": limit}).status_code == 422
 
 
+def test_list_severity_filters_sort_and_validation(host, monkeypatch):
+    client, store = host
+    path = "/safety/incidents"
+    high = record(store, "head", severity="high")
+    low = record(store, "head", severity="low")
+    critical = record(store, "sandbox", severity="critical")
+    medium = record(store, "head", severity="medium")
+    store.update_status(high.incident_id, "dismissed")
+
+    assert [row["incident_id"] for row in client.get(path, params={"min_severity": "high"}).json()["incidents"]] == [
+        critical.incident_id, high.incident_id,
+    ]
+    assert [row["incident_id"] for row in client.get(path, params={"severity": "low"}).json()["incidents"]] == [
+        low.incident_id,
+    ]
+    assert [row["incident_id"] for row in client.get(path, params={"sort_by": "severity"}).json()["incidents"]] == [
+        critical.incident_id, high.incident_id, medium.incident_id, low.incident_id,
+    ]
+    assert [
+        row["incident_id"]
+        for row in client.get(path, params={"status": "open", "min_severity": "medium", "sort_by": "severity"}).json()["incidents"]
+    ] == [critical.incident_id, medium.incident_id]
+    for bad in ({"severity": "severe"}, {"min_severity": "severe"}, {"sort_by": "random"}):
+        assert client.get(path, params=bad).status_code == 400
+
+    remote = remote_for(client, monkeypatch)
+    listed = remote.list_safety_incidents(status="open", min_severity="high", sort_by="severity")
+    assert listed == {"incidents": [critical.to_dict()], "open_count": 3}
+
+
 @pytest.mark.parametrize("status", ["confirmed", "dismissed"])
 def test_get_resolve_and_filter_resolution(host, status):
     client, store = host
@@ -179,6 +209,12 @@ def test_remote_delegates_to_selected_chat_service(tmp_path, monkeypatch):
         service.set_auto_apply_mode.assert_called_once_with("all_safe")
         assert remote.list_safety_incidents("open", "head", 10) == {"incidents": [row], "open_count": 3}
         service.list_safety_incidents.assert_called_once_with(status="open", source="head", limit=10)
+        assert remote.list_safety_incidents(min_severity="high", sort_by="severity") == {
+            "incidents": [row], "open_count": 3,
+        }
+        service.list_safety_incidents.assert_called_with(
+            status=None, source=None, limit=50, min_severity="high", sort_by="severity",
+        )
         assert remote.get_safety_incident("test-id") == row
         service.get_safety_incident.assert_called_once_with("test-id")
         assert remote.resolve_safety_incident("test-id", "confirmed")["status"] == "confirmed"
